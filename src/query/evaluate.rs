@@ -7,7 +7,7 @@
 use crate::query::ast::rope::{Binary, ScalarKind, Where, WhereKind};
 use crate::query::ast::{BinaryOp, LiteralValue};
 use crate::query::cast::{
-    CastTarget, cast_target_is_coercion_supported, comparison_canonicalize,
+    CastTarget, cast_target_compare, cast_target_is_coercion_supported, comparison_canonicalize,
     is_canonical_date_literal,
 };
 use crate::query::decimal::Decimal;
@@ -177,6 +177,9 @@ pub fn comparison_is_simple(bound: &ResolvedQuery, binary: Binary<'_>) -> bool {
     };
     if !cast_target_is_coercion_supported(target, &metadata.data_type) {
         return false;
+    }
+    if let Some(compare) = cast_target_compare(target) {
+        return literal_locally_comparable(compare, literal, op);
     }
     if *target == CastTarget::Date {
         return literal_is_canonical_date(literal);

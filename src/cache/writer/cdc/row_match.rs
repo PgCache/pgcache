@@ -2,17 +2,16 @@ use crate::cache::update_query::{ColumnChange, OrderByKey, RowChanges, UpdateQue
 use crate::catalog::TableMetadata;
 use crate::pg::protocol::ByteString;
 use crate::query::ast::BinaryOp;
-use crate::query::cast::cast_target_coerce_text;
+use crate::query::cast::cast_coerced_matches;
 use crate::query::constraints::{ColumnConstraintKind, NullTest, TableConstraint};
-use crate::query::evaluate::literal_compare;
 use crate::query::typed_compare::ColumnCompare;
 
 /// Check that every filter of an update query's reference matches
 /// `row_data`. True when there are none (a full-scan reference).
 ///
-/// CastComparison constraints coerce the row's wire-text via
-/// `cast_target_coerce_text` and compare via `literal_compare`; a coercion
-/// failure is treated as non-match (the row would have errored at origin).
+/// A CastComparison coerces the row's wire text and compares the result
+/// (`cast_coerced_matches`), or compares it in the cast's own type; a
+/// coercion failure is a non-match (the row would have errored at origin).
 pub(super) fn row_constraints_match(
     filters: &[TableConstraint],
     table_metadata: &TableMetadata,
@@ -106,16 +105,11 @@ fn constraint_value_matches(
             v.row_compare(column, row_str, BinaryOp::Equal)
                 .unwrap_or(true)
         }),
-        // Coercion failure (e.g. `'abc'::int4`): the row would error at origin
-        // and never match — safe to treat as non-matching here.
-        ColumnConstraintKind::CastComparison { cast, op, value } => {
-            cast_target_coerce_text(cast, row_str).is_some_and(|coerced| {
-                // A cast comparison's value is always kept as written.
-                value
-                    .as_raw()
-                    .is_none_or(|value| literal_compare(&coerced, *op, value))
-            })
-        }
+        ColumnConstraintKind::CastComparison { cast, op, value } => match value.as_raw() {
+            Some(literal) => cast_coerced_matches(cast, row_str, *op, literal),
+            // A value in the cast's own type (`::numeric`), compared as it.
+            None => value.row_compare(column, row_str, *op).unwrap_or(true),
+        },
         ColumnConstraintKind::NullTest(test) => *test == NullTest::IsNotNull,
     }
 }

@@ -11,7 +11,9 @@ use crate::query::ast::rope::{
     Binary, Column, Literal, Multi, NodeRef, Run, Scalar, ScalarKind, Unary, View, Where, WhereKind,
 };
 use crate::query::ast::{BinaryOp, LiteralValue, MultiOp, NodeId, UnaryOp};
-use crate::query::cast::{cast_target_is_coercion_supported, comparison_canonicalize, scalar_leaf};
+use crate::query::cast::{
+    cast_target_compare, cast_target_is_coercion_supported, comparison_canonicalize, scalar_leaf,
+};
 use crate::query::constraints::{
     ColumnConstraintKind, ConstraintValue, NullTest, literal_is_incomparable,
 };
@@ -163,7 +165,10 @@ fn comparison_form(bound: BoundView<'_>, binary: Binary<'_>) -> ConjunctForm {
                 ColumnConstraintKind::CastComparison {
                     cast: cast.clone(),
                     op,
-                    value: ConstraintValue::Raw(value.clone()),
+                    value: match cast_target_compare(cast) {
+                        Some(compare) => ConstraintValue::of_column(compare, value.clone()),
+                        None => ConstraintValue::Raw(value.clone()),
+                    },
                 },
             ),
             Some(_) => ConjunctForm::Opaque,

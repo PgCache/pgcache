@@ -14,8 +14,9 @@
 use crate::pg::protocol::ByteString;
 use crate::query::ast::rope::{ScalarKind, Where, WhereKind};
 use crate::query::ast::{BinaryOp, LiteralValue, UnaryOp};
-use crate::query::cast::{CastTarget, cast_target_coerce_text, comparison_canonicalize};
-use crate::query::evaluate::literal_compare;
+use crate::query::cast::{
+    CastTarget, cast_coerced_matches, cast_target_compare, comparison_canonicalize,
+};
 use crate::query::resolve::ResolvedQuery;
 use crate::query::typed_compare::{ColumnCompare, TypedLiteral};
 
@@ -44,8 +45,9 @@ pub enum CompiledPredicate {
         target: Option<CastTarget>,
         op: BinaryOp,
         value: LiteralValue,
-        /// `value` parsed once for the column's type, for the uncast
-        /// comparison against each row's text.
+        /// `value` parsed once for the uncast comparison against each row's
+        /// text: as the column's type, or the cast's where the typed
+        /// comparator reads its output (`cast_target_compare`).
         literal: TypedLiteral,
     },
     /// Any shape `where_expr_evaluate` decides `false` for without inspecting the
@@ -86,7 +88,9 @@ impl CompiledPredicate {
                                 op,
                                 value: value.clone(),
                                 literal: TypedLiteral::new(
-                                    ColumnCompare::of_column(metadata),
+                                    target
+                                        .and_then(cast_target_compare)
+                                        .unwrap_or_else(|| ColumnCompare::of_column(metadata)),
                                     value,
                                 ),
                             })
@@ -165,11 +169,10 @@ impl CompiledPredicate {
                     Some(Some(bytes)) => {
                         let row_str = bytes.as_str();
                         match target {
-                            None => literal.row_compare(row_str, *op).unwrap_or(false),
-                            Some(target) => match cast_target_coerce_text(target, row_str) {
-                                Some(coerced) => literal_compare(&coerced, *op, value),
-                                None => false,
-                            },
+                            Some(target) if cast_target_compare(target).is_none() => {
+                                cast_coerced_matches(target, row_str, *op, value)
+                            }
+                            Some(_) | None => literal.row_compare(row_str, *op).unwrap_or(false),
                         }
                     }
                 }

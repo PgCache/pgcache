@@ -385,6 +385,7 @@ fn cast_kind(target: &CastTarget) -> Option<ValueKind> {
         CastTarget::Int4 | CastTarget::Int8 => ValueKind::Integer,
         CastTarget::Bool => ValueKind::Bool,
         CastTarget::Date => ValueKind::Date,
+        CastTarget::Numeric => ValueKind::Decimal,
         CastTarget::Other(name) => {
             let kind = ValueKind::of_cast_name(name);
             if kind == ValueKind::Unsupported && type_input_settings_insensitive(name) {

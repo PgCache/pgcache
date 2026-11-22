@@ -13,7 +13,7 @@ use crate::catalog::{Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, T
 use crate::oid::{Oid, TypeOid};
 use crate::query::ast::rope::Select;
 use crate::query::ast::{BinaryOp, LiteralValue};
-use crate::query::cast::CastTarget;
+use crate::query::cast::{CastTarget, cast_target_compare};
 use crate::query::constraints::{
     ColumnConstraintKind, ColumnRange, ConstraintValue, TableConstraint, column_range_build,
     table_constraints_subsumed,
@@ -1409,6 +1409,19 @@ fn cast_comparison(
     )
 }
 
+/// `column::numeric op value`, the value held as the numeric it is.
+fn numeric_cast_comparison(column: &str, op: BinaryOp, value: LiteralValue) -> TableConstraint {
+    let compare = cast_target_compare(&CastTarget::Numeric).expect("numeric compares typed");
+    constraint(
+        column,
+        ColumnConstraintKind::CastComparison {
+            cast: CastTarget::Numeric,
+            op,
+            value: ConstraintValue::of_column(compare, value),
+        },
+    )
+}
+
 /// A cast on a compared column: an identity cast extracts the plain
 /// comparison (PGC-177), a real cast a `CastComparison` (PGC-182), and a
 /// coercion the analysis cannot model leaves it incomplete.
@@ -1423,7 +1436,9 @@ fn test_cast_extraction_cases() {
          Some(comparison("id", BinaryOp::Equal, LiteralValue::StringWithCast("42".into(), "int8".into())))),
         ("text to int4",                      "SELECT * FROM users WHERE name::int4 = 42", true,
          Some(cast_comparison("name", CastTarget::Int4, BinaryOp::Equal, int(42)))),
-        ("text to numeric",                   "SELECT * FROM users WHERE name::numeric = 42", false, None),
+        ("text to numeric",                   "SELECT * FROM users WHERE name::numeric = 42.0", true,
+         Some(numeric_cast_comparison("name", BinaryOp::Equal, int(42)))),
+        ("text to numeric with a modifier",   "SELECT * FROM users WHERE name::numeric(10,2) = 42", false, None),
     ];
     for (label, sql, complete, expected) in cases {
         let constraints = constraints_of(sql, &catalog(&["users"]));

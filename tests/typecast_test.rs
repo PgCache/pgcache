@@ -350,6 +350,60 @@ async fn test_typecast_text_to_numeric_string_literal_uses_local_eval_on_cdc() -
     Ok(())
 }
 
+/// PGC-179: a decimal literal against `text_col::numeric` is exact and
+/// local, whatever numeric spelling the row's text uses.
+#[tokio::test]
+async fn test_typecast_text_to_numeric_decimal_literal_uses_local_eval_on_cdc() -> Result<(), Error>
+{
+    let mut ctx = TestContext::setup().await?;
+
+    ctx.query(
+        "create table tc_text_numeric_dec (id integer primary key, amount text)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into tc_text_numeric_dec (id, amount) values (1, '10.5'), (2, '10.50000000000000000001')",
+        &[],
+    )
+    .await?;
+
+    let sql = "select id, amount from tc_text_numeric_dec where amount::numeric = 10.5 order by id";
+
+    let res = ctx.simple_query(sql).await?;
+    assert_eq!(res.len(), 3);
+    assert_row_at(&res, 1, &[("id", "1"), ("amount", "10.5")])?;
+    ctx.cache_settle().await?;
+
+    let m_before = ctx.metrics().await?;
+    ctx.query(
+        "insert into tc_text_numeric_dec (id, amount) values \
+         (3, ' 1.05e1 '), (4, '10.50'), (5, '10.6')",
+        &[],
+    )
+    .await?;
+    ctx.cdc_apply_settle().await?;
+    let m_after = ctx.metrics().await?;
+
+    let delta = metrics_delta(&m_before, &m_after);
+    assert!(
+        delta.cache_cdc_local_eval_hits >= 1,
+        "expected LocalEval CDC hit for text::numeric against a decimal, got delta {delta:?}"
+    );
+    assert_eq!(
+        delta.cache_cdc_pg_eval_hits, 0,
+        "no PgEval round-trip should be needed for text::numeric against a decimal"
+    );
+
+    let m = ctx.metrics().await?;
+    assert_proxy_rows_match_origin(&mut ctx, sql).await?;
+    let _m = assert_cache_hit(&mut ctx, m).await?;
+
+    let res = ctx.simple_query(sql).await?;
+    assert_eq!(res.len(), 5, "ids 1, 3 and 4 equal 10.5");
+    Ok(())
+}
+
 /// PGC-181: `WHERE text_col::bool = true` must take CDC LocalEval — the
 /// stored text is parsed locally per postgres bool rules and compared
 /// against the literal without round-tripping to origin.

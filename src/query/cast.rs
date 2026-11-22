@@ -15,14 +15,19 @@
 //!   wire-text form, so the evaluator can strip it and compare directly.
 //! * `cast_target_is_coercion_supported` + `cast_target_coerce_text` — the
 //!   cast changes the value, but the codebase knows how to apply the same
-//!   coercion locally before comparing.
+//!   coercion locally before comparing. A cast `cast_target_compare` names
+//!   is instead compared in its own type by the typed comparator.
 
 use ecow::EcoString;
 use postgres_types::Type;
 
+use crate::catalog::TextOrder;
 use crate::query::ast::rope::{Binary, Column, Scalar, ScalarKind, Where, WhereKind};
 use crate::query::ast::{BinaryOp, LiteralValue};
+use crate::query::decimal::Decimal;
+use crate::query::evaluate::literal_compare;
 use crate::query::resolve::BoundView;
+use crate::query::typed_compare::ColumnCompare;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CastTarget {
@@ -36,6 +41,8 @@ pub enum CastTarget {
     Bool,
     /// `::date`
     Date,
+    /// `::numeric` without a modifier (also written `::decimal`).
+    Numeric,
     /// Anything pgcache doesn't recognize yet. Carries the canonical text
     /// from `type_name_render` so `Deparse` is lossless.
     Other(EcoString),
@@ -50,6 +57,7 @@ pub fn cast_target_from_canonical(s: &str) -> CastTarget {
         "int8" => CastTarget::Int8,
         "bool" => CastTarget::Bool,
         "date" => CastTarget::Date,
+        "numeric" => CastTarget::Numeric,
         _ => CastTarget::Other(EcoString::from(s)),
     }
 }
@@ -62,6 +70,7 @@ pub fn cast_target_deparse(target: &CastTarget) -> &str {
         CastTarget::Int8 => "int8",
         CastTarget::Bool => "bool",
         CastTarget::Date => "date",
+        CastTarget::Numeric => "numeric",
         CastTarget::Other(s) => s.as_str(),
     }
 }
@@ -84,26 +93,55 @@ pub fn cast_target_is_identity_on(target: &CastTarget, base: &Type) -> bool {
         CastTarget::Int8 => matches!(*base, Type::INT8),
         CastTarget::Bool => matches!(*base, Type::BOOL),
         CastTarget::Date => matches!(*base, Type::DATE),
-        CastTarget::Other(_) => false,
+        CastTarget::Numeric | CastTarget::Other(_) => false,
     }
 }
 
-/// Does `cast_target_coerce_text` know how to handle `column::target` for a
-/// column whose base type is `base`? Used by the classifier to decide
-/// LocalEval vs PgEval — non-identity casts that aren't whitelisted here
-/// must keep falling through to PgEval.
+/// Is `column::target` a cast the local evaluator applies for a column whose
+/// base type is `base`? Used by the classifier to decide LocalEval vs PgEval
+/// — non-identity casts that aren't whitelisted here must keep falling
+/// through to PgEval.
 ///
-/// Wedge: `text` / `varchar` columns into `int4` / `int8` / `bool`;
-/// plain `timestamp` columns into `date` (timestamptz deferred — needs
-/// session-TZ tracking, PGC-187).
+/// Wedge: `text` / `varchar` columns into `int4` / `int8` / `bool` /
+/// `numeric`; plain `timestamp` columns into `date` (timestamptz deferred —
+/// needs session-TZ tracking, PGC-187).
 pub fn cast_target_is_coercion_supported(target: &CastTarget, base: &Type) -> bool {
     match target {
-        CastTarget::Int4 | CastTarget::Int8 | CastTarget::Bool => {
+        CastTarget::Int4 | CastTarget::Int8 | CastTarget::Bool | CastTarget::Numeric => {
             matches!(*base, Type::TEXT | Type::VARCHAR)
         }
         CastTarget::Date => matches!(*base, Type::TIMESTAMP),
         CastTarget::Text | CastTarget::Other(_) => false,
     }
+}
+
+/// How a supported cast's output compares when the typed comparator reads
+/// it: a row's text cast to `numeric` is a numeric input, compared as an
+/// exact decimal (PGC-179). `None` for a cast `cast_target_coerce_text`
+/// coerces instead.
+pub fn cast_target_compare(target: &CastTarget) -> Option<ColumnCompare> {
+    match target {
+        CastTarget::Numeric => Some(ColumnCompare::new(&Type::NUMERIC, TextOrder::Bytes)),
+        CastTarget::Text
+        | CastTarget::Int4
+        | CastTarget::Int8
+        | CastTarget::Bool
+        | CastTarget::Date
+        | CastTarget::Other(_) => None,
+    }
+}
+
+/// Whether a present row value satisfies `row_text::target op value` under a
+/// coercion `cast_target_coerce_text` applies. A row the cast rejects
+/// (`'abc'::int4`) errors at origin and never matches.
+pub fn cast_coerced_matches(
+    target: &CastTarget,
+    row_text: &str,
+    op: BinaryOp,
+    value: &LiteralValue,
+) -> bool {
+    cast_target_coerce_text(target, row_text)
+        .is_some_and(|coerced| literal_compare(&coerced, op, value))
 }
 
 /// Coerce a row's wire-text value into a typed `LiteralValue` according to
@@ -119,7 +157,7 @@ pub fn cast_target_coerce_text(target: &CastTarget, row_text: &str) -> Option<Li
         CastTarget::Date => {
             timestamp_text_to_date(row_text).map(|s| LiteralValue::String(s.into()))
         }
-        CastTarget::Text | CastTarget::Other(_) => None,
+        CastTarget::Text | CastTarget::Numeric | CastTarget::Other(_) => None,
     }
 }
 
@@ -142,11 +180,12 @@ pub fn cast_target_rejects_text(target: &CastTarget, text: &str) -> Option<&'sta
         CastTarget::Bool => bool_literal_parse(text)
             .is_none()
             .then_some("text the boolean type rejects"),
-        CastTarget::Other(name) => match name.as_str() {
-            "numeric" => (!numeric_text_accepts(text)).then_some("text the numeric type rejects"),
-            "uuid" => (!uuid_text_accepts(text)).then_some("text the uuid type rejects"),
-            _ => None,
-        },
+        CastTarget::Numeric => {
+            (!numeric_text_accepts(text)).then_some("text the numeric type rejects")
+        }
+        CastTarget::Other(name) => {
+            (name == "uuid" && !uuid_text_accepts(text)).then_some("text the uuid type rejects")
+        }
         CastTarget::Int4 | CastTarget::Int8 | CastTarget::Text | CastTarget::Date => None,
     }
 }
@@ -158,7 +197,7 @@ pub fn cast_target_integer_bits(target: &CastTarget) -> Option<u32> {
         CastTarget::Int4 => Some(32),
         CastTarget::Int8 => Some(64),
         CastTarget::Other(name) => (name == "int2").then_some(16),
-        CastTarget::Text | CastTarget::Bool | CastTarget::Date => None,
+        CastTarget::Text | CastTarget::Bool | CastTarget::Date | CastTarget::Numeric => None,
     }
 }
 
@@ -224,45 +263,18 @@ fn digits_with_underscores_parse(digits: &str, radix: u32) -> Option<i128> {
     Some(value)
 }
 
-/// Whether `text` is a `numeric` input: a signed decimal with an optional
-/// fraction and exponent, the integer forms with a prefix or underscores, or
-/// `NaN` and the infinities, whitespace around.
+/// Whether `text` is a `numeric` input: a number as [`Decimal::parse`] reads
+/// one, or `NaN` and the infinities, whitespace around.
 fn numeric_text_accepts(text: &str) -> bool {
     let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
     let unsigned = trimmed
         .strip_prefix('-')
         .or_else(|| trimmed.strip_prefix('+'))
         .unwrap_or(trimmed);
-    if ["nan", "infinity", "inf"]
+    ["nan", "infinity", "inf"]
         .iter()
         .any(|special| unsigned.eq_ignore_ascii_case(special))
-    {
-        return true;
-    }
-    if integer_text_parse(unsigned).is_some() {
-        return true;
-    }
-    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
-        None => (unsigned, None),
-    };
-    let (whole, fraction) = match mantissa.split_once('.') {
-        Some((whole, fraction)) => (whole, Some(fraction)),
-        None => (mantissa, None),
-    };
-    let digits_ok =
-        |part: &str| part.is_empty() || digits_with_underscores_parse(part, 10).is_some();
-    let has_digit = !whole.is_empty() || fraction.is_some_and(|part| !part.is_empty());
-    has_digit
-        && digits_ok(whole)
-        && fraction.is_none_or(digits_ok)
-        && exponent.is_none_or(|exponent| {
-            let digits = exponent
-                .strip_prefix('-')
-                .or_else(|| exponent.strip_prefix('+'))
-                .unwrap_or(exponent);
-            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-        })
+        || Decimal::parse(text).is_some()
 }
 
 /// Whether `text` is a `uuid` input as `uuid_in` reads it: 32 hex digits,
@@ -471,6 +483,7 @@ fn integer_text_equality(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::typed_compare::ValueKind;
 
     fn other(name: &str) -> CastTarget {
         CastTarget::Other(EcoString::from(name))
@@ -542,14 +555,14 @@ mod tests {
             "1_000.5",
         ] {
             assert_eq!(
-                cast_target_rejects_text(&other("numeric"), accepted),
+                cast_target_rejects_text(&CastTarget::Numeric, accepted),
                 None,
                 "{accepted}"
             );
         }
         for rejected in ["abc", "", "1.2.3", "1e", "e5", ".", "1,5", "1.5 x"] {
             assert!(
-                cast_target_rejects_text(&other("numeric"), rejected).is_some(),
+                cast_target_rejects_text(&CastTarget::Numeric, rejected).is_some(),
                 "{rejected}"
             );
         }
@@ -700,9 +713,56 @@ mod tests {
 
     #[test]
     fn test_identity_other_target_always_rejected() {
-        let target = CastTarget::Other(EcoString::from("numeric"));
+        let target = CastTarget::Other(EcoString::from("numeric(10,2)"));
         assert!(!cast_target_is_identity_on(&target, &Type::TEXT));
         assert!(!cast_target_is_identity_on(&target, &Type::NUMERIC));
+    }
+
+    /// PGC-179: a bare `::numeric` is a named target, applied to text columns
+    /// and compared as a numeric by the typed comparator; with a modifier it
+    /// stays opaque.
+    #[test]
+    fn test_numeric_cast_target() {
+        assert_eq!(cast_target_from_canonical("numeric"), CastTarget::Numeric);
+        assert_eq!(cast_target_deparse(&CastTarget::Numeric), "numeric");
+        for base in [&Type::TEXT, &Type::VARCHAR] {
+            assert!(cast_target_is_coercion_supported(
+                &CastTarget::Numeric,
+                base
+            ));
+        }
+        assert!(!cast_target_is_coercion_supported(
+            &CastTarget::Numeric,
+            &Type::INT4
+        ));
+        let compare = cast_target_compare(&CastTarget::Numeric).expect("numeric compares typed");
+        assert_eq!(compare.kind(), ValueKind::Decimal);
+        assert_eq!(cast_target_compare(&CastTarget::Int4), None);
+
+        let modified = cast_target_from_canonical("numeric(10,2)");
+        assert!(!cast_target_is_coercion_supported(&modified, &Type::TEXT));
+        assert_eq!(cast_target_compare(&modified), None);
+    }
+
+    /// A coerced cast compares its output with the literal, a decimal one
+    /// included; a row the cast rejects never matches.
+    #[test]
+    fn test_cast_coerced_matches() {
+        let matches = |row: &str, op, value: LiteralValue| {
+            cast_coerced_matches(&CastTarget::Int4, row, op, &value)
+        };
+        assert!(matches("42", BinaryOp::Equal, LiteralValue::Integer(42)));
+        assert!(matches(
+            "42",
+            BinaryOp::Equal,
+            LiteralValue::Numeric("42.0".into())
+        ));
+        assert!(matches(
+            "42",
+            BinaryOp::GreaterThan,
+            LiteralValue::Numeric("41.5".into())
+        ));
+        assert!(!matches("abc", BinaryOp::Equal, LiteralValue::Integer(42)));
     }
 
     // ---------------------------------------------------------------
