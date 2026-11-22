@@ -5,7 +5,9 @@
 
 use std::io::Error;
 
-use crate::util::{TestContext, assert_cache_hit, assert_cache_miss, assert_row_at};
+use crate::util::{
+    TestContext, assert_cache_hit, assert_cache_miss, assert_proxy_rows_match_origin, assert_row_at,
+};
 
 mod util;
 
@@ -119,6 +121,61 @@ async fn test_numeric_literal_spelling_matches_inserted_row() -> Result<(), Erro
     assert_row_at(&res, 1, &[("id", "1")])?;
     assert_row_at(&res, 2, &[("id", "2")])?;
     let _ = assert_cache_hit(&mut ctx, m).await?;
+    Ok(())
+}
+
+/// A decimal literal past f64 precision is populated and served at its exact
+/// value, not the f64 it rounds to (PGC-185).
+#[tokio::test]
+async fn test_numeric_literal_beyond_f64_precision_serves_origin_rows() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table exact_amounts (id integer primary key, amount numeric)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into exact_amounts values (1, 0.1), (2, 0.10000000000000000001)",
+        &[],
+    )
+    .await?;
+    let sql = "select id from exact_amounts where amount = 0.10000000000000000001 order by id";
+    let m = ctx.metrics().await?;
+    ctx.simple_query(sql).await?;
+    let m = assert_cache_miss(&mut ctx, m).await?;
+    ctx.cache_settle().await?;
+
+    assert_proxy_rows_match_origin(&mut ctx, sql).await?;
+    let _ = assert_cache_hit(&mut ctx, m).await?;
+    Ok(())
+}
+
+/// Two decimal literals that round to the same f64 are different queries:
+/// the second is not answered from the first's cached result (PGC-185).
+#[tokio::test]
+async fn test_numeric_literals_equal_as_f64_do_not_share_a_result() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table shared_amounts (id integer primary key, amount numeric)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into shared_amounts values (1, 0.1), (2, 0.10000000000000000001)",
+        &[],
+    )
+    .await?;
+    warm(
+        &mut ctx,
+        "select id from shared_amounts where amount = 0.1 order by id",
+    )
+    .await?;
+
+    assert_proxy_rows_match_origin(
+        &mut ctx,
+        "select id from shared_amounts where amount = 0.10000000000000000001 order by id",
+    )
+    .await?;
     Ok(())
 }
 

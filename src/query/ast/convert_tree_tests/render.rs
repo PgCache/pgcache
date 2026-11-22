@@ -31,6 +31,27 @@ fn test_literal_value_deparse_cases() {
     }
 }
 
+/// A decimal literal keeps its exact value through conversion (PGC-185):
+/// one that differs from another only past f64 precision, or beyond f64
+/// range, converts and renders differently from its rounded neighbour.
+#[test]
+fn test_decimal_literal_beyond_f64_stays_distinct() {
+    for (exact, rounded) in [
+        ("0.10000000000000000001", "0.1"),
+        ("999999999.123456789", "999999999.1234568"),
+        ("1e-400", "0"),
+    ] {
+        let exact_tree = parse(&format!("SELECT id FROM t WHERE amount = {exact}"));
+        let rounded_tree = parse(&format!("SELECT id FROM t WHERE amount = {rounded}"));
+        assert_ne!(exact_tree, rounded_tree, "{exact} converts as {rounded}");
+        assert_ne!(
+            exact_tree.sql(),
+            rounded_tree.sql(),
+            "{exact} renders as {rounded}"
+        );
+    }
+}
+
 #[test]
 fn test_operator_deparse_cases() {
     #[rustfmt::skip]

@@ -241,6 +241,115 @@ async fn test_typecast_text_to_int4_uses_local_eval_on_cdc() -> Result<(), Error
     Ok(())
 }
 
+/// PGC-179: `WHERE text_col::numeric = N` takes CDC LocalEval, comparing the
+/// row's text as an exact decimal (`'10.00'` equals `10`).
+#[tokio::test]
+async fn test_typecast_text_to_numeric_integer_literal_uses_local_eval_on_cdc() -> Result<(), Error>
+{
+    let mut ctx = TestContext::setup().await?;
+
+    ctx.query(
+        "create table tc_text_numeric_int (id integer primary key, amount text)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into tc_text_numeric_int (id, amount) values (1, '10'), (2, '7.5')",
+        &[],
+    )
+    .await?;
+
+    let sql = "select id, amount from tc_text_numeric_int where amount::numeric = 10 order by id";
+
+    let res = ctx.simple_query(sql).await?;
+    assert_eq!(res.len(), 3);
+    assert_row_at(&res, 1, &[("id", "1"), ("amount", "10")])?;
+    ctx.cache_settle().await?;
+
+    let m_before = ctx.metrics().await?;
+    ctx.query(
+        "insert into tc_text_numeric_int (id, amount) values (3, '10.00')",
+        &[],
+    )
+    .await?;
+    ctx.cdc_apply_settle().await?;
+    let m_after = ctx.metrics().await?;
+
+    let delta = metrics_delta(&m_before, &m_after);
+    assert!(
+        delta.cache_cdc_local_eval_hits >= 1,
+        "expected LocalEval CDC hit for text::numeric against an integer, got delta {delta:?}"
+    );
+    assert_eq!(
+        delta.cache_cdc_pg_eval_hits, 0,
+        "no PgEval round-trip should be needed for text::numeric against an integer"
+    );
+
+    let m = ctx.metrics().await?;
+    let res = ctx.simple_query(sql).await?;
+    assert_eq!(res.len(), 4);
+    assert_row_at(&res, 1, &[("id", "1"), ("amount", "10")])?;
+    assert_row_at(&res, 2, &[("id", "3"), ("amount", "10.00")])?;
+    let _m = assert_cache_hit(&mut ctx, m).await?;
+
+    Ok(())
+}
+
+/// PGC-179: `WHERE text_col::numeric = '10.5'` takes CDC LocalEval with the
+/// string literal read as an exact decimal (`'10.50'` equals `'10.5'`).
+#[tokio::test]
+async fn test_typecast_text_to_numeric_string_literal_uses_local_eval_on_cdc() -> Result<(), Error>
+{
+    let mut ctx = TestContext::setup().await?;
+
+    ctx.query(
+        "create table tc_text_numeric_str (id integer primary key, amount text)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into tc_text_numeric_str (id, amount) values (1, '10.50'), (2, '7')",
+        &[],
+    )
+    .await?;
+
+    let sql =
+        "select id, amount from tc_text_numeric_str where amount::numeric = '10.5' order by id";
+
+    let res = ctx.simple_query(sql).await?;
+    assert_eq!(res.len(), 3);
+    assert_row_at(&res, 1, &[("id", "1"), ("amount", "10.50")])?;
+    ctx.cache_settle().await?;
+
+    let m_before = ctx.metrics().await?;
+    ctx.query(
+        "insert into tc_text_numeric_str (id, amount) values (3, '10.5')",
+        &[],
+    )
+    .await?;
+    ctx.cdc_apply_settle().await?;
+    let m_after = ctx.metrics().await?;
+
+    let delta = metrics_delta(&m_before, &m_after);
+    assert!(
+        delta.cache_cdc_local_eval_hits >= 1,
+        "expected LocalEval CDC hit for text::numeric against a string, got delta {delta:?}"
+    );
+    assert_eq!(
+        delta.cache_cdc_pg_eval_hits, 0,
+        "no PgEval round-trip should be needed for text::numeric against a string"
+    );
+
+    let m = ctx.metrics().await?;
+    let res = ctx.simple_query(sql).await?;
+    assert_eq!(res.len(), 4);
+    assert_row_at(&res, 1, &[("id", "1"), ("amount", "10.50")])?;
+    assert_row_at(&res, 2, &[("id", "3"), ("amount", "10.5")])?;
+    let _m = assert_cache_hit(&mut ctx, m).await?;
+
+    Ok(())
+}
+
 /// PGC-181: `WHERE text_col::bool = true` must take CDC LocalEval — the
 /// stored text is parsed locally per postgres bool rules and compared
 /// against the literal without round-tripping to origin.
