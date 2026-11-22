@@ -3,6 +3,7 @@ pub mod cast;
 pub mod compiled_predicate;
 pub mod constraint_index;
 pub mod constraints;
+mod decimal;
 pub mod decorrelate;
 pub mod evaluate;
 pub mod fingerprint;

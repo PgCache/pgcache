@@ -81,6 +81,7 @@ fn fragment_shape(expr: Scalar<'_>) -> Option<bool> {
             LiteralValue::String(_)
             | LiteralValue::StringWithCast(..)
             | LiteralValue::Integer(_)
+            | LiteralValue::Numeric(_)
             | LiteralValue::Float(_)
             | LiteralValue::Boolean(_)
             | LiteralValue::Null

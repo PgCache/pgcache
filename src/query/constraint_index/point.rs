@@ -75,6 +75,7 @@ pub(crate) fn row_value_forms(
     let typed = match kind {
         ValueKind::Integer
         | ValueKind::Decimal
+        | ValueKind::Float
         | ValueKind::Date
         | ValueKind::Timestamp
         | ValueKind::TimestampTz => {
@@ -97,6 +98,7 @@ pub(crate) fn row_value_forms(
         }
         ValueKind::Integer
         | ValueKind::Decimal
+        | ValueKind::Float
         | ValueKind::Bool
         | ValueKind::Date
         | ValueKind::Timestamp

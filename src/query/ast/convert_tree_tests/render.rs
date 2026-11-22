@@ -15,6 +15,7 @@ fn test_literal_value_deparse_cases() {
     let cases = [
         (LiteralValue::String("hello".into()),                             "'hello'"),
         (LiteralValue::Integer(42),                                        "42"),
+        (LiteralValue::Numeric("1.50".into()),                             "1.50"),
         (LiteralValue::Float(NotNan::new(3.25).expect("not NaN")),         "3.25"),
         (LiteralValue::Boolean(true),                                      "true"),
         (LiteralValue::Boolean(false),                                     "false"),
@@ -50,6 +51,53 @@ fn test_decimal_literal_beyond_f64_stays_distinct() {
             "{exact} renders as {rounded}"
         );
     }
+}
+
+/// A decimal literal renders as written: its spelling carries the type and
+/// scale of the expression it sits in (PGC-185).
+#[test]
+fn test_decimal_literal_renders_as_written() {
+    for sql in [
+        "SELECT (id / 2.0) FROM t",
+        "SELECT (price * 1.50) FROM t",
+        "SELECT id FROM t WHERE amount = 12345678901234567890",
+        "SELECT id FROM t WHERE amount > 1e400",
+        "SELECT id FROM t WHERE amount = .5",
+        "SELECT id FROM t WHERE amount = -1.50",
+    ] {
+        assert_eq!(parse(sql).sql(), sql);
+    }
+}
+
+/// A float node spelling an integer that fits `int8` is one, as origin
+/// types it; past `int8` it is a decimal.
+#[test]
+fn test_wide_integer_literal_converts_by_range() {
+    let literal_of = |sql: &str| {
+        parse(sql)
+            .nodes()
+            .find_map(|node| match &node.kind {
+                NodeKind::Literal(literal) => Some(literal.clone()),
+                _ => None,
+            })
+            .expect("a literal")
+    };
+    assert_eq!(
+        literal_of("SELECT id FROM t WHERE n = 9007199254740993"),
+        LiteralValue::Integer(9_007_199_254_740_993)
+    );
+    assert_eq!(
+        literal_of("SELECT id FROM t WHERE n = -3000000000"),
+        LiteralValue::Integer(-3_000_000_000)
+    );
+    assert_eq!(
+        literal_of("SELECT id FROM t WHERE n = 12345678901234567890"),
+        LiteralValue::Numeric("12345678901234567890".into())
+    );
+    assert_eq!(
+        literal_of("SELECT id FROM t WHERE n = 2.0"),
+        LiteralValue::Numeric("2.0".into())
+    );
 }
 
 #[test]

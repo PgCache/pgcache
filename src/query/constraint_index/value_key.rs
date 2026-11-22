@@ -6,6 +6,7 @@ use ordered_float::NotNan;
 
 use crate::query::ast::LiteralValue;
 use crate::query::constraints::{ColumnRange, ConstraintValue};
+use crate::query::decimal::Decimal;
 
 /// Which `ColumnIndex` sub-structure a column range belongs in.
 pub(super) enum Placement {
@@ -103,6 +104,12 @@ impl ValueKey {
             // over-returns, never drops a true match.
             #[allow(clippy::cast_precision_loss)]
             LiteralValue::Integer(n) => NotNan::new(*n as f64).ok().map(ValueKey::Num),
+            // The nearest double: distinct decimals may share a key, which
+            // only over-returns.
+            LiteralValue::Numeric(text) => {
+                let nearest = Decimal::parse(text)?.to_f64();
+                NotNan::new(nearest).ok().map(ValueKey::Num)
+            }
             LiteralValue::Float(f) => Some(ValueKey::Num(*f)),
             LiteralValue::String(s) | LiteralValue::StringWithCast(s, _) => {
                 Some(ValueKey::Str(s.clone()))

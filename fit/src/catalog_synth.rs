@@ -167,7 +167,7 @@ impl Synthesizer {
     ) {
         let observed = match literal {
             LiteralValue::Integer(_) => Some(TypeEvidence::Integer),
-            LiteralValue::Float(_) => Some(TypeEvidence::Float),
+            LiteralValue::Numeric(_) | LiteralValue::Float(_) => Some(TypeEvidence::Float),
             LiteralValue::String(_)
             | LiteralValue::StringWithCast(..)
             | LiteralValue::Boolean(_) => Some(TypeEvidence::Text),

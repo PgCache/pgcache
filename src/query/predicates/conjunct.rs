@@ -392,6 +392,7 @@ fn array_literal_values(rhs: Scalar<'_>) -> Option<Vec<LiteralValue>> {
             LiteralValue::String(_)
             | LiteralValue::StringWithCast(..)
             | LiteralValue::Integer(_)
+            | LiteralValue::Numeric(_)
             | LiteralValue::Float(_)
             | LiteralValue::Boolean(_)
             | LiteralValue::Null

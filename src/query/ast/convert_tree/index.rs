@@ -3,11 +3,10 @@
 //! predicate the WHERE converter; what the cache cannot use is rejected.
 
 use ecow::EcoString;
-use ordered_float::NotNan;
 use pg_query::pg_nodes as pg;
 
 use super::scalar::scalar_emit;
-use super::where_clause::where_emit;
+use super::where_clause::{decimal_const_literal, where_emit};
 use super::{ExpressionScope, ParseContext, names_extract, null_order_map, order_dir_map};
 use crate::query::ast::raw::{
     NodePtr, cast, cstr, list_is_empty, list_len, list_nodes, node_tag, node_tag_name,
@@ -193,10 +192,7 @@ unsafe fn option_value_literal(node: NodePtr) -> Result<LiteralValue, AstError> 
             ))),
             pg::NodeTag_T_Float => {
                 let text = cstr((*cast::<pg::Float>(node)).fval);
-                text.parse::<f64>()
-                    .ok()
-                    .and_then(|value| NotNan::new(value).ok())
-                    .map(LiteralValue::Float)
+                decimal_const_literal(text)
                     .ok_or_else(|| unsupported(&format!("option value {text}")))
             }
             pg::NodeTag_T_Boolean => {

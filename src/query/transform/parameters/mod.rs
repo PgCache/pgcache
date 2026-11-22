@@ -32,9 +32,10 @@ fn parameter_to_literal(param: &QueryParameter) -> AstTransformResult<LiteralVal
     }
 }
 
-/// Whether a literal becomes a bound parameter. Only the four scalar forms whose
-/// bind type PG can infer from context are parameterized. Everything else stays
-/// inline in the shape SQL:
+/// Whether a literal becomes a bound parameter. Only the scalar forms whose
+/// bind type PG can infer from context are parameterized, and a decimal, whose
+/// placeholder carries its type (`$N::numeric`). Everything else stays inline
+/// in the shape SQL:
 /// - `StringWithCast`/`Array` carry an explicit `::cast` that disambiguates their
 ///   type; binding them as text would drop the cast and rely on context inference,
 ///   which is not always sound (e.g. `'2024-01-01'::date`, `'{1,2}'::int4[]`).
@@ -48,6 +49,7 @@ pub(crate) fn literal_is_parameterizable(literal: &LiteralValue) -> bool {
     match literal {
         LiteralValue::String(_)
         | LiteralValue::Integer(_)
+        | LiteralValue::Numeric(_)
         | LiteralValue::Float(_)
         | LiteralValue::Boolean(_) => true,
         LiteralValue::StringWithCast(_, _)

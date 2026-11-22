@@ -151,6 +151,8 @@ mod tests {
             ("modulo by zero", "SELECT id FROM t WHERE x = 10 % 0"),
             // Pre-bind: $1 is a Parameter literal, not numeric.
             ("parameter", "SELECT id FROM t WHERE x = $1 % 10"),
+            // The scale of a numeric result is origin's to work out.
+            ("decimal operand", "SELECT id FROM t WHERE x = 1 + 2.5"),
         ] {
             assert!(
                 where_rhs_is_arithmetic(&parse_and_fold(sql)),
@@ -161,9 +163,7 @@ mod tests {
 
     #[test]
     fn test_fold_integer_overflow_left_unfolded() {
-        // pg_query parses out-of-i32-range literals as Float, so this case
-        // can only arise from binary parameter substitution binding a real
-        // i64. Test `literal_arithmetic_fold` directly with i64 values.
+        // Test `literal_arithmetic_fold` directly with i64 values.
         let result = literal_arithmetic_fold(
             &LiteralValue::Integer(i64::MAX),
             ArithmeticOp::Add,
@@ -180,15 +180,6 @@ mod tests {
             result.is_none(),
             "i64::MIN / -1 overflow should leave node unfolded"
         );
-    }
-
-    #[test]
-    fn test_fold_integer_plus_float_promotes() {
-        let q = parse_and_fold("SELECT id FROM t WHERE x = 1 + 2.5");
-        let LiteralValue::Float(f) = where_rhs_literal(&q) else {
-            panic!("expected float result from int+float");
-        };
-        assert!((f.into_inner() - 3.5).abs() < 1e-9);
     }
 
     fn int8_param(value: i64) -> QueryParameters {

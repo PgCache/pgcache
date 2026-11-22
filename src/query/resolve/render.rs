@@ -313,6 +313,11 @@ impl Bound<'_> {
         if let Some(literals) = self.mode.parameter_slot(literal) {
             literals.push(literal.clone());
             let _ = write!(buf, "${}", literals.len());
+            // An untyped placeholder takes its type from context; a decimal
+            // literal is `numeric` whatever it meets (`int_col = 2.0`).
+            if matches!(literal, LiteralValue::Numeric(_)) {
+                buf.push_str("::numeric");
+            }
         } else {
             literal.deparse(buf);
         }
@@ -1307,6 +1312,20 @@ mod tests {
             }
             assert_eq!(restored, bound.sql(), "{sql}");
         }
+    }
+
+    /// A decimal literal's placeholder carries its type: an untyped one
+    /// would take the column's (`id = '2.0'` as an integer) (PGC-185).
+    #[test]
+    fn test_shape_binds_a_decimal_as_numeric() {
+        let catalog = binding_catalog();
+        let shape = bound("SELECT id FROM users WHERE id = 2.0", &catalog).shape();
+        assert!(shape.sql.contains("id = $1::numeric"), "{}", shape.sql);
+        assert_eq!(shape.literals, vec![LiteralValue::Numeric("2.0".into())]);
+        let other = bound("SELECT id FROM users WHERE id = 3.50", &catalog).shape();
+        assert_eq!(shape.key, other.key);
+        let integer = bound("SELECT id FROM users WHERE id = 2", &catalog).shape();
+        assert_ne!(shape.key, integer.key);
     }
 
     #[test]

@@ -77,6 +77,7 @@ fn limit_literal_value(literal: &LiteralValue) -> Option<LimitValue> {
         LiteralValue::Parameter(_) => Some(LimitValue::Placeholder),
         LiteralValue::String(_)
         | LiteralValue::StringWithCast(..)
+        | LiteralValue::Numeric(_)
         | LiteralValue::Float(_)
         | LiteralValue::Boolean(_)
         | LiteralValue::NullWithCast(_)

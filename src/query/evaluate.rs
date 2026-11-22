@@ -10,6 +10,7 @@ use crate::query::cast::{
     CastTarget, cast_target_is_coercion_supported, comparison_canonicalize,
     is_canonical_date_literal,
 };
+use crate::query::decimal::Decimal;
 use crate::query::resolve::ResolvedQuery;
 use crate::query::typed_compare::{ColumnCompare, literal_locally_comparable};
 
@@ -44,6 +45,18 @@ pub fn literal_compare(left: &LiteralValue, op: BinaryOp, right: &LiteralValue) 
                 return false;
             };
             a.cmp(b)
+        }
+        (LiteralValue::Integer(a), LiteralValue::Numeric(text)) => {
+            let Some(b) = Decimal::parse(text) else {
+                return false;
+            };
+            Decimal::from_int(i128::from(*a)).cmp(&b)
+        }
+        (LiteralValue::Numeric(text), LiteralValue::Integer(b)) => {
+            let Some(a) = Decimal::parse(text) else {
+                return false;
+            };
+            a.cmp(&Decimal::from_int(i128::from(*b)))
         }
         // String↔String compares lexicographically. ISO 8601 dates
         // (`YYYY-MM-DD`) sort chronologically by bytes, so this serves the

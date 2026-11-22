@@ -26,6 +26,7 @@ use postgres_types::{Kind, Type};
 use crate::catalog::{ColumnMetadata, TextOrder};
 use crate::query::ast::{BinaryOp, Deparse, LiteralValue};
 use crate::query::cast::bool_literal_parse;
+use crate::query::decimal::Decimal;
 use crate::query::literal_settings::{DateOrder, LiteralSettings};
 
 /// How a column's values compare, derived from its type.
@@ -33,8 +34,11 @@ use crate::query::literal_settings::{DateOrder, LiteralSettings};
 pub enum ValueKind {
     /// `int2`, `int4`, `int8`, `oid`: exact integers.
     Integer,
-    /// `numeric`, `float4`, `float8`: exact decimal comparison of the text.
+    /// `numeric`: exact decimal comparison of the text.
     Decimal,
+    /// `float4`, `float8`: decimal comparison of the text, against a literal
+    /// rounded to the double origin converts it to.
+    Float,
     Bool,
     Date,
     /// `timestamp` without time zone: a civil date-time.
@@ -64,7 +68,8 @@ impl ValueKind {
         }
         match *ty {
             Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => Self::Integer,
-            Type::NUMERIC | Type::FLOAT4 | Type::FLOAT8 => Self::Decimal,
+            Type::NUMERIC => Self::Decimal,
+            Type::FLOAT4 | Type::FLOAT8 => Self::Float,
             Type::BOOL => Self::Bool,
             Type::DATE => Self::Date,
             Type::TIMESTAMP => Self::Timestamp,
@@ -81,7 +86,8 @@ impl ValueKind {
     pub(crate) fn of_cast_name(name: &str) -> Self {
         match name {
             "int2" | "int4" | "int8" | "oid" => Self::Integer,
-            "numeric" | "float4" | "float8" => Self::Decimal,
+            "numeric" => Self::Decimal,
+            "float4" | "float8" => Self::Float,
             "bool" => Self::Bool,
             "date" => Self::Date,
             "timestamp" => Self::Timestamp,
@@ -139,6 +145,7 @@ impl ColumnCompare {
             },
             ValueKind::Integer
             | ValueKind::Decimal
+            | ValueKind::Float
             | ValueKind::Bool
             | ValueKind::Date
             | ValueKind::Timestamp
@@ -280,7 +287,9 @@ impl TypedValue {
                 Some(n) => Self::Integer(n),
                 None => Self::Decimal(decimal),
             },
-            (ValueKind::Decimal, Self::Integer(n)) => Self::Decimal(Decimal::from_int(n)),
+            (ValueKind::Decimal | ValueKind::Float, Self::Integer(n)) => {
+                Self::Decimal(Decimal::from_int(n))
+            }
             (_, value) => value,
         }
     }
@@ -326,127 +335,6 @@ impl TypedValue {
     }
 }
 
-/// An exact decimal: sign, digits with the point removed, and the exponent
-/// such that value = digits × 10^exponent. Normalised (no leading or trailing
-/// zeros in `digits`) so equal values compare equal.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Decimal {
-    negative: bool,
-    digits: Vec<u8>,
-    exponent: i32,
-}
-
-impl Decimal {
-    fn from_int(n: i128) -> Self {
-        // An integer's decimal text always parses.
-        Self::parse(&n.to_string()).unwrap_or(Self {
-            negative: false,
-            digits: Vec::new(),
-            exponent: 0,
-        })
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        let (negative, rest) = sign_split(text.trim());
-        let (mantissa, exponent) = match rest.split_once(['e', 'E']) {
-            Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
-            None => (rest, 0),
-        };
-        let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-        if int_part.is_empty() && frac_part.is_empty() {
-            return None;
-        }
-        if !digits_only(int_part) || !digits_only(frac_part) {
-            return None;
-        }
-        let digits = int_part
-            .bytes()
-            .chain(frac_part.bytes())
-            .map(|b| b - b'0')
-            .collect();
-        let exponent = exponent - i32::try_from(frac_part.len()).ok()?;
-        Some(Self::normalised(negative, digits, exponent))
-    }
-
-    /// Strip leading and trailing zeros so equal values compare equal; zero
-    /// is unsigned with exponent 0.
-    fn normalised(negative: bool, mut digits: Vec<u8>, mut exponent: i32) -> Self {
-        while digits.last() == Some(&0) {
-            digits.pop();
-            exponent += 1;
-        }
-        let leading = digits.iter().take_while(|d| **d == 0).count();
-        digits.drain(..leading);
-        if digits.is_empty() {
-            return Self {
-                negative: false,
-                digits,
-                exponent: 0,
-            };
-        }
-        Self {
-            negative,
-            digits,
-            exponent,
-        }
-    }
-
-    /// The integer this is, when it is one that fits.
-    fn to_integer(&self) -> Option<i128> {
-        let exponent = u32::try_from(self.exponent).ok()?;
-        let magnitude = self.digits.iter().try_fold(0_i128, |acc, digit| {
-            acc.checked_mul(10)?.checked_add(i128::from(*digit))
-        })?;
-        let magnitude = magnitude.checked_mul(10_i128.checked_pow(exponent)?)?;
-        Some(if self.negative { -magnitude } else { magnitude })
-    }
-
-    /// -1, 0 or 1: the order of signs, zero between.
-    fn sign(&self) -> i8 {
-        match (self.digits.is_empty(), self.negative) {
-            (true, _) => 0,
-            (false, true) => -1,
-            (false, false) => 1,
-        }
-    }
-
-    /// The nearest `f64`: exact for what fits, approximate beyond (an index
-    /// key may over-return; the precise comparison stays exact).
-    fn to_f64(&self) -> f64 {
-        let digits: String = self.digits.iter().map(|d| char::from(b'0' + d)).collect();
-        let text = format!(
-            "{}{}e{}",
-            if self.negative { "-" } else { "" },
-            if digits.is_empty() { "0" } else { &digits },
-            self.exponent
-        );
-        text.parse().unwrap_or(0.0)
-    }
-
-    /// Position of the most significant digit relative to the point.
-    fn magnitude(&self) -> i64 {
-        i64::try_from(self.digits.len()).unwrap_or(i64::MAX) + i64::from(self.exponent)
-    }
-}
-
-impl Ord for Decimal {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let by_sign = self.sign().cmp(&other.sign());
-        if by_sign != Ordering::Equal {
-            return by_sign;
-        }
-        let magnitude = self
-            .magnitude()
-            .cmp(&other.magnitude())
-            .then_with(|| self.digits.cmp(&other.digits));
-        if self.negative {
-            magnitude.reverse()
-        } else {
-            magnitude
-        }
-    }
-}
-
 /// `(negative, rest)` for an optional leading sign.
 fn sign_split(text: &str) -> (bool, &str) {
     if let Some(rest) = text.strip_prefix('-') {
@@ -458,12 +346,6 @@ fn sign_split(text: &str) -> (bool, &str) {
 
 fn digits_only(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_digit())
-}
-
-impl PartialOrd for Decimal {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 /// Whether the classifier may keep `column op literal` local: the literal
@@ -489,6 +371,7 @@ pub fn literal_locally_comparable(
         LiteralValue::String(_)
         | LiteralValue::StringWithCast(..)
         | LiteralValue::Integer(_)
+        | LiteralValue::Numeric(_)
         | LiteralValue::Float(_)
         | LiteralValue::Boolean(_) => literal_parse(kind, literal).is_some(),
     }
@@ -536,6 +419,7 @@ impl TypedLiteral {
             LiteralValue::String(_)
             | LiteralValue::StringWithCast(..)
             | LiteralValue::Integer(_)
+            | LiteralValue::Numeric(_)
             | LiteralValue::Float(_)
             | LiteralValue::Boolean(_) => {
                 literal_parse(kind, literal).map_or(LiteralParse::Undecidable, LiteralParse::Value)
@@ -619,7 +503,7 @@ impl TypedValue {
 fn special_parse(kind: ValueKind, text: &str) -> Option<TypedValue> {
     let word = text.trim().to_ascii_lowercase();
     match kind {
-        ValueKind::Decimal => match word.as_str() {
+        ValueKind::Decimal | ValueKind::Float => match word.as_str() {
             "nan" => Some(TypedValue::NaN),
             "infinity" | "+infinity" | "inf" | "+inf" => {
                 Some(TypedValue::Infinite { negative: false })
@@ -687,6 +571,7 @@ pub fn literal_canonical_text(
         }
         ValueKind::Integer
         | ValueKind::Decimal
+        | ValueKind::Float
         | ValueKind::Bool
         | ValueKind::Text
         | ValueKind::Bpchar
@@ -789,7 +674,11 @@ fn civil_parse_date(date: Date, time: Option<&str>) -> Option<DateTime> {
 /// Parse a predicate literal as `kind`. A typed literal (`'…'::type`) must
 /// name the same kind as the column.
 fn literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedValue> {
-    match literal {
+    let numeric_kind = matches!(
+        kind,
+        ValueKind::Integer | ValueKind::Decimal | ValueKind::Float
+    );
+    let value = match literal {
         LiteralValue::String(s) => text_parse(kind, s),
         LiteralValue::StringWithCast(s, cast) => {
             if ValueKind::of_cast_name(cast) != kind {
@@ -800,15 +689,12 @@ fn literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedValue> 
         // A bare number or boolean only ever meets a numeric or boolean
         // column at origin; its text parses as that kind (an integer column
         // against a fractional literal compares as numeric, as at origin).
-        LiteralValue::Integer(n) if matches!(kind, ValueKind::Integer | ValueKind::Decimal) => {
-            Some(TypedValue::Integer(i128::from(*n)))
-        }
+        LiteralValue::Integer(n) if numeric_kind => Some(TypedValue::Integer(i128::from(*n))),
         LiteralValue::Boolean(b) if kind == ValueKind::Bool => Some(TypedValue::Bool(*b)),
+        LiteralValue::Numeric(text) if numeric_kind => text_parse(kind, text),
+        LiteralValue::Numeric(_) => None,
         LiteralValue::Integer(_) | LiteralValue::Float(_) | LiteralValue::Boolean(_) => {
-            if !matches!(
-                kind,
-                ValueKind::Integer | ValueKind::Decimal | ValueKind::Bool
-            ) {
+            if !numeric_kind && kind != ValueKind::Bool {
                 return None;
             }
             let mut text = String::new();
@@ -820,6 +706,30 @@ fn literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedValue> 
         | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_)
         | LiteralValue::Array(..) => None,
+    }?;
+    if kind == ValueKind::Float {
+        float8_literal(value)
+    } else {
+        Some(value)
+    }
+}
+
+/// A literal's value in a float column: origin converts the literal to a
+/// double before comparing, so it is the double's value that is compared.
+/// `None` beyond the double range, where origin raises.
+fn float8_literal(value: TypedValue) -> Option<TypedValue> {
+    match value {
+        TypedValue::Integer(n) => Decimal::from_int(n)
+            .float8_rounded()
+            .map(TypedValue::Decimal),
+        TypedValue::Decimal(decimal) => decimal.float8_rounded().map(TypedValue::Decimal),
+        value @ (TypedValue::Bool(_)
+        | TypedValue::Date(_)
+        | TypedValue::Timestamp(_)
+        | TypedValue::TimestampTz(_)
+        | TypedValue::Text(_)
+        | TypedValue::Infinite { .. }
+        | TypedValue::NaN) => Some(value),
     }
 }
 
@@ -831,7 +741,7 @@ fn text_parse(kind: ValueKind, text: &str) -> Option<TypedValue> {
             // `'10.0'` against an integer column compares as numeric.
             Err(_) => Decimal::parse(text).map(TypedValue::Decimal),
         },
-        ValueKind::Decimal => {
+        ValueKind::Decimal | ValueKind::Float => {
             special_parse(kind, text).or_else(|| Decimal::parse(text).map(TypedValue::Decimal))
         }
         ValueKind::Bool => bool_literal_parse(text).map(TypedValue::Bool),
@@ -1120,6 +1030,71 @@ mod tests {
         assert_eq!(cmp(&Type::NUMERIC, text("-1"), "-2", LessThan), Some(true));
     }
 
+    /// A decimal literal compares at its exact value in a numeric or
+    /// integer column, however far past a double's precision (PGC-185).
+    #[test]
+    fn test_decimal_literal_is_exact_in_a_numeric_column() {
+        let numeric = |text: &str| LiteralValue::Numeric(text.into());
+        let exact = numeric("0.10000000000000000001");
+        assert_eq!(
+            cmp(&Type::NUMERIC, exact.clone(), "0.1", Equal),
+            Some(false)
+        );
+        assert_eq!(
+            cmp(&Type::NUMERIC, exact, "0.10000000000000000001", Equal),
+            Some(true)
+        );
+        assert_eq!(
+            cmp(
+                &Type::NUMERIC,
+                numeric("12345678901234567890"),
+                "12345678901234567000",
+                Equal
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            cmp(&Type::NUMERIC, numeric("1.50"), "1.5", Equal),
+            Some(true)
+        );
+        assert_eq!(cmp(&Type::INT4, numeric("2.0"), "2", Equal), Some(true));
+        assert_eq!(
+            cmp(&Type::INT4, numeric("1.5"), "2", GreaterThan),
+            Some(true)
+        );
+        assert_eq!(cmp(&Type::BOOL, numeric("1.0"), "t", Equal), None);
+        assert_eq!(cmp(&Type::TEXT, numeric("1.0"), "1.0", Equal), None);
+    }
+
+    /// In a float column a literal is the double origin converts it to, so
+    /// one that differs from a row only past a double's precision matches.
+    #[test]
+    fn test_literal_rounds_to_a_double_in_a_float_column() {
+        let numeric = |text: &str| LiteralValue::Numeric(text.into());
+        for ty in [&Type::FLOAT8, &Type::FLOAT4] {
+            assert_eq!(
+                cmp(ty, numeric("0.10000000000000000001"), "0.1", Equal),
+                Some(true)
+            );
+            assert_eq!(
+                cmp(ty, text("0.10000000000000000001"), "0.1", Equal),
+                Some(true)
+            );
+            assert_eq!(cmp(ty, numeric("0.2"), "0.1", LessThan), Some(true));
+        }
+        assert_eq!(
+            cmp(
+                &Type::FLOAT8,
+                LiteralValue::Integer(9_007_199_254_740_993),
+                "9007199254740992",
+                Equal
+            ),
+            Some(true)
+        );
+        // Beyond the double range the conversion raises on origin.
+        assert_eq!(cmp(&Type::FLOAT8, numeric("1e400"), "1", LessThan), None);
+    }
+
     #[test]
     fn test_date_and_timestamp_spellings_compare_as_values() {
         assert_eq!(
@@ -1255,6 +1230,10 @@ mod tests {
             cmp(&Type::TIMESTAMP, ts, "2024-01-15 10:00:00", Equal),
             None
         );
+        // A float-typed literal makes a numeric column compare as doubles.
+        let float = LiteralValue::StringWithCast("0.1".into(), "float8".into());
+        assert_eq!(cmp(&Type::NUMERIC, float.clone(), "0.1", Equal), None);
+        assert_eq!(cmp(&Type::FLOAT8, float, "0.1", Equal), Some(true));
     }
 
     #[test]

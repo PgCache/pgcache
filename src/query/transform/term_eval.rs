@@ -178,6 +178,7 @@ fn fold(expr: Scalar<'_>, context: &SessionTermContext) -> Result<Folded, TermFo
             value @ (LiteralValue::String(_)
             | LiteralValue::StringWithCast(..)
             | LiteralValue::Integer(_)
+            | LiteralValue::Numeric(_)
             | LiteralValue::Float(_)
             | LiteralValue::Boolean(_)
             | LiteralValue::Null
@@ -281,6 +282,7 @@ fn cast_fold(cast: TypeCast<'_>, context: &SessionTermContext) -> Result<Folded,
         )),
         Folded::Literal(
             LiteralValue::Integer(_)
+            | LiteralValue::Numeric(_)
             | LiteralValue::Float(_)
             | LiteralValue::Boolean(_)
             | LiteralValue::Parameter(_)

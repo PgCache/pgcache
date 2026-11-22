@@ -64,6 +64,7 @@ fn parameter_bigint_decode(parameter: &QueryParameter) -> AstTransformResult<Opt
         LiteralValue::Integer(value) => Ok(Some(value)),
         LiteralValue::String(_)
         | LiteralValue::StringWithCast(..)
+        | LiteralValue::Numeric(_)
         | LiteralValue::Float(_)
         | LiteralValue::Boolean(_)
         | LiteralValue::Null

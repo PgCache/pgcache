@@ -321,6 +321,7 @@ impl Pass<'_> {
                 }
             }
             LiteralValue::Integer(_)
+            | LiteralValue::Numeric(_)
             | LiteralValue::Float(_)
             | LiteralValue::Boolean(_)
             | LiteralValue::Null
@@ -341,6 +342,7 @@ impl Pass<'_> {
             Some(
                 ValueKind::Integer
                 | ValueKind::Decimal
+                | ValueKind::Float
                 | ValueKind::Bool
                 | ValueKind::Text
                 | ValueKind::Bpchar

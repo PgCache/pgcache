@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 #[cfg(feature = "proxy")]
 use crate::query::ast::BinaryOp;
 use crate::query::ast::LiteralValue;
+use crate::query::decimal::Decimal;
 #[cfg(feature = "proxy")]
 use crate::query::typed_compare::typed_compare;
 use crate::query::typed_compare::{ColumnCompare, ColumnValue};
@@ -224,6 +225,15 @@ fn literal_eq(a: &LiteralValue, b: &LiteralValue) -> Option<bool> {
 fn literal_order(a: &LiteralValue, b: &LiteralValue) -> Option<Ordering> {
     match (a, b) {
         (LiteralValue::Integer(a), LiteralValue::Integer(b)) => Some(a.cmp(b)),
+        (LiteralValue::Numeric(a), LiteralValue::Numeric(b)) => {
+            Some(Decimal::parse(a)?.cmp(&Decimal::parse(b)?))
+        }
+        (LiteralValue::Integer(i), LiteralValue::Numeric(text)) => {
+            Some(Decimal::from_int(i128::from(*i)).cmp(&Decimal::parse(text)?))
+        }
+        (LiteralValue::Numeric(text), LiteralValue::Integer(i)) => {
+            Some(Decimal::parse(text)?.cmp(&Decimal::from_int(i128::from(*i))))
+        }
         (LiteralValue::Float(a), LiteralValue::Float(b)) => Some(a.cmp(b)),
         (LiteralValue::Integer(i), LiteralValue::Float(f)) => {
             Some(int_float_cmp(*i, (*f).into_inner()))

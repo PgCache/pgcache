@@ -179,6 +179,93 @@ async fn test_numeric_literals_equal_as_f64_do_not_share_a_result() -> Result<()
     Ok(())
 }
 
+/// A decimal literal in an expression keeps its type and scale: `id / 2.0`
+/// is a numeric division and `price * 1.50` carries three decimals (PGC-185).
+#[tokio::test]
+async fn test_decimal_literal_in_expression_keeps_type_and_scale() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table scaled_items (id integer primary key, price numeric(10,2))",
+        &[],
+    )
+    .await?;
+    ctx.query("insert into scaled_items values (1, 10.00), (3, 2.50)", &[])
+        .await?;
+    for sql in [
+        "select id, id / 2.0 as half, price * 1.50 as scaled from scaled_items \
+         where id > 0 order by id",
+        "select id from scaled_items where id / 2.0 > 0.4 order by id",
+    ] {
+        let m = ctx.metrics().await?;
+        ctx.simple_query(sql).await?;
+        let m = assert_cache_miss(&mut ctx, m).await?;
+        ctx.cache_settle().await?;
+
+        assert_proxy_rows_match_origin(&mut ctx, sql).await?;
+        let _ = assert_cache_hit(&mut ctx, m).await?;
+    }
+    Ok(())
+}
+
+/// An integer literal past a double's precision matches exactly, whether it
+/// fits `bigint` or needs `numeric` (PGC-185).
+#[tokio::test]
+async fn test_wide_integer_literal_matches_exactly() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table wide_ids (id integer primary key, big bigint, huge numeric(20,0))",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into wide_ids values \
+         (1, 9007199254740993, 12345678901234567890), \
+         (2, 9007199254740992, 12345678901234567000)",
+        &[],
+    )
+    .await?;
+    for sql in [
+        "select id from wide_ids where big = 9007199254740993 order by id",
+        "select id from wide_ids where huge = 12345678901234567890 order by id",
+    ] {
+        let m = ctx.metrics().await?;
+        ctx.simple_query(sql).await?;
+        let m = assert_cache_miss(&mut ctx, m).await?;
+        ctx.cache_settle().await?;
+
+        assert_proxy_rows_match_origin(&mut ctx, sql).await?;
+        let _ = assert_cache_hit(&mut ctx, m).await?;
+    }
+    Ok(())
+}
+
+/// A `float8` column compares against the double a decimal literal converts
+/// to, so a row equal to that double joins the result over CDC.
+#[tokio::test]
+async fn test_decimal_literal_rounds_to_double_in_float_column() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table ratios (id integer primary key, ratio float8)",
+        &[],
+    )
+    .await?;
+    ctx.query("insert into ratios values (1, 0.1), (2, 0.2)", &[])
+        .await?;
+    let sql = "select id from ratios where ratio = 0.10000000000000000001 order by id";
+    warm(&mut ctx, sql).await?;
+
+    ctx.origin_query("insert into ratios values (3, 0.1)", &[])
+        .await?;
+    ctx.cdc_apply_settle().await?;
+    let m = ctx.metrics().await?;
+    let res = ctx.simple_query(sql).await?;
+    assert_eq!(res.len(), 4, "both rows equal to the double 0.1");
+    assert_row_at(&res, 1, &[("id", "1")])?;
+    assert_row_at(&res, 2, &[("id", "3")])?;
+    let _ = assert_cache_hit(&mut ctx, m).await?;
+    Ok(())
+}
+
 /// A date spelled with time of day matches the `date` column's wire text,
 /// and an update moving a row into the predicate is applied in place.
 #[tokio::test]

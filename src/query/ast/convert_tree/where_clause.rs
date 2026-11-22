@@ -5,7 +5,6 @@
 //! a routing decision (forward to origin), not a parse failure.
 
 use ecow::EcoString;
-use ordered_float::NotNan;
 use pg_query::pg_nodes as pg;
 
 use super::scalar::{array_emit, operator_emit, operator_name_single, scalar_emit};
@@ -20,6 +19,7 @@ use crate::query::ast::rope::{NodeKind, TreeBuilder};
 use crate::query::ast::{
     AstError, BinaryOp, LiteralValue, MultiOp, ScalarOp, SubLinkType, UnaryOp, WhereParseError,
 };
+use crate::query::decimal::{Decimal, integer_spelled};
 
 // ---------- Literal / column / param extraction ----------
 
@@ -35,13 +35,9 @@ pub(super) unsafe fn const_value_extract(
             pg::NodeTag_T_Integer => Ok(LiteralValue::Integer(val.ival.ival as i64)),
             pg::NodeTag_T_Float => {
                 let s = cstr(val.fval.fval);
-                s.parse::<f64>()
-                    .ok()
-                    .and_then(|v| NotNan::new(v).ok())
-                    .map(LiteralValue::Float)
-                    .ok_or_else(|| WhereParseError::InvalidConstValue {
-                        value: s.to_owned(),
-                    })
+                decimal_const_literal(s).ok_or_else(|| WhereParseError::InvalidConstValue {
+                    value: s.to_owned(),
+                })
             }
             pg::NodeTag_T_Boolean => Ok(LiteralValue::Boolean(val.boolval.boolval)),
             pg::NodeTag_T_String => Ok(LiteralValue::String(cstr(val.sval.sval).into())),
@@ -49,6 +45,16 @@ pub(super) unsafe fn const_value_extract(
             _ => Ok(LiteralValue::Null),
         }
     }
+}
+
+/// The literal a float node's text is. The parser hands over an integer too
+/// wide for `int4` as a float node, and origin types one that fits `int8`
+/// as `int8`; anything else is a decimal, kept as written.
+pub(super) fn decimal_const_literal(text: &str) -> Option<LiteralValue> {
+    if let Some(integer) = integer_spelled(text).and_then(|n| i64::try_from(n).ok()) {
+        return Some(LiteralValue::Integer(integer));
+    }
+    Decimal::parse(text).map(|_| LiteralValue::Numeric(text.into()))
 }
 
 /// The `(table, column)` a column reference names.

@@ -86,7 +86,7 @@ pub(crate) fn bind_text_write(buf: &mut BytesMut, bytes: &[u8]) -> CacheResult<(
 /// Append a shape literal as a text-format Bind parameter — the raw value, not a
 /// SQL literal (no quoting). Renders directly into `buf` to keep the serve hot
 /// path allocation-free (int/bool/string render without a heap value; only the
-/// rare `Float` path uses an inline `EcoString`). Only the four forms
+/// rare `Float` path uses an inline `EcoString`). Only the forms
 /// `literal_is_parameterizable` admits reach a shape's literals; any other is a
 /// logic error and binds empty under a debug assertion.
 pub(crate) fn bind_value_write(buf: &mut BytesMut, literal: &LiteralValue) -> CacheResult<()> {
@@ -97,6 +97,7 @@ pub(crate) fn bind_value_write(buf: &mut BytesMut, literal: &LiteralValue) -> Ca
             bind_text_write(buf, itoa_buf.format(*i).as_bytes())
         }
         LiteralValue::Boolean(v) => bind_text_write(buf, if *v { b"t" } else { b"f" }),
+        LiteralValue::Numeric(text) => bind_text_write(buf, text.as_bytes()),
         LiteralValue::Float(f) => {
             let mut s = EcoString::new();
             let _ = write!(s, "{}", f.into_inner());

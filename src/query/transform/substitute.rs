@@ -218,7 +218,7 @@ mod tests {
             ("SELECT id FROM users WHERE id = $1 / 0", params(&[int("7")]), "SELECT id FROM users WHERE id = (7 / 0)"),
             ("SELECT id FROM users WHERE id = (1 + 2) / 0", params(&[]), "SELECT id FROM users WHERE id = (3 / 0)"),
             ("SELECT id FROM users WHERE id = id + $1 * 2", params(&[int("3")]), "SELECT id FROM users WHERE id = (id + 6)"),
-            ("SELECT id FROM users WHERE total = $1 * 1.5", params(&[int("2")]), "SELECT id FROM users WHERE total = 3"),
+            ("SELECT id FROM users WHERE total = $1 * 1.5", params(&[int("2")]), "SELECT id FROM users WHERE total = (2 * 1.5)"),
             ("SELECT id FROM users WHERE id = 1 + 2", params(&[]), "SELECT id FROM users WHERE id = 3"),
             ("SELECT id FROM users WHERE id = $1 AND EXISTS (SELECT 1 FROM orders WHERE amount = $2 + 1)", params(&[int("1"), int("2")]), "SELECT id FROM users WHERE id = 1 AND EXISTS (SELECT 1 FROM orders WHERE amount = 3)"),
             ("SELECT count(*) FILTER (WHERE id = $1) FROM users ORDER BY $2 + 1", params(&[int("1"), int("0")]), "SELECT COUNT(*) FILTER (WHERE id = 1) FROM users ORDER BY 1 ASC"),

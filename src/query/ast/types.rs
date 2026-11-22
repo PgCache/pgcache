@@ -7,6 +7,7 @@ use postgres_protocol::escape;
 use strum_macros::{AsRefStr, EnumString};
 
 use super::Deparse;
+use crate::query::decimal::Decimal;
 
 // Core literal value types that can appear in SQL expressions.
 //
@@ -19,6 +20,12 @@ pub enum LiteralValue {
     String(EcoString),
     StringWithCast(EcoString, EcoString),
     Integer(i64),
+    /// A decimal literal as written (`1.50`, `1e3`, an integer too wide for
+    /// `Integer`). The spelling is part of the query: `2.0` is not `2` and
+    /// `1.50` is not `1.5` to the type and scale of an expression (PGC-185).
+    /// Comparisons read its value through `Decimal`.
+    Numeric(EcoString),
+    /// A `float4`/`float8` value: a bound parameter's, or an index key.
     Float(NotNan<f64>),
     Boolean(bool),
     Null,
@@ -85,6 +92,10 @@ impl LiteralValue {
             (Some(row_str), LiteralValue::Integer(constraint_int)) => {
                 row_str.parse::<i64>().ok() == Some(*constraint_int)
             }
+            (Some(row_str), LiteralValue::Numeric(constraint_text)) => {
+                Decimal::parse(constraint_text)
+                    .is_some_and(|constraint| Decimal::parse(row_str) == Some(constraint))
+            }
             (Some(row_str), LiteralValue::Float(constraint_float)) => {
                 row_str
                     .parse::<f64>()
@@ -125,6 +136,7 @@ impl Deparse for LiteralValue {
                 use std::fmt::Write;
                 let _ = write!(buf, "{i}");
             }
+            LiteralValue::Numeric(text) => buf.push_str(text),
             LiteralValue::Float(f) => {
                 use std::fmt::Write;
                 let _ = write!(buf, "{}", f.into_inner());
@@ -215,6 +227,7 @@ fn array_element_text_render(elem: &LiteralValue, out: &mut String) {
         LiteralValue::Integer(n) => {
             let _ = write!(out, "{n}");
         }
+        LiteralValue::Numeric(text) => out.push_str(text),
         LiteralValue::Float(f) => {
             let _ = write!(out, "{}", f.into_inner());
         }
