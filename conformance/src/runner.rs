@@ -85,31 +85,31 @@ pub async fn run(cli: Cli) -> Result<()> {
     pgcache.ping().await?;
     tracing::info!("preflight ok: origin and pgcache reachable");
 
-    fixtures::onek_load(origin.client(), ep.publication.as_deref())
+    fixtures::onek_load(origin.client())
         .await
         .context("loading onek fixture")?;
-    fixtures::test_setup_load(origin.client(), ep.publication.as_deref())
+    fixtures::test_setup_load(origin.client())
         .await
         .context("loading test_setup shared environment")?;
-    fixtures::join_tables_load(origin.client(), ep.publication.as_deref())
+    fixtures::join_tables_load(origin.client())
         .await
         .context("loading join fixtures")?;
-    fixtures::select_tables_load(origin.client(), ep.publication.as_deref())
+    fixtures::select_tables_load(origin.client())
         .await
         .context("loading select fixtures")?;
-    fixtures::aggregates_tables_load(origin.client(), ep.publication.as_deref())
+    fixtures::aggregates_tables_load(origin.client())
         .await
         .context("loading aggregate fixtures")?;
-    fixtures::subselect_tables_load(origin.client(), ep.publication.as_deref())
+    fixtures::subselect_tables_load(origin.client())
         .await
         .context("loading subselect fixtures")?;
-    fixtures::window_tables_load(origin.client(), ep.publication.as_deref())
+    fixtures::window_tables_load(origin.client())
         .await
         .context("loading window fixtures")?;
-    fixtures::with_tables_load(origin.client(), ep.publication.as_deref())
+    fixtures::with_tables_load(origin.client())
         .await
         .context("loading with fixtures")?;
-    fixtures::case_tables_load(origin.client(), ep.publication.as_deref())
+    fixtures::case_tables_load(origin.client())
         .await
         .context("loading case fixtures")?;
 
@@ -123,9 +123,9 @@ pub async fn run(cli: Cli) -> Result<()> {
     };
     let cdc_timeout = Duration::from_secs(cli.cdc_timeout_secs);
 
-    // The fixture COPY must reach pgcache before the first query, or it
-    // diverges against an empty cache. Only meaningful when replication
-    // is wired up (publication given).
+    // Let pgcache's stream pass the fixture load before the first query, so
+    // no registration races it. Only meaningful when replication is wired
+    // up (publication given).
     if ep.publication.is_some() {
         let target = origin
             .current_wal_lsn()
@@ -133,8 +133,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             .context("WAL LSN after fixture load")?;
         cdc_settling::settle(&status, target, cdc_timeout)
             .await
-            .context("waiting for onek fixture to replicate to pgcache")?;
-        tracing::info!("onek fixture replicated to pgcache");
+            .context("waiting for pgcache's stream to pass the fixture load")?;
+        tracing::info!("pgcache's stream passed the fixture load");
     }
 
     let mut report = Report::new();

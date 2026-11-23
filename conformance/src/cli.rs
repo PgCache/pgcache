@@ -44,9 +44,9 @@ pub struct Cli {
     pub logs_file: Option<PathBuf>,
 
     /// pgcache's CDC publication name (`[cdc].publication_name`). When
-    /// set, fixtures are added to this publication so they replicate to
-    /// pgcache. The publication is assumed to exist (it may be empty).
-    /// Set automatically in ephemeral mode.
+    /// set, the run waits for pgcache's stream to pass the fixture load
+    /// before the first query. pgcache adds tables to the publication
+    /// itself; the harness never does. Set automatically in ephemeral mode.
     #[arg(long)]
     pub publication: Option<String>,
 

@@ -110,79 +110,26 @@ const FOO_DATA: &str = "INSERT INTO foo (f1, foo_pk) VALUES
     (NULL, 6),
     (1, 7)";
 
-/// Quote a PostgreSQL identifier for safe interpolation.
-fn ident_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
-/// Add `table` to pgcache's CDC publication so its rows replicate to the
-/// cache. Idempotent. A no-op when no publication is configured (an
-/// external pgcache that hasn't provisioned one yet); the table simply
-/// won't be cacheable, which the suite annotations tolerate.
-async fn publication_table_ensure(
-    client: &Client,
-    publication: Option<&str>,
-    table: &str,
-) -> Result<()> {
-    let Some(pubname) = publication else {
-        tracing::warn!(
-            table,
-            "no --publication given; table will not be added to pgcache's CDC \
-             publication and may not replicate"
-        );
-        return Ok(());
-    };
-    let already: bool = client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_publication_tables \
-             WHERE pubname = $1 AND schemaname = 'public' AND tablename = $2)",
-            &[&pubname, &table],
-        )
-        .await
-        .context("checking publication membership")?
-        .get(0);
-    if already {
-        tracing::info!(publication = pubname, table, "already in publication");
-        return Ok(());
-    }
-    client
-        .batch_execute(&format!(
-            "ALTER PUBLICATION {} ADD TABLE {}",
-            ident_quote(pubname),
-            ident_quote(table)
-        ))
-        .await
-        .with_context(|| format!("adding {table} to publication {pubname} (does it exist?)"))?;
-    tracing::info!(publication = pubname, table, "added to publication");
-    Ok(())
-}
-
-/// Create and populate `j1_tbl` + `j2_tbl` on origin (idempotent), and
-/// add them to pgcache's publication so the join suite can assert
-/// `cached` routing. Mirrors [`onek_load`]; data is small enough to
+/// Create and populate `j1_tbl` + `j2_tbl` and the keyed join tables on
+/// origin (idempotent). Mirrors [`onek_load`]; data is small enough to
 /// inline rather than vendor a file.
-pub async fn join_tables_load(client: &Client, publication: Option<&str>) -> Result<()> {
+pub async fn join_tables_load(client: &Client) -> Result<()> {
     client
         .batch_execute("DROP TABLE IF EXISTS j1_tbl, j2_tbl, t1, t2, t3, x, y CASCADE")
         .await
         .context("dropping existing join fixtures")?;
-    // j1_tbl/j2_tbl are keyless → forwarded, and a keyless table must not
-    // enter the CDC publication (pgcache's decoder stalls on changes for a
-    // relation with no replica identity). The keyed aux tables are published.
+    // j1_tbl/j2_tbl are keyless → forwarded; the keyed aux tables cache.
     let tables = [
-        ("j1_tbl", J1_TBL_DDL, J1_TBL_DATA, false),
-        ("j2_tbl", J2_TBL_DDL, J2_TBL_DATA, false),
+        ("j1_tbl", J1_TBL_DDL, J1_TBL_DATA),
+        ("j2_tbl", J2_TBL_DDL, J2_TBL_DATA),
     ]
     .into_iter()
-    .chain(JOIN_AUX_TABLES.iter().map(|(t, d, i)| (*t, *d, *i, true)));
-    for (table, ddl, data, publish) in tables {
+    .chain(JOIN_AUX_TABLES.iter().copied());
+    for (table, ddl, data) in tables {
         client
             .batch_execute(ddl)
             .await
             .with_context(|| format!("creating {table}"))?;
-        if publish {
-            publication_table_ensure(client, publication, table).await?;
-        }
         client
             .batch_execute(data)
             .await
@@ -217,36 +164,30 @@ const STUD_EMP_DATA: &str = include_str!("../data/stud_emp.data");
 const STREETS_DATA: &str = include_str!("../data/streets.data");
 
 /// Inline-INSERT shared tables (verbatim values from test_setup.sql; a PK
-/// is added on unique columns). `(table, ddl, insert, publish)` — only
-/// PK-bearing tables are added to the CDC publication; the keyless ones
-/// (char/varchar/point) forward, and point's geometric type must not enter
-/// the replication stream.
-const INLINE_TABLES: &[(&str, &str, &str, bool)] = &[
+/// is added on unique columns). `(table, ddl, insert)`: the keyless ones
+/// (char/varchar/point) forward.
+const INLINE_TABLES: &[(&str, &str, &str)] = &[
     (
         "char_tbl",
         "CREATE TABLE char_tbl (f1 char(4))",
         "INSERT INTO char_tbl (f1) VALUES ('a'),('ab'),('abcd'),('abcd    ')",
-        false,
     ),
     (
         "float8_tbl",
         "CREATE TABLE float8_tbl (f1 float8 PRIMARY KEY)",
         "INSERT INTO float8_tbl(f1) VALUES \
          ('0.0'),('-34.84'),('-1004.30'),('-1.2345678901234e+200'),('-1.2345678901234e-200')",
-        true,
     ),
     (
         "int2_tbl",
         "CREATE TABLE int2_tbl (f1 int2 PRIMARY KEY)",
         "INSERT INTO int2_tbl(f1) VALUES ('0   '),('  1234 '),('    -1234'),('32767'),('-32767')",
-        true,
     ),
     (
         "int4_tbl",
         "CREATE TABLE int4_tbl (f1 int4 PRIMARY KEY)",
         "INSERT INTO int4_tbl(f1) VALUES ('   0  '),('123456     '),('    -123456'),\
          ('2147483647'),('-2147483647')",
-        true,
     ),
     (
         "int8_tbl",
@@ -254,7 +195,6 @@ const INLINE_TABLES: &[(&str, &str, &str, bool)] = &[
         "INSERT INTO int8_tbl VALUES ('  123   ','  456'),('123   ','4567890123456789'),\
          ('4567890123456789','123'),(+4567890123456789,'4567890123456789'),\
          ('+4567890123456789','-4567890123456789')",
-        true,
     ),
     (
         "point_tbl",
@@ -262,19 +202,16 @@ const INLINE_TABLES: &[(&str, &str, &str, bool)] = &[
         "INSERT INTO point_tbl(f1) VALUES ('(0.0,0.0)'),('(-10.0,0.0)'),('(-3.0,4.0)'),\
          ('(5.1, 34.5)'),('(-5.0,-12.0)'),('(1e-300,-1e-300)'),('(1e+300,Inf)'),\
          ('(Inf,1e+300)'),(' ( Nan , NaN ) '),('10.0,10.0')",
-        false,
     ),
     (
         "text_tbl",
         "CREATE TABLE text_tbl (f1 text PRIMARY KEY)",
         "INSERT INTO text_tbl VALUES ('doh!'),('hi de ho neighbor')",
-        true,
     ),
     (
         "varchar_tbl",
         "CREATE TABLE varchar_tbl (f1 varchar(4))",
         "INSERT INTO varchar_tbl (f1) VALUES ('a'),('ab'),('abcd'),('abcd    ')",
-        false,
     ),
 ];
 
@@ -350,7 +287,7 @@ async fn table_copy(client: &Client, table: &str, data: &str) -> Result<()> {
 
 /// Build the shared regression environment from `test_setup.sql`. Assumes
 /// [`onek_load`] has already run (`onek2` is a copy of `onek`).
-pub async fn test_setup_load(client: &Client, publication: Option<&str>) -> Result<()> {
+pub async fn test_setup_load(client: &Client) -> Result<()> {
     // Drop in reverse dependency order (inheritance children first).
     client
         .batch_execute(
@@ -361,14 +298,11 @@ pub async fn test_setup_load(client: &Client, publication: Option<&str>) -> Resu
         .await
         .context("dropping existing test_setup tables")?;
 
-    for (table, ddl, insert, publish) in INLINE_TABLES {
+    for (table, ddl, insert) in INLINE_TABLES {
         client
             .batch_execute(ddl)
             .await
             .with_context(|| format!("creating {table}"))?;
-        if *publish {
-            publication_table_ensure(client, publication, table).await?;
-        }
         client
             .batch_execute(insert)
             .await
@@ -380,7 +314,6 @@ pub async fn test_setup_load(client: &Client, publication: Option<&str>) -> Resu
         .batch_execute(TENK1_DDL)
         .await
         .context("creating tenk1")?;
-    publication_table_ensure(client, publication, "tenk1").await?;
     table_copy(client, "tenk1", TENK_DATA).await?;
 
     client
@@ -391,7 +324,6 @@ pub async fn test_setup_load(client: &Client, publication: Option<&str>) -> Resu
         .batch_execute("ALTER TABLE tenk2 ADD PRIMARY KEY (unique1)")
         .await
         .context("keying tenk2")?;
-    publication_table_ensure(client, publication, "tenk2").await?;
 
     // onek2 (copy of onek, loaded by onek_load).
     client
@@ -402,10 +334,8 @@ pub async fn test_setup_load(client: &Client, publication: Option<&str>) -> Resu
         .batch_execute("ALTER TABLE onek2 ADD PRIMARY KEY (unique1)")
         .await
         .context("keying onek2")?;
-    publication_table_ensure(client, publication, "onek2").await?;
 
-    // person inheritance chain + road path tables (no PK → forwarded; not
-    // added to the publication).
+    // person inheritance chain + road path tables (no PK → forwarded).
     for (table, ddl, data) in COPY_TABLES {
         client
             .batch_execute(ddl)
@@ -460,7 +390,7 @@ const BOOL_TEST_DATA: &str =
 /// `src/test/regress/sql/aggregates.sql`. `aggtest.a` and `regr_test.x`
 /// are unique, so a PRIMARY KEY is added (cacheable); `bool_test` has
 /// nullable, non-unique columns and forwards.
-pub async fn aggregates_tables_load(client: &Client, publication: Option<&str>) -> Result<()> {
+pub async fn aggregates_tables_load(client: &Client) -> Result<()> {
     client
         .batch_execute("DROP TABLE IF EXISTS aggtest, regr_test, bool_test CASCADE")
         .await
@@ -470,7 +400,6 @@ pub async fn aggregates_tables_load(client: &Client, publication: Option<&str>) 
         .batch_execute("CREATE TABLE aggtest (a int2 PRIMARY KEY, b float4)")
         .await
         .context("creating aggtest")?;
-    publication_table_ensure(client, publication, "aggtest").await?;
     table_copy(client, "aggtest", AGG_DATA).await?;
 
     client
@@ -480,7 +409,6 @@ pub async fn aggregates_tables_load(client: &Client, publication: Option<&str>) 
         )
         .await
         .context("creating regr_test")?;
-    publication_table_ensure(client, publication, "regr_test").await?;
 
     client
         .batch_execute("CREATE TABLE bool_test (b1 bool, b2 bool, b3 bool, b4 bool)")
@@ -496,7 +424,7 @@ pub async fn aggregates_tables_load(client: &Client, publication: Option<&str>) 
 /// keyless; `(f1, f2)` is unique, so a composite PRIMARY KEY is added for
 /// cache coverage (PGC-135). NB: row-constructor IN-subqueries over a
 /// composite-PK table currently hang population (PGC-285).
-pub async fn subselect_tables_load(client: &Client, publication: Option<&str>) -> Result<()> {
+pub async fn subselect_tables_load(client: &Client) -> Result<()> {
     client
         .batch_execute("DROP TABLE IF EXISTS subselect_tbl CASCADE")
         .await
@@ -507,7 +435,6 @@ pub async fn subselect_tables_load(client: &Client, publication: Option<&str>) -
         )
         .await
         .context("creating subselect_tbl")?;
-    publication_table_ensure(client, publication, "subselect_tbl").await?;
     client
         .batch_execute(
             "INSERT INTO subselect_tbl VALUES (1,2,3),(2,3,4),(3,4,5),(1,1,1),\
@@ -522,7 +449,7 @@ pub async fn subselect_tables_load(client: &Client, publication: Option<&str>) -
 /// `case_tbl` / `case2_tbl` from `src/test/regress/sql/case.sql`.
 /// `case_tbl.i` is unique → PRIMARY KEY (cacheable); `case2_tbl` has
 /// duplicate/NULL keys → keyless, forwarded.
-pub async fn case_tables_load(client: &Client, publication: Option<&str>) -> Result<()> {
+pub async fn case_tables_load(client: &Client) -> Result<()> {
     client
         .batch_execute("DROP TABLE IF EXISTS case_tbl, case2_tbl CASCADE")
         .await
@@ -534,7 +461,6 @@ pub async fn case_tables_load(client: &Client, publication: Option<&str>) -> Res
         )
         .await
         .context("creating case_tbl")?;
-    publication_table_ensure(client, publication, "case_tbl").await?;
     client
         .batch_execute(
             "CREATE TABLE case2_tbl (i integer, j integer); \
@@ -550,7 +476,7 @@ pub async fn case_tables_load(client: &Client, publication: Option<&str>) -> Res
 /// hierarchical fixture for recursive-CTE tree traversal. `id` is the
 /// PRIMARY KEY (upstream also self-references via FK, dropped here as it
 /// doesn't affect the queries).
-pub async fn with_tables_load(client: &Client, publication: Option<&str>) -> Result<()> {
+pub async fn with_tables_load(client: &Client) -> Result<()> {
     client
         .batch_execute("DROP TABLE IF EXISTS department CASCADE")
         .await
@@ -561,7 +487,6 @@ pub async fn with_tables_load(client: &Client, publication: Option<&str>) -> Res
         )
         .await
         .context("creating department")?;
-    publication_table_ensure(client, publication, "department").await?;
     client
         .batch_execute(
             "INSERT INTO department VALUES (0,NULL,'ROOT'),(1,0,'A'),(2,1,'B'),(3,2,'C'),\
@@ -576,7 +501,7 @@ pub async fn with_tables_load(client: &Client, publication: Option<&str>) -> Res
 /// `empsalary` from `src/test/regress/sql/window.sql` — the canonical
 /// window-function fixture. `empno` is unique, so it is the PRIMARY KEY
 /// (upstream is keyless) for cache coverage.
-pub async fn window_tables_load(client: &Client, publication: Option<&str>) -> Result<()> {
+pub async fn window_tables_load(client: &Client) -> Result<()> {
     client
         .batch_execute("DROP TABLE IF EXISTS empsalary CASCADE")
         .await
@@ -588,7 +513,6 @@ pub async fn window_tables_load(client: &Client, publication: Option<&str>) -> R
         )
         .await
         .context("creating empsalary")?;
-    publication_table_ensure(client, publication, "empsalary").await?;
     client
         .batch_execute(
             "INSERT INTO empsalary VALUES \
@@ -604,10 +528,9 @@ pub async fn window_tables_load(client: &Client, publication: Option<&str>) -> R
     Ok(())
 }
 
-/// Create and populate `foo` on origin (idempotent) and add it to
-/// pgcache's publication, so the select suite's NULL-ordering queries
-/// are cached. Mirrors [`join_tables_load`].
-pub async fn select_tables_load(client: &Client, publication: Option<&str>) -> Result<()> {
+/// Create and populate `foo` on origin (idempotent), for the select
+/// suite's NULL-ordering queries. Mirrors [`join_tables_load`].
+pub async fn select_tables_load(client: &Client) -> Result<()> {
     client
         .batch_execute("DROP TABLE IF EXISTS foo")
         .await
@@ -616,7 +539,6 @@ pub async fn select_tables_load(client: &Client, publication: Option<&str>) -> R
         .batch_execute(FOO_DDL)
         .await
         .context("creating foo")?;
-    publication_table_ensure(client, publication, "foo").await?;
     client
         .batch_execute(FOO_DATA)
         .await
@@ -629,9 +551,9 @@ pub async fn select_tables_load(client: &Client, publication: Option<&str>) -> R
 ///
 /// pgcache adds the table to its own publication and registers it when a
 /// query first references it (requires the synthetic PK — see
-/// `ONEK_DDL`). The manual `ALTER PUBLICATION` is a best-effort nudge for
-/// external pgcache instances that may not have provisioned it yet.
-pub async fn onek_load(client: &Client, publication: Option<&str>) -> Result<()> {
+/// `ONEK_DDL`). No fixture loader touches the publication: a table added
+/// from outside is one pgcache does not know it holds (PGC-655).
+pub async fn onek_load(client: &Client) -> Result<()> {
     client
         .batch_execute("DROP TABLE IF EXISTS onek")
         .await
@@ -640,8 +562,6 @@ pub async fn onek_load(client: &Client, publication: Option<&str>) -> Result<()>
         .batch_execute(ONEK_DDL)
         .await
         .context("creating onek")?;
-
-    publication_table_ensure(client, publication, "onek").await?;
 
     let sink = client
         .copy_in::<_, Bytes>("COPY onek FROM STDIN")
