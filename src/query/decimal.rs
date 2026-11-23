@@ -119,15 +119,13 @@ impl Decimal {
         text.parse().unwrap_or(0.0)
     }
 
-    /// This value as `float8` holds it: the nearest `f64`, as the exact
-    /// decimal of its shortest spelling (the one `float8` prints). `None`
-    /// beyond the `f64` range, where the conversion fails on origin.
-    pub(crate) fn float8_rounded(&self) -> Option<Self> {
+    /// This value as a `float8`: the nearest `f64`. `None` where the
+    /// conversion fails on origin, beyond the `f64` range or a nonzero value
+    /// too small for one.
+    pub(crate) fn to_float8(&self) -> Option<f64> {
         let nearest = self.to_f64();
-        nearest
-            .is_finite()
-            .then(|| Self::parse(&nearest.to_string()))
-            .flatten()
+        let underflowed = nearest == 0.0 && !self.digits.is_empty();
+        (nearest.is_finite() && !underflowed).then_some(nearest)
     }
 
     /// Position of the most significant digit relative to the point.
@@ -375,15 +373,14 @@ mod tests {
 
     /// `float8` holds the nearest double; its value is what it prints.
     #[test]
-    fn test_float8_rounded() {
+    fn test_to_float8() {
+        assert_eq!(decimal("0.10000000000000000001").to_float8(), Some(0.1));
         assert_eq!(
-            decimal("0.10000000000000000001").float8_rounded(),
-            Some(decimal("0.1"))
+            decimal("12345678901234567890").to_float8(),
+            Some(12_345_678_901_234_567_000.0)
         );
-        assert_eq!(
-            decimal("12345678901234567890").float8_rounded(),
-            Some(decimal("12345678901234567000"))
-        );
-        assert_eq!(decimal("1e400").float8_rounded(), None);
+        assert_eq!(decimal("0").to_float8(), Some(0.0));
+        assert_eq!(decimal("1e400").to_float8(), None);
+        assert_eq!(decimal("1e-400").to_float8(), None);
     }
 }

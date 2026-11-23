@@ -342,7 +342,8 @@ impl Pass<'_> {
             Some(
                 ValueKind::Integer
                 | ValueKind::Decimal
-                | ValueKind::Float
+                | ValueKind::Float4
+                | ValueKind::Float8
                 | ValueKind::Bool
                 | ValueKind::Text
                 | ValueKind::Bpchar

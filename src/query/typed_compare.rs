@@ -36,9 +36,11 @@ pub enum ValueKind {
     Integer,
     /// `numeric`: exact decimal comparison of the text.
     Decimal,
-    /// `float4`, `float8`: decimal comparison of the text, against a literal
-    /// rounded to the double origin converts it to.
-    Float,
+    /// `float4`: a single, widened to a double to compare, as origin widens
+    /// it against a number (PGC-652).
+    Float4,
+    /// `float8`: a double.
+    Float8,
     Bool,
     Date,
     /// `timestamp` without time zone: a civil date-time.
@@ -69,7 +71,8 @@ impl ValueKind {
         match *ty {
             Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => Self::Integer,
             Type::NUMERIC => Self::Decimal,
-            Type::FLOAT4 | Type::FLOAT8 => Self::Float,
+            Type::FLOAT4 => Self::Float4,
+            Type::FLOAT8 => Self::Float8,
             Type::BOOL => Self::Bool,
             Type::DATE => Self::Date,
             Type::TIMESTAMP => Self::Timestamp,
@@ -87,7 +90,8 @@ impl ValueKind {
         match name {
             "int2" | "int4" | "int8" | "oid" => Self::Integer,
             "numeric" => Self::Decimal,
-            "float4" | "float8" => Self::Float,
+            "float4" => Self::Float4,
+            "float8" => Self::Float8,
             "bool" => Self::Bool,
             "date" => Self::Date,
             "timestamp" => Self::Timestamp,
@@ -97,6 +101,10 @@ impl ValueKind {
             "uuid" => Self::Uuid,
             _ => Self::Unsupported,
         }
+    }
+
+    fn is_float(self) -> bool {
+        matches!(self, Self::Float4 | Self::Float8)
     }
 }
 
@@ -145,7 +153,8 @@ impl ColumnCompare {
             },
             ValueKind::Integer
             | ValueKind::Decimal
-            | ValueKind::Float
+            | ValueKind::Float4
+            | ValueKind::Float8
             | ValueKind::Bool
             | ValueKind::Date
             | ValueKind::Timestamp
@@ -263,6 +272,8 @@ fn ordering_op_holds(ordering: Ordering, op: BinaryOp) -> Option<bool> {
 enum TypedValue {
     Integer(i128),
     Decimal(Decimal),
+    /// A finite `float4` or `float8` value as a double, zero unsigned.
+    Float(NotNan<f64>),
     Bool(bool),
     Date(Date),
     Timestamp(DateTime),
@@ -280,16 +291,14 @@ enum TypedValue {
 impl TypedValue {
     /// The one form of this value in a column of `kind`, so equal values are
     /// equal structurally: a whole number is an integer in an integer column
-    /// however it was spelled (`'7.0'`), and a decimal in a decimal one.
+    /// however it was spelled (`'7.0'`), and a decimal in a `numeric` one.
     fn canonical(self, kind: ValueKind) -> Self {
         match (kind, self) {
             (ValueKind::Integer, Self::Decimal(decimal)) => match decimal.to_integer() {
                 Some(n) => Self::Integer(n),
                 None => Self::Decimal(decimal),
             },
-            (ValueKind::Decimal | ValueKind::Float, Self::Integer(n)) => {
-                Self::Decimal(Decimal::from_int(n))
-            }
+            (ValueKind::Decimal, Self::Integer(n)) => Self::Decimal(Decimal::from_int(n)),
             (_, value) => value,
         }
     }
@@ -325,6 +334,7 @@ impl TypedValue {
             // reverse spelling) compares as numeric, as at origin.
             (Self::Integer(a), Self::Decimal(b)) => Decimal::from_int(*a).cmp(b),
             (Self::Decimal(a), Self::Integer(b)) => a.cmp(&Decimal::from_int(*b)),
+            (Self::Float(a), Self::Float(b)) => a.cmp(b),
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             (Self::Date(a), Self::Date(b)) => a.cmp(b),
             (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
@@ -473,6 +483,7 @@ impl TypedValue {
             #[allow(clippy::cast_precision_loss)]
             Self::Integer(n) => float(n as f64),
             Self::Decimal(decimal) => float(decimal.to_f64()),
+            Self::Float(value) => Some(LiteralValue::Float(value)),
             Self::Bool(b) => Some(LiteralValue::Boolean(b)),
             Self::Date(date) => float(f64::from(date.since(Self::EPOCH_DATE).ok()?.get_days())),
             #[allow(clippy::cast_precision_loss)]
@@ -503,7 +514,7 @@ impl TypedValue {
 fn special_parse(kind: ValueKind, text: &str) -> Option<TypedValue> {
     let word = text.trim().to_ascii_lowercase();
     match kind {
-        ValueKind::Decimal | ValueKind::Float => match word.as_str() {
+        ValueKind::Decimal | ValueKind::Float4 | ValueKind::Float8 => match word.as_str() {
             "nan" => Some(TypedValue::NaN),
             "infinity" | "+infinity" | "inf" | "+inf" => {
                 Some(TypedValue::Infinite { negative: false })
@@ -571,7 +582,8 @@ pub fn literal_canonical_text(
         }
         ValueKind::Integer
         | ValueKind::Decimal
-        | ValueKind::Float
+        | ValueKind::Float4
+        | ValueKind::Float8
         | ValueKind::Bool
         | ValueKind::Text
         | ValueKind::Bpchar
@@ -672,13 +684,13 @@ fn civil_parse_date(date: Date, time: Option<&str>) -> Option<DateTime> {
 }
 
 /// Parse a predicate literal as `kind`. A typed literal (`'…'::type`) must
-/// name the same kind as the column.
+/// name the same kind as the column; a float column takes either float type.
 fn literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedValue> {
-    let numeric_kind = matches!(
-        kind,
-        ValueKind::Integer | ValueKind::Decimal | ValueKind::Float
-    );
-    let value = match literal {
+    if kind.is_float() {
+        return float_literal_parse(kind, literal);
+    }
+    let numeric_kind = matches!(kind, ValueKind::Integer | ValueKind::Decimal);
+    match literal {
         LiteralValue::String(s) => text_parse(kind, s),
         LiteralValue::StringWithCast(s, cast) => {
             if ValueKind::of_cast_name(cast) != kind {
@@ -706,31 +718,61 @@ fn literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedValue> 
         | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_)
         | LiteralValue::Array(..) => None,
-    }?;
-    if kind == ValueKind::Float {
-        float8_literal(value)
-    } else {
-        Some(value)
     }
 }
 
-/// A literal's value in a float column: origin converts the literal to a
-/// double before comparing, so it is the double's value that is compared.
-/// `None` beyond the double range, where origin raises.
-fn float8_literal(value: TypedValue) -> Option<TypedValue> {
-    match value {
-        TypedValue::Integer(n) => Decimal::from_int(n)
-            .float8_rounded()
-            .map(TypedValue::Decimal),
-        TypedValue::Decimal(decimal) => decimal.float8_rounded().map(TypedValue::Decimal),
-        value @ (TypedValue::Bool(_)
-        | TypedValue::Date(_)
-        | TypedValue::Timestamp(_)
-        | TypedValue::TimestampTz(_)
-        | TypedValue::Text(_)
-        | TypedValue::Infinite { .. }
-        | TypedValue::NaN) => Some(value),
+/// A literal as the double origin compares a float column of `kind` with
+/// (PGC-652). A number is a `float8` whatever the column's width, so a
+/// `float4` column is widened to meet it; an untyped string takes the
+/// column's type; a float-typed string is read as its own type. `None` where
+/// the conversion fails on origin.
+fn float_literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedValue> {
+    match literal {
+        LiteralValue::String(s) => text_parse(kind, s),
+        LiteralValue::StringWithCast(s, cast) => {
+            let cast_kind = ValueKind::of_cast_name(cast);
+            cast_kind
+                .is_float()
+                .then(|| text_parse(cast_kind, s))
+                .flatten()
+        }
+        #[allow(clippy::cast_precision_loss)]
+        LiteralValue::Integer(n) => float_value(*n as f64),
+        LiteralValue::Numeric(text) => Decimal::parse(text)?.to_float8().and_then(float_value),
+        LiteralValue::Float(value) => float_value(value.into_inner()),
+        LiteralValue::Boolean(_)
+        | LiteralValue::Null
+        | LiteralValue::NullWithCast(_)
+        | LiteralValue::Parameter(_)
+        | LiteralValue::SessionTerm(_)
+        | LiteralValue::Array(..) => None,
     }
+}
+
+/// A finite double with zero unsigned, so `-0` and `0` are one value.
+fn float_value(value: f64) -> Option<TypedValue> {
+    value
+        .is_finite()
+        .then(|| NotNan::new(value + 0.0).ok())
+        .flatten()
+        .map(TypedValue::Float)
+}
+
+/// Float input text as a double: read as a single and widened for
+/// `float4`. `None` for text that is no number or that the type cannot hold
+/// (beyond its range, or nonzero and too small), which origin rejects.
+fn float_text_parse(kind: ValueKind, text: &str) -> Option<TypedValue> {
+    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    let value = if kind == ValueKind::Float4 {
+        f64::from(trimmed.parse::<f32>().ok()?)
+    } else {
+        trimmed.parse::<f64>().ok()?
+    };
+    let mantissa = trimmed.split(['e', 'E']).next().unwrap_or(trimmed);
+    if value == 0.0 && mantissa.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return None;
+    }
+    float_value(value)
 }
 
 /// Parse text (a literal's or a row's) as `kind`.
@@ -741,8 +783,11 @@ fn text_parse(kind: ValueKind, text: &str) -> Option<TypedValue> {
             // `'10.0'` against an integer column compares as numeric.
             Err(_) => Decimal::parse(text).map(TypedValue::Decimal),
         },
-        ValueKind::Decimal | ValueKind::Float => {
+        ValueKind::Decimal => {
             special_parse(kind, text).or_else(|| Decimal::parse(text).map(TypedValue::Decimal))
+        }
+        ValueKind::Float4 | ValueKind::Float8 => {
+            special_parse(kind, text).or_else(|| float_text_parse(kind, text))
         }
         ValueKind::Bool => bool_literal_parse(text).map(TypedValue::Bool),
         ValueKind::Date => {
@@ -1066,33 +1111,118 @@ mod tests {
         assert_eq!(cmp(&Type::TEXT, numeric("1.0"), "1.0", Equal), None);
     }
 
-    /// In a float column a literal is the double origin converts it to, so
-    /// one that differs from a row only past a double's precision matches.
+    /// In a `float8` column a literal is the double origin converts it to,
+    /// so one that differs from a row only past a double's precision matches.
     #[test]
-    fn test_literal_rounds_to_a_double_in_a_float_column() {
+    fn test_literal_rounds_to_a_double_in_a_float8_column() {
         let numeric = |text: &str| LiteralValue::Numeric(text.into());
-        for ty in [&Type::FLOAT8, &Type::FLOAT4] {
-            assert_eq!(
-                cmp(ty, numeric("0.10000000000000000001"), "0.1", Equal),
-                Some(true)
-            );
-            assert_eq!(
-                cmp(ty, text("0.10000000000000000001"), "0.1", Equal),
-                Some(true)
-            );
-            assert_eq!(cmp(ty, numeric("0.2"), "0.1", LessThan), Some(true));
-        }
+        let ty = &Type::FLOAT8;
+        assert_eq!(
+            cmp(ty, numeric("0.10000000000000000001"), "0.1", Equal),
+            Some(true)
+        );
+        assert_eq!(
+            cmp(ty, text("0.10000000000000000001"), "0.1", Equal),
+            Some(true)
+        );
+        assert_eq!(cmp(ty, numeric("0.2"), "0.1", LessThan), Some(true));
+        assert_eq!(cmp(ty, numeric("1_000.5"), "1000.5", Equal), Some(true));
+        assert_eq!(cmp(ty, text("0"), "-0", Equal), Some(true));
         assert_eq!(
             cmp(
-                &Type::FLOAT8,
+                ty,
                 LiteralValue::Integer(9_007_199_254_740_993),
                 "9007199254740992",
                 Equal
             ),
             Some(true)
         );
-        // Beyond the double range the conversion raises on origin.
-        assert_eq!(cmp(&Type::FLOAT8, numeric("1e400"), "1", LessThan), None);
+        // Beyond the double range, or too small for one, the conversion
+        // raises on origin.
+        assert_eq!(cmp(ty, numeric("1e400"), "1", LessThan), None);
+        assert_eq!(cmp(ty, numeric("1e-400"), "1", LessThan), None);
+        assert_eq!(cmp(ty, text("1e-400"), "1", LessThan), None);
+    }
+
+    /// A `float4` column is widened to meet a number, a `float8` literal or
+    /// a `float8` cast, and compared as a single against an untyped string
+    /// or a `float4` cast (PGC-652). The stored `0.1` is the double
+    /// `0.10000000149011612`.
+    #[test]
+    fn test_float4_column_widens_to_meet_a_double() {
+        let numeric = |text: &str| LiteralValue::Numeric(text.into());
+        let cast = |text: &str, ty: &str| LiteralValue::StringWithCast(text.into(), ty.into());
+        let ty = &Type::FLOAT4;
+        #[rustfmt::skip]
+        let cases = [
+            (numeric("0.1"),                          GreaterThan, true),
+            (numeric("0.1"),                          Equal,       false),
+            (numeric("0.10000000149011612"),          Equal,       true),
+            (cast("0.1", "float8"),                   Equal,       false),
+            (cast("0.1", "float8"),                   GreaterThan, true),
+            (text("0.1"),                             Equal,       true),
+            (cast("0.1", "float4"),                   Equal,       true),
+            (LiteralValue::Float(NotNan::new(0.1).expect("finite")), GreaterThan, true),
+        ];
+        for (literal, op, expected) in cases {
+            assert_eq!(
+                cmp(ty, literal.clone(), "0.1", op),
+                Some(expected),
+                "0.1 {op:?} {literal:?}"
+            );
+        }
+        // An integer past a single's precision is a double, which the
+        // widened column does not reach.
+        assert_eq!(
+            cmp(
+                ty,
+                LiteralValue::Integer(16_777_217),
+                "1.6777216e+07",
+                Equal
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            cmp(ty, text("16777217"), "1.6777216e+07", Equal),
+            Some(true)
+        );
+        // A `float4` literal against a `float8` column is the widened single.
+        assert_eq!(
+            cmp(&Type::FLOAT8, cast("0.1", "float4"), "0.1", Equal),
+            Some(false)
+        );
+        assert_eq!(
+            cmp(
+                &Type::FLOAT8,
+                cast("0.1", "float4"),
+                "0.10000000149011612",
+                Equal
+            ),
+            Some(true)
+        );
+        // Beyond a single's range the string does not convert on origin.
+        assert_eq!(cmp(ty, text("1e39"), "0.1", LessThan), None);
+        assert_eq!(cmp(ty, numeric("1e39"), "0.1", LessThan), Some(true));
+    }
+
+    /// A float column's index key is the double the comparator compares, so
+    /// a literal and the row text it equals share a bucket.
+    #[test]
+    fn test_float_index_key_is_the_compared_double() {
+        let key = |x: f64| Some(LiteralValue::Float(NotNan::new(x).expect("finite")));
+        assert_eq!(
+            wire_text_index_key(ValueKind::Float4, "0.1"),
+            key(f64::from(0.1_f32))
+        );
+        assert_eq!(wire_text_index_key(ValueKind::Float8, "0.1"), key(0.1));
+        assert_eq!(
+            literal_index_key(ValueKind::Float4, &text("0.1")),
+            key(f64::from(0.1_f32))
+        );
+        assert_eq!(
+            literal_index_key(ValueKind::Float4, &LiteralValue::Numeric("0.1".into())),
+            key(0.1)
+        );
     }
 
     #[test]
