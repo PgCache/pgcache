@@ -15,7 +15,8 @@ use crate::pg::protocol::ByteString;
 use crate::query::ast::rope::{ScalarKind, Where, WhereKind};
 use crate::query::ast::{BinaryOp, LiteralValue, UnaryOp};
 use crate::query::cast::{
-    CastTarget, cast_coerced_matches, cast_target_compare, comparison_canonicalize,
+    CastTarget, cast_coerced_matches, cast_target_compare, cast_target_rejects_text,
+    comparison_canonicalize,
 };
 use crate::query::resolve::ResolvedQuery;
 use crate::query::typed_compare::{ColumnCompare, TypedLiteral};
@@ -171,6 +172,10 @@ impl CompiledPredicate {
                         match target {
                             Some(target) if cast_target_compare(target).is_none() => {
                                 cast_coerced_matches(target, row_str, *op, value)
+                            }
+                            // A row the cast rejects raises on origin.
+                            Some(target) if cast_target_rejects_text(target, row_str).is_some() => {
+                                false
                             }
                             Some(_) | None => literal.row_compare(row_str, *op).unwrap_or(false),
                         }

@@ -10,17 +10,16 @@ use crate::query::cast::{
     CastTarget, cast_target_compare, cast_target_is_coercion_supported, comparison_canonicalize,
     is_canonical_date_literal,
 };
-use crate::query::decimal::Decimal;
 use crate::query::resolve::ResolvedQuery;
 use crate::query::typed_compare::{ColumnCompare, literal_locally_comparable};
 
 /// Compare two typed `LiteralValue`s. Used by the cast-coercion path: the
-/// row's text has been coerced to a typed `LiteralValue` and now needs to be
-/// compared against the literal from the predicate.
+/// row's text has been coerced to a typed `LiteralValue` (`::bool`, `::date`)
+/// and now needs to be compared against the literal from the predicate.
 ///
-/// Supported pairings: Integer↔Integer, Integer↔string-of-int,
-/// Boolean↔Boolean, Boolean↔string-of-bool (equality only). Other pairings
-/// return false.
+/// Supported pairings: Boolean↔Boolean, Boolean↔string-of-bool and
+/// Boolean↔integer 0/1 (equality only), String↔String. Other pairings return
+/// false.
 pub fn literal_compare(left: &LiteralValue, op: BinaryOp, right: &LiteralValue) -> bool {
     // Boolean comparisons: equality only — matches the typed row path's
     // semantics and ORM usage of `::bool`.
@@ -33,31 +32,6 @@ pub fn literal_compare(left: &LiteralValue, op: BinaryOp, right: &LiteralValue) 
     }
 
     let ordering = match (left, right) {
-        (LiteralValue::Integer(a), LiteralValue::Integer(b)) => a.cmp(b),
-        (LiteralValue::Integer(a), LiteralValue::String(s)) => {
-            let Ok(b) = s.parse::<i64>() else {
-                return false;
-            };
-            a.cmp(&b)
-        }
-        (LiteralValue::String(s), LiteralValue::Integer(b)) => {
-            let Ok(a) = s.parse::<i64>() else {
-                return false;
-            };
-            a.cmp(b)
-        }
-        (LiteralValue::Integer(a), LiteralValue::Numeric(text)) => {
-            let Some(b) = Decimal::parse(text) else {
-                return false;
-            };
-            Decimal::from_int(i128::from(*a)).cmp(&b)
-        }
-        (LiteralValue::Numeric(text), LiteralValue::Integer(b)) => {
-            let Some(a) = Decimal::parse(text) else {
-                return false;
-            };
-            a.cmp(&Decimal::from_int(i128::from(*b)))
-        }
         // String↔String compares lexicographically. ISO 8601 dates
         // (`YYYY-MM-DD`) sort chronologically by bytes, so this serves the
         // `::date` coercion path; other String↔String comparisons happen on
@@ -208,17 +182,11 @@ mod tests {
     fn test_literal_compare_cases() {
         use BinaryOp::{Equal, LessThan, NotEqual};
         use LiteralValue::{Boolean, Integer};
-        // (label, left, op, right, expected). "0042" parses to 42 (numeric, not
-        // lexicographic); bools also compare against parseable-bool strings
-        // and integer 0/1; ISO 8601 dates compare chronologically by bytes.
+        // (label, left, op, right, expected). Bools also compare against
+        // parseable-bool strings and integer 0/1; ISO 8601 dates compare
+        // chronologically by bytes.
         #[rustfmt::skip]
         let cases = [
-            ("integers equal",                Integer(5),         Equal,    Integer(5),           true),
-            ("integers unequal",              Integer(5),         Equal,    Integer(6),           false),
-            ("integer less than",             Integer(5),         LessThan, Integer(6),           true),
-            ("integer vs parseable string",   Integer(42),        Equal,    text("42"),           true),
-            ("integer vs zero-padded string", Integer(42),        Equal,    text("0042"),         true),
-            ("integer vs unparseable string", Integer(42),        Equal,    text("not-a-number"), false),
             ("bools equal",                   Boolean(true),      Equal,    Boolean(true),        true),
             ("bools unequal",                 Boolean(true),      Equal,    Boolean(false),       false),
             ("bools not-equal",               Boolean(true),      NotEqual, Boolean(false),       true),

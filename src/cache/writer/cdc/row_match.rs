@@ -2,7 +2,7 @@ use crate::cache::update_query::{ColumnChange, OrderByKey, RowChanges, UpdateQue
 use crate::catalog::TableMetadata;
 use crate::pg::protocol::ByteString;
 use crate::query::ast::BinaryOp;
-use crate::query::cast::cast_coerced_matches;
+use crate::query::cast::{cast_coerced_matches, cast_target_compare, cast_target_rejects_text};
 use crate::query::constraints::{ColumnConstraintKind, NullTest, TableConstraint};
 use crate::query::typed_compare::ColumnCompare;
 
@@ -105,11 +105,19 @@ fn constraint_value_matches(
             v.row_compare(column, row_str, BinaryOp::Equal)
                 .unwrap_or(true)
         }),
-        ColumnConstraintKind::CastComparison { cast, op, value } => match value.as_raw() {
-            Some(literal) => cast_coerced_matches(cast, row_str, *op, literal),
-            // A value in the cast's own type (`::numeric`), compared as it.
-            None => value.row_compare(column, row_str, *op).unwrap_or(true),
-        },
+        ColumnConstraintKind::CastComparison { cast, op, value } => {
+            match cast_target_compare(cast) {
+                // The cast's output compared in its own type (`::numeric`,
+                // `::int4`); a row the cast rejects raises on origin.
+                Some(compare) => {
+                    cast_target_rejects_text(cast, row_str).is_none()
+                        && value.row_compare(compare, row_str, *op).unwrap_or(true)
+                }
+                None => value
+                    .as_raw()
+                    .is_none_or(|literal| cast_coerced_matches(cast, row_str, *op, literal)),
+            }
+        }
         ColumnConstraintKind::NullTest(test) => *test == NullTest::IsNotNull,
     }
 }

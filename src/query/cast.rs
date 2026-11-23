@@ -16,7 +16,8 @@
 //! * `cast_target_is_coercion_supported` + `cast_target_coerce_text` — the
 //!   cast changes the value, but the codebase knows how to apply the same
 //!   coercion locally before comparing. A cast `cast_target_compare` names
-//!   is instead compared in its own type by the typed comparator.
+//!   (the integers, `numeric`) is instead compared in its own type by the
+//!   typed comparator, once `cast_target_rejects_text` has let the row by.
 
 use ecow::EcoString;
 use postgres_types::Type;
@@ -117,23 +118,24 @@ pub fn cast_target_is_coercion_supported(target: &CastTarget, base: &Type) -> bo
 
 /// How a supported cast's output compares when the typed comparator reads
 /// it: a row's text cast to `numeric` is a numeric input, compared as an
-/// exact decimal (PGC-179). `None` for a cast `cast_target_coerce_text`
-/// coerces instead.
+/// exact decimal (PGC-179), and one cast to an integer type an integer
+/// input (PGC-653). `None` for a cast `cast_target_coerce_text` coerces
+/// instead.
 pub fn cast_target_compare(target: &CastTarget) -> Option<ColumnCompare> {
-    match target {
-        CastTarget::Numeric => Some(ColumnCompare::new(&Type::NUMERIC, TextOrder::Bytes)),
-        CastTarget::Text
-        | CastTarget::Int4
-        | CastTarget::Int8
-        | CastTarget::Bool
-        | CastTarget::Date
-        | CastTarget::Other(_) => None,
-    }
+    let ty = match target {
+        CastTarget::Numeric => &Type::NUMERIC,
+        CastTarget::Int4 => &Type::INT4,
+        CastTarget::Int8 => &Type::INT8,
+        CastTarget::Text | CastTarget::Bool | CastTarget::Date | CastTarget::Other(_) => {
+            return None;
+        }
+    };
+    Some(ColumnCompare::new(ty, TextOrder::Bytes))
 }
 
 /// Whether a present row value satisfies `row_text::target op value` under a
 /// coercion `cast_target_coerce_text` applies. A row the cast rejects
-/// (`'abc'::int4`) errors at origin and never matches.
+/// (`'maybe'::bool`) errors at origin and never matches.
 pub fn cast_coerced_matches(
     target: &CastTarget,
     row_text: &str,
@@ -146,18 +148,19 @@ pub fn cast_coerced_matches(
 
 /// Coerce a row's wire-text value into a typed `LiteralValue` according to
 /// the cast target. Returns `None` for unsupported targets or when parsing
-/// fails (e.g. `'abc'::int4` — postgres would raise; here the row simply
+/// fails (e.g. `'maybe'::bool` — postgres would raise; here the row simply
 /// doesn't match the predicate).
 pub fn cast_target_coerce_text(target: &CastTarget, row_text: &str) -> Option<LiteralValue> {
     match target {
-        CastTarget::Int4 | CastTarget::Int8 => {
-            row_text.parse::<i64>().ok().map(LiteralValue::Integer)
-        }
         CastTarget::Bool => bool_literal_parse(row_text).map(LiteralValue::Boolean),
         CastTarget::Date => {
             timestamp_text_to_date(row_text).map(|s| LiteralValue::String(s.into()))
         }
-        CastTarget::Text | CastTarget::Numeric | CastTarget::Other(_) => None,
+        CastTarget::Text
+        | CastTarget::Int4
+        | CastTarget::Int8
+        | CastTarget::Numeric
+        | CastTarget::Other(_) => None,
     }
 }
 
@@ -483,7 +486,7 @@ fn integer_text_equality(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::typed_compare::ValueKind;
+    use crate::query::typed_compare::{ValueKind, typed_compare};
 
     fn other(name: &str) -> CastTarget {
         CastTarget::Other(EcoString::from(name))
@@ -737,32 +740,80 @@ mod tests {
         ));
         let compare = cast_target_compare(&CastTarget::Numeric).expect("numeric compares typed");
         assert_eq!(compare.kind(), ValueKind::Decimal);
-        assert_eq!(cast_target_compare(&CastTarget::Int4), None);
+        assert_eq!(cast_target_compare(&CastTarget::Bool), None);
 
         let modified = cast_target_from_canonical("numeric(10,2)");
         assert!(!cast_target_is_coercion_supported(&modified, &Type::TEXT));
         assert_eq!(cast_target_compare(&modified), None);
     }
 
-    /// A coerced cast compares its output with the literal, a decimal one
-    /// included; a row the cast rejects never matches.
+    /// An integer cast is compared as an integer by the typed comparator
+    /// (PGC-653): its row text in any form the integer input accepts, against
+    /// an integer, decimal or string literal. What the cast rejects on origin
+    /// is told apart by `cast_target_rejects_text`.
+    #[test]
+    fn test_integer_cast_compares_typed() {
+        for target in [CastTarget::Int4, CastTarget::Int8] {
+            let compare = cast_target_compare(&target).expect("integer casts compare typed");
+            assert_eq!(compare.kind(), ValueKind::Integer);
+            assert_eq!(cast_target_coerce_text(&target, "42"), None);
+        }
+        let compare = cast_target_compare(&CastTarget::Int4).expect("int4 compares typed");
+        let holds = |row: &str, op, value: LiteralValue| typed_compare(compare, &value, row, op);
+        for row in ["42", " 42 ", "+42", "0x2A", "4_2", "0b101010"] {
+            assert_eq!(
+                cast_target_rejects_text(&CastTarget::Int4, row),
+                None,
+                "{row:?}"
+            );
+            assert_eq!(
+                holds(row, BinaryOp::Equal, LiteralValue::Integer(42)),
+                Some(true),
+                "{row:?}"
+            );
+        }
+        assert_eq!(
+            holds("42", BinaryOp::Equal, LiteralValue::Numeric("42.0".into())),
+            Some(true)
+        );
+        assert_eq!(
+            holds(
+                "42",
+                BinaryOp::GreaterThan,
+                LiteralValue::Numeric("41.5".into())
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            holds("42", BinaryOp::Equal, LiteralValue::String(" 42".into())),
+            Some(true)
+        );
+        for row in ["abc", "10.0", "3000000000", ""] {
+            assert!(
+                cast_target_rejects_text(&CastTarget::Int4, row).is_some(),
+                "{row:?}"
+            );
+        }
+    }
+
+    /// A coerced cast compares its output with the literal; a row the cast
+    /// rejects never matches.
     #[test]
     fn test_cast_coerced_matches() {
         let matches = |row: &str, op, value: LiteralValue| {
-            cast_coerced_matches(&CastTarget::Int4, row, op, &value)
+            cast_coerced_matches(&CastTarget::Bool, row, op, &value)
         };
-        assert!(matches("42", BinaryOp::Equal, LiteralValue::Integer(42)));
+        assert!(matches("yes", BinaryOp::Equal, LiteralValue::Boolean(true)));
         assert!(matches(
-            "42",
+            "off",
+            BinaryOp::NotEqual,
+            LiteralValue::Boolean(true)
+        ));
+        assert!(!matches(
+            "maybe",
             BinaryOp::Equal,
-            LiteralValue::Numeric("42.0".into())
+            LiteralValue::Boolean(true)
         ));
-        assert!(matches(
-            "42",
-            BinaryOp::GreaterThan,
-            LiteralValue::Numeric("41.5".into())
-        ));
-        assert!(!matches("abc", BinaryOp::Equal, LiteralValue::Integer(42)));
     }
 
     // ---------------------------------------------------------------
@@ -843,37 +894,6 @@ mod tests {
             &CastTarget::Text,
             &Type::TEXT
         ));
-    }
-
-    #[test]
-    fn test_coerce_text_int4_parses_decimal() {
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Int4, "42"),
-            Some(LiteralValue::Integer(42))
-        );
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Int4, "-7"),
-            Some(LiteralValue::Integer(-7))
-        );
-    }
-
-    #[test]
-    fn test_coerce_text_int8_parses_wide_range() {
-        // Beyond int4 range, fits in int8 (we store both as i64).
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Int8, "9223372036854775807"),
-            Some(LiteralValue::Integer(i64::MAX))
-        );
-    }
-
-    #[test]
-    fn test_coerce_text_int4_parse_failure_returns_none() {
-        // `'abc'::int4` would raise in postgres; locally we say the row
-        // simply doesn't match the predicate.
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Int4, "not-an-int"),
-            None
-        );
     }
 
     #[test]

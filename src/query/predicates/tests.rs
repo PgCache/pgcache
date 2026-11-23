@@ -1393,32 +1393,21 @@ fn test_subsumption_full_scan_still_subsumes() {
 // PGC-149: identity TypeCast strip in constraint extraction
 // ------------------------------------------------------------------
 
+/// `column::cast op value`, the value held as the constraint extraction
+/// holds it: typed for a cast compared in its own type, as written otherwise.
 fn cast_comparison(
     column: &str,
     cast: CastTarget,
     op: BinaryOp,
     value: LiteralValue,
 ) -> TableConstraint {
+    let value = match cast_target_compare(&cast) {
+        Some(compare) => ConstraintValue::of_column(compare, value),
+        None => value.into(),
+    };
     constraint(
         column,
-        ColumnConstraintKind::CastComparison {
-            cast,
-            op,
-            value: value.into(),
-        },
-    )
-}
-
-/// `column::numeric op value`, the value held as the numeric it is.
-fn numeric_cast_comparison(column: &str, op: BinaryOp, value: LiteralValue) -> TableConstraint {
-    let compare = cast_target_compare(&CastTarget::Numeric).expect("numeric compares typed");
-    constraint(
-        column,
-        ColumnConstraintKind::CastComparison {
-            cast: CastTarget::Numeric,
-            op,
-            value: ConstraintValue::of_column(compare, value),
-        },
+        ColumnConstraintKind::CastComparison { cast, op, value },
     )
 }
 
@@ -1437,7 +1426,7 @@ fn test_cast_extraction_cases() {
         ("text to int4",                      "SELECT * FROM users WHERE name::int4 = 42", true,
          Some(cast_comparison("name", CastTarget::Int4, BinaryOp::Equal, int(42)))),
         ("text to numeric",                   "SELECT * FROM users WHERE name::numeric = 42.0", true,
-         Some(numeric_cast_comparison("name", BinaryOp::Equal, int(42)))),
+         Some(cast_comparison("name", CastTarget::Numeric, BinaryOp::Equal, int(42)))),
         ("text to numeric with a modifier",   "SELECT * FROM users WHERE name::numeric(10,2) = 42", false, None),
     ];
     for (label, sql, complete, expected) in cases {
