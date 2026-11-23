@@ -79,15 +79,15 @@ SELECT i AS "Value",
 # arm and errors at plan time — an error-expecting case, not a result.)
 
 #
-# NULLIF / COALESCE — shorthand CASE forms. COALESCE/NULLIF in WHERE are
-# forwarded.
+# NULLIF / COALESCE — shorthand CASE forms. COALESCE/NULLIF in WHERE over
+# the keyed case_tbl are cached.
 #
 
-# pgcache: passthrough
+# pgcache: cached
 query TT
 SELECT * FROM case_tbl WHERE COALESCE(f, i) = 4;
 
-# pgcache: passthrough
+# pgcache: cached
 query TT
 SELECT * FROM case_tbl WHERE NULLIF(f, i) = 2;
 

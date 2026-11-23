@@ -270,9 +270,9 @@ SELECT * FROM
   ON (s1_n = s2_n);
 
 #
-# Propagation of nullability constraints into sub-joins (x/y). The outer
-# joins below forward; the self-joins additionally hit PGC-256 (self-join
-# column-alias resolution).
+# Propagation of nullability constraints into sub-joins (x/y). The two-table
+# outer joins are cached, an IS NOT NULL filter in ON included; the
+# self-joins forward (PGC-256, self-join column-alias resolution).
 #
 
 # pgcache: cached
@@ -283,11 +283,11 @@ SELECT * FROM x ORDER BY x1;
 query TT
 SELECT * FROM y ORDER BY y1;
 
-# pgcache: passthrough
+# pgcache: cached
 query TTTT
 SELECT * FROM x LEFT JOIN y ON (x1 = y1 AND x2 IS NOT NULL) ORDER BY x1, y1;
 
-# pgcache: passthrough
+# pgcache: cached
 query TTTT
 SELECT * FROM x LEFT JOIN y ON (x1 = y1 AND y2 IS NOT NULL) ORDER BY x1, y1;
 
