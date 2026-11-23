@@ -16,7 +16,7 @@
 //! * `cast_target_is_coercion_supported` + `cast_target_coerce_text` — the
 //!   cast changes the value, but the codebase knows how to apply the same
 //!   coercion locally before comparing. A cast `cast_target_compare` names
-//!   (the integers, `numeric`) is instead compared in its own type by the
+//!   (the integers, `numeric`, `bool`) is instead compared in its own type by the
 //!   typed comparator, once `cast_target_rejects_text` has let the row by.
 
 use ecow::EcoString;
@@ -118,15 +118,16 @@ pub fn cast_target_is_coercion_supported(target: &CastTarget, base: &Type) -> bo
 
 /// How a supported cast's output compares when the typed comparator reads
 /// it: a row's text cast to `numeric` is a numeric input, compared as an
-/// exact decimal (PGC-179), and one cast to an integer type an integer
-/// input (PGC-653). `None` for a cast `cast_target_coerce_text` coerces
-/// instead.
+/// exact decimal (PGC-179), one cast to an integer type an integer input
+/// (PGC-653), and one cast to `bool` a boolean input, ordered `false < true`
+/// (PGC-659). `None` for a cast `cast_target_coerce_text` coerces instead.
 pub fn cast_target_compare(target: &CastTarget) -> Option<ColumnCompare> {
     let ty = match target {
         CastTarget::Numeric => &Type::NUMERIC,
         CastTarget::Int4 => &Type::INT4,
         CastTarget::Int8 => &Type::INT8,
-        CastTarget::Text | CastTarget::Bool | CastTarget::Date | CastTarget::Other(_) => {
+        CastTarget::Bool => &Type::BOOL,
+        CastTarget::Text | CastTarget::Date | CastTarget::Other(_) => {
             return None;
         }
     };
@@ -134,8 +135,8 @@ pub fn cast_target_compare(target: &CastTarget) -> Option<ColumnCompare> {
 }
 
 /// Whether a present row value satisfies `row_text::target op value` under a
-/// coercion `cast_target_coerce_text` applies. A row the cast rejects
-/// (`'maybe'::bool`) errors at origin and never matches.
+/// coercion `cast_target_coerce_text` applies. A row the coercion cannot
+/// read never matches.
 pub fn cast_coerced_matches(
     target: &CastTarget,
     row_text: &str,
@@ -147,18 +148,17 @@ pub fn cast_coerced_matches(
 }
 
 /// Coerce a row's wire-text value into a typed `LiteralValue` according to
-/// the cast target. Returns `None` for unsupported targets or when parsing
-/// fails (e.g. `'maybe'::bool` — postgres would raise; here the row simply
-/// doesn't match the predicate).
+/// the cast target: a `timestamp`'s text to its date. Returns `None` for any
+/// other target, and for text that is no timestamp.
 pub fn cast_target_coerce_text(target: &CastTarget, row_text: &str) -> Option<LiteralValue> {
     match target {
-        CastTarget::Bool => bool_literal_parse(row_text).map(LiteralValue::Boolean),
         CastTarget::Date => {
             timestamp_text_to_date(row_text).map(|s| LiteralValue::String(s.into()))
         }
         CastTarget::Text
         | CastTarget::Int4
         | CastTarget::Int8
+        | CastTarget::Bool
         | CastTarget::Numeric
         | CastTarget::Other(_) => None,
     }
@@ -358,27 +358,32 @@ pub fn is_canonical_date_literal(s: &str) -> bool {
     is_canonical_date_prefix(chunk)
 }
 
-/// Parse a boolean literal as a *user* may have written it, mirroring Postgres
-/// `boolin`: `true`/`false`/`t`/`f`/`yes`/`no`/`on`/`off`/`1`/`0`,
-/// case-insensitive, whitespace-trimmed. Returns `None` for anything else —
-/// postgres would raise; locally the row simply doesn't match.
+/// Parse boolean text as a *user* may have written it, by the rules of
+/// Postgres `boolin`: any prefix of `true`, `false`, `yes` or `no`, `on`,
+/// `of` / `off`, `1` or `0`, case-insensitive, whitespace around. `None` for
+/// anything else, which Postgres rejects.
 ///
 /// Deliberately wider than [`bool_wire_text_parse`](crate::query::evaluate::bool_wire_text_parse),
 /// which parses boolean text Postgres *emits* (only `t`/`f`/`true`/`false`).
 /// The two are separate domains, not duplicates.
 pub fn bool_literal_parse(s: &str) -> Option<bool> {
-    let trimmed = s.trim();
-    for &spelling in &["t", "true", "y", "yes", "on", "1"] {
-        if trimmed.eq_ignore_ascii_case(spelling) {
-            return Some(true);
-        }
+    let trimmed = s.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    let prefix_of = |word: &str| {
+        word.get(..trimmed.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(trimmed))
+    };
+    match trimmed.as_bytes().first()?.to_ascii_lowercase() {
+        b't' => prefix_of("true").then_some(true),
+        b'f' => prefix_of("false").then_some(false),
+        b'y' => prefix_of("yes").then_some(true),
+        b'n' => prefix_of("no").then_some(false),
+        // `o` alone is either word.
+        b'o' if trimmed.eq_ignore_ascii_case("on") => Some(true),
+        b'o' if trimmed.len() >= 2 => prefix_of("off").then_some(false),
+        b'1' if trimmed.len() == 1 => Some(true),
+        b'0' if trimmed.len() == 1 => Some(false),
+        _ => None,
     }
-    for &spelling in &["f", "false", "n", "no", "off", "0"] {
-        if trimmed.eq_ignore_ascii_case(spelling) {
-            return Some(false);
-        }
-    }
-    None
 }
 
 /// `expr` without an identity cast: `column::text` on a text column is the
@@ -740,7 +745,7 @@ mod tests {
         ));
         let compare = cast_target_compare(&CastTarget::Numeric).expect("numeric compares typed");
         assert_eq!(compare.kind(), ValueKind::Decimal);
-        assert_eq!(cast_target_compare(&CastTarget::Bool), None);
+        assert_eq!(cast_target_compare(&CastTarget::Date), None);
 
         let modified = cast_target_from_canonical("numeric(10,2)");
         assert!(!cast_target_is_coercion_supported(&modified, &Type::TEXT));
@@ -796,24 +801,62 @@ mod tests {
         }
     }
 
-    /// A coerced cast compares its output with the literal; a row the cast
-    /// rejects never matches.
+    /// A boolean cast is compared as a boolean by the typed comparator
+    /// (PGC-659): its row text in any form the boolean input accepts, under
+    /// equality and order (`false < true`).
+    #[test]
+    fn test_boolean_cast_compares_typed() {
+        let compare = cast_target_compare(&CastTarget::Bool).expect("bool compares typed");
+        assert_eq!(compare.kind(), ValueKind::Bool);
+        assert_eq!(cast_target_coerce_text(&CastTarget::Bool, "true"), None);
+        let holds = |row: &str, op, value: LiteralValue| typed_compare(compare, &value, row, op);
+        for row in ["true", "tru", " YES ", "on", "1"] {
+            assert_eq!(cast_target_rejects_text(&CastTarget::Bool, row), None);
+            assert_eq!(
+                holds(row, BinaryOp::Equal, LiteralValue::Boolean(true)),
+                Some(true),
+                "{row:?}"
+            );
+            assert_eq!(
+                holds(row, BinaryOp::GreaterThan, LiteralValue::Boolean(false)),
+                Some(true),
+                "{row:?}"
+            );
+        }
+        assert_eq!(
+            holds("of", BinaryOp::Equal, LiteralValue::String("no".into())),
+            Some(true)
+        );
+        assert_eq!(
+            holds("f", BinaryOp::GreaterThan, LiteralValue::Boolean(false)),
+            Some(false)
+        );
+        assert!(cast_target_rejects_text(&CastTarget::Bool, "maybe").is_some());
+    }
+
+    /// A coerced cast compares its output with the literal; a row the
+    /// coercion cannot read never matches.
     #[test]
     fn test_cast_coerced_matches() {
-        let matches = |row: &str, op, value: LiteralValue| {
-            cast_coerced_matches(&CastTarget::Bool, row, op, &value)
+        let matches = |row: &str, op, value: &str| {
+            cast_coerced_matches(
+                &CastTarget::Date,
+                row,
+                op,
+                &LiteralValue::String(value.into()),
+            )
         };
-        assert!(matches("yes", BinaryOp::Equal, LiteralValue::Boolean(true)));
         assert!(matches(
-            "off",
-            BinaryOp::NotEqual,
-            LiteralValue::Boolean(true)
-        ));
-        assert!(!matches(
-            "maybe",
+            "2024-01-15 23:45:00",
             BinaryOp::Equal,
-            LiteralValue::Boolean(true)
+            "2024-01-15"
         ));
+        assert!(matches(
+            "2024-01-15 23:45:00",
+            BinaryOp::LessThan,
+            "2024-02-01"
+        ));
+        assert!(!matches("not-a-date", BinaryOp::Equal, "2024-01-15"));
     }
 
     // ---------------------------------------------------------------
@@ -956,61 +999,29 @@ mod tests {
         ));
     }
 
+    /// Boolean text is read as `boolin` reads it: prefixes of the four
+    /// words, `on`, `of` / `off`, a lone digit, in any case, whitespace
+    /// around.
     #[test]
-    fn test_bool_literal_parse_true_spellings() {
-        for s in [
-            "t", "T", "true", "True", "TRUE", "y", "yes", "YES", "on", "1",
-        ] {
-            assert_eq!(
-                bool_literal_parse(s),
-                Some(true),
-                "spelling {s:?} should be true"
-            );
+    fn test_bool_literal_parse_follows_boolean_input() {
+        #[rustfmt::skip]
+        let cases = [
+            ("t", Some(true)), ("T", Some(true)), ("tr", Some(true)), ("tru", Some(true)),
+            ("true", Some(true)), ("True", Some(true)), ("TRUE", Some(true)),
+            ("y", Some(true)), ("ye", Some(true)), ("yes", Some(true)), ("YES", Some(true)),
+            ("on", Some(true)), ("ON", Some(true)), ("1", Some(true)),
+            ("f", Some(false)), ("F", Some(false)), ("fa", Some(false)), ("fals", Some(false)),
+            ("false", Some(false)), ("FALSE", Some(false)),
+            ("n", Some(false)), ("no", Some(false)), ("NO", Some(false)),
+            ("of", Some(false)), ("off", Some(false)), ("OFF", Some(false)), ("0", Some(false)),
+            ("  true  ", Some(true)), ("\tno\n", Some(false)),
+            ("", None), ("   ", None), ("maybe", None), ("2", None), ("o", None),
+            ("truex", None), ("trues", None), ("yess", None), ("offf", None), ("onn", None),
+            ("10", None), ("01", None), ("tré", None),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(bool_literal_parse(text), expected, "{text:?}");
         }
-    }
-
-    #[test]
-    fn test_bool_literal_parse_false_spellings() {
-        for s in [
-            "f", "F", "false", "False", "FALSE", "n", "no", "NO", "off", "0",
-        ] {
-            assert_eq!(
-                bool_literal_parse(s),
-                Some(false),
-                "spelling {s:?} should be false"
-            );
-        }
-    }
-
-    #[test]
-    fn test_bool_literal_parse_trims_whitespace() {
-        assert_eq!(bool_literal_parse("  true  "), Some(true));
-        assert_eq!(bool_literal_parse("\tno\n"), Some(false));
-    }
-
-    #[test]
-    fn test_bool_literal_parse_rejects_nonsense() {
-        assert_eq!(bool_literal_parse(""), None);
-        assert_eq!(bool_literal_parse("   "), None);
-        assert_eq!(bool_literal_parse("maybe"), None);
-        assert_eq!(bool_literal_parse("2"), None);
-    }
-
-    #[test]
-    fn test_coerce_text_bool_parses_common_forms() {
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Bool, "true"),
-            Some(LiteralValue::Boolean(true))
-        );
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Bool, "f"),
-            Some(LiteralValue::Boolean(false))
-        );
-    }
-
-    #[test]
-    fn test_coerce_text_bool_parse_failure_returns_none() {
-        assert_eq!(cast_target_coerce_text(&CastTarget::Bool, "maybe"), None);
     }
 
     // ---------------------------------------------------------------

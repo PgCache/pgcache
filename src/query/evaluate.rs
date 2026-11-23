@@ -14,28 +14,16 @@ use crate::query::resolve::ResolvedQuery;
 use crate::query::typed_compare::{ColumnCompare, literal_locally_comparable};
 
 /// Compare two typed `LiteralValue`s. Used by the cast-coercion path: the
-/// row's text has been coerced to a typed `LiteralValue` (`::bool`, `::date`)
-/// and now needs to be compared against the literal from the predicate.
+/// row's `timestamp` text has been coerced to its date (`::date`) and now
+/// needs to be compared against the literal from the predicate.
 ///
-/// Supported pairings: Boolean↔Boolean, Boolean↔string-of-bool and
-/// Boolean↔integer 0/1 (equality only), String↔String. Other pairings return
-/// false.
+/// Supported pairing: String↔String, with or without a cast on either
+/// literal. Other pairings return false.
 pub fn literal_compare(left: &LiteralValue, op: BinaryOp, right: &LiteralValue) -> bool {
-    // Boolean comparisons: equality only — matches the typed row path's
-    // semantics and ORM usage of `::bool`.
-    if let Some((a, b)) = literal_pair_as_bool(left, right) {
-        return match op {
-            BinaryOp::Equal => a == b,
-            BinaryOp::NotEqual => a != b,
-            _ => false,
-        };
-    }
-
     let ordering = match (left, right) {
-        // String↔String compares lexicographically. ISO 8601 dates
-        // (`YYYY-MM-DD`) sort chronologically by bytes, so this serves the
-        // `::date` coercion path; other String↔String comparisons happen on
-        // the row-text path (`typed_compare`), not here.
+        // ISO 8601 dates (`YYYY-MM-DD`) sort chronologically by bytes; other
+        // String↔String comparisons happen on the row-text path
+        // (`typed_compare`), not here.
         (LiteralValue::String(a), LiteralValue::String(b)) => a.as_str().cmp(b.as_str()),
         (LiteralValue::String(a), LiteralValue::StringWithCast(b, _))
         | (LiteralValue::StringWithCast(a, _), LiteralValue::String(b)) => {
@@ -44,26 +32,6 @@ pub fn literal_compare(left: &LiteralValue, op: BinaryOp, right: &LiteralValue) 
         _ => return false,
     };
     ordering_satisfies_op(ordering, op)
-}
-
-/// Extract a `(bool, bool)` pair from two literals when both sides are
-/// bool-resolvable (a raw `Boolean` or a postgres-style bool string).
-fn literal_pair_as_bool(left: &LiteralValue, right: &LiteralValue) -> Option<(bool, bool)> {
-    let lb = literal_as_bool(left)?;
-    let rb = literal_as_bool(right)?;
-    Some((lb, rb))
-}
-
-fn literal_as_bool(v: &LiteralValue) -> Option<bool> {
-    match v {
-        LiteralValue::Boolean(b) => Some(*b),
-        LiteralValue::String(s) => crate::query::cast::bool_literal_parse(s),
-        // Postgres implicitly coerces integer `1`/`0` in comparisons against
-        // bool; anything else is a planner error at origin (so unreachable here).
-        LiteralValue::Integer(1) => Some(true),
-        LiteralValue::Integer(0) => Some(false),
-        _ => None,
-    }
 }
 
 /// Map a three-way `Ordering` into a boolean per the SQL comparison
@@ -180,22 +148,15 @@ mod tests {
 
     #[test]
     fn test_literal_compare_cases() {
-        use BinaryOp::{Equal, LessThan, NotEqual};
-        use LiteralValue::{Boolean, Integer};
-        // (label, left, op, right, expected). Bools also compare against
-        // parseable-bool strings and integer 0/1; ISO 8601 dates compare
-        // chronologically by bytes.
+        use BinaryOp::{Equal, LessThan};
+        // (label, left, op, right, expected). ISO 8601 dates compare
+        // chronologically by bytes; nothing else is compared here.
         #[rustfmt::skip]
         let cases = [
-            ("bools equal",                   Boolean(true),      Equal,    Boolean(true),        true),
-            ("bools unequal",                 Boolean(true),      Equal,    Boolean(false),       false),
-            ("bools not-equal",               Boolean(true),      NotEqual, Boolean(false),       true),
-            ("bool vs 'yes'",                 Boolean(true),      Equal,    text("yes"),          true),
-            ("bool false vs integer 0",       Boolean(false),     Equal,    Integer(0),           true),
-            ("bool true vs integer 0",        Boolean(true),      Equal,    Integer(0),           false),
             ("same date strings",             text("2024-01-15"), Equal,    text("2024-01-15"),   true),
             ("earlier date string",           text("2024-01-15"), LessThan, text("2024-02-01"),   true),
             ("later date string",             text("2024-03-01"), LessThan, text("2024-02-01"),   false),
+            ("a date against a number",       text("2024-01-15"), Equal,    LiteralValue::Integer(1), false),
         ];
         for (label, left, op, right, expected) in cases {
             let actual = literal_compare(&left, op, &right);
