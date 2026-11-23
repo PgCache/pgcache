@@ -240,10 +240,15 @@ fn integer_text_parse(text: &str) -> Option<i128> {
 }
 
 /// `digits` in `radix` with single underscores between digits, as the
-/// PostgreSQL 16 lexer and input functions allow. `None` when empty, when an
-/// underscore leads, trails or doubles, or when a character is no digit.
-/// Saturates at the i128 limit, which every integer type is far inside.
+/// PostgreSQL 16 lexer and input functions allow; one may also follow a
+/// radix prefix (`0x_2A`). `None` when empty, when an underscore trails,
+/// doubles or leads a decimal, or when a character is no digit. Saturates at
+/// the i128 limit, which every integer type is far inside.
 fn digits_with_underscores_parse(digits: &str, radix: u32) -> Option<i128> {
+    let digits = match digits.strip_prefix('_') {
+        Some(rest) if radix != 10 => rest,
+        Some(_) | None => digits,
+    };
     if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') {
         return None;
     }
