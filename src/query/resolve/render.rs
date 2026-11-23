@@ -1367,6 +1367,24 @@ mod tests {
         assert_ne!(shape_of("7").key, shape_of("2147483648").key);
     }
 
+    /// A boolean literal's placeholder is declared `bool`: untyped, the
+    /// text `t` it is bound as would be a string under `::text`, where
+    /// origin's `true::text` is `'true'` (PGC-663).
+    #[test]
+    fn test_shape_binds_a_boolean_as_its_type() {
+        let catalog = binding_catalog();
+        let shape_of = |predicate: &str| {
+            bound(&format!("SELECT id FROM users WHERE {predicate}"), &catalog).shape()
+        };
+        let cast = shape_of("name = true::text");
+        assert!(
+            cast.sql.ends_with("name = ($1::bool)::text"),
+            "{}",
+            cast.sql
+        );
+        assert_eq!(cast.key, shape_of("name = false::text").key);
+    }
+
     /// A typed parameter's placeholder is declared with the type it was
     /// bound as, and its values share a shape (PGC-654, PGC-660).
     #[test]

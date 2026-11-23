@@ -336,6 +336,48 @@ async fn test_integer_literal_keeps_its_type_against_narrower_column() -> Result
     Ok(())
 }
 
+/// A boolean literal is a `bool` on the cache database as at origin
+/// (PGC-663): cast to text it is `'true'` or `'false'`, where the text `t`
+/// it is bound as would be read as the string itself.
+#[tokio::test]
+async fn test_boolean_literal_keeps_its_type_under_a_cast() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table bool_labels (id integer primary key, label text)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into bool_labels values (1, 'true'), (2, 't'), (3, 'false'), (4, 'f')",
+        &[],
+    )
+    .await?;
+    let queries = [
+        "select id from bool_labels where label = true::text order by id",
+        "select id from bool_labels where label = false::text order by id",
+    ];
+    for sql in queries {
+        ctx.simple_query(sql).await?;
+        ctx.cache_settle().await?;
+        let m = ctx.metrics().await?;
+        assert_proxy_rows_match_origin(&mut ctx, sql).await?;
+        let _ = assert_cache_hit(&mut ctx, m).await?;
+    }
+
+    ctx.origin_query(
+        "insert into bool_labels values (5, 'true'), (6, 't'), (7, 'false')",
+        &[],
+    )
+    .await?;
+    ctx.cdc_apply_settle().await?;
+    for sql in queries {
+        let m = ctx.metrics().await?;
+        assert_proxy_rows_match_origin(&mut ctx, sql).await?;
+        let _ = assert_cache_hit(&mut ctx, m).await?;
+    }
+    Ok(())
+}
+
 /// A date spelled with time of day matches the `date` column's wire text,
 /// and an update moving a row into the predicate is applied in place.
 #[tokio::test]
