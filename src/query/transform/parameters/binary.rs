@@ -66,7 +66,7 @@ fn be_i32(bytes: &[u8], at: usize) -> Option<i32> {
 }
 
 /// Canonical text carrying an explicit cast to `ty`.
-fn cast_literal(text: impl Into<EcoString>, ty: &PgType) -> LiteralValue {
+pub(super) fn cast_literal(text: impl Into<EcoString>, ty: &PgType) -> LiteralValue {
     LiteralValue::StringWithCast(text.into(), ty.name().into())
 }
 

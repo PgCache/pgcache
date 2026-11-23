@@ -1,12 +1,16 @@
 //! Text-format parameter decoding (Bind format=0). Wire bytes are valid
-//! UTF-8 by protocol guarantee; the OID picks the typed `LiteralValue`.
+//! UTF-8 by protocol guarantee; the OID picks the typed `LiteralValue`. A
+//! type the binary decoder renders with a cast is rendered with the same
+//! cast here, around the client's text: the declared type is part of the
+//! query (PGC-660).
 
 use postgres_types::Type as PgType;
 use rootcause::Report;
 
-use super::binary::{float4_literal, float8_literal};
+use super::binary::{cast_literal, float4_literal, float8_literal};
 use crate::oid::TypeOid;
 use crate::query::ast::LiteralValue;
+use crate::query::cast::bool_literal_parse;
 use crate::query::transform::{AstTransformError, AstTransformResult};
 
 pub(super) fn text_parameter_to_literal(
@@ -18,10 +22,13 @@ pub(super) fn text_parameter_to_literal(
     let pg_type = oid.pg_type();
 
     match pg_type {
-        Some(PgType::BOOL) => {
-            let value = matches!(s, "t" | "true" | "TRUE" | "1");
-            Ok(LiteralValue::Boolean(value))
-        }
+        Some(PgType::BOOL) => bool_literal_parse(s)
+            .map(LiteralValue::Boolean)
+            .ok_or_else(|| {
+                Report::from(AstTransformError::InvalidParameterValue {
+                    message: format!("invalid boolean '{s}'"),
+                })
+            }),
         Some(PgType::INT2 | PgType::INT4 | PgType::INT8) => {
             let value = s.parse::<i64>().map_err(|e| {
                 Report::from(AstTransformError::InvalidParameterValue {
@@ -40,8 +47,25 @@ pub(super) fn text_parameter_to_literal(
             float_range_check(s, value)?;
             Ok(float8_literal(value))
         }
-        // String-like and pass-through types (UUID, temporal, numeric)
-        // round-trip as the original text.
+        Some(
+            ty @ (PgType::NUMERIC
+            | PgType::DATE
+            | PgType::TIME
+            | PgType::TIMETZ
+            | PgType::TIMESTAMP
+            | PgType::TIMESTAMPTZ
+            | PgType::INTERVAL
+            | PgType::BYTEA
+            | PgType::JSON
+            | PgType::JSONB
+            | PgType::INET
+            | PgType::CIDR
+            | PgType::MACADDR
+            | PgType::MACADDR8),
+        ) => Ok(cast_literal(s, &ty)),
+        // The text family, `uuid` and anything undeclared are untyped
+        // strings, as from the binary decoder: they take their type from
+        // what they meet.
         _ => Ok(LiteralValue::String(s.into())),
     }
 }
@@ -76,8 +100,8 @@ mod tests {
 
     use crate::cache::{QueryParameter, QueryParameters};
     use crate::oid::TypeOid;
-    use crate::query::ast::query_tree_parse;
     use crate::query::ast::rope::QueryTree;
+    use crate::query::ast::{LiteralValue, query_tree_parse};
     use crate::query::transform::parameters::parameter_to_literal;
     use crate::query::transform::query_tree_parameters_replace;
     use crate::query::transform::{AstTransformError, AstTransformResult};
@@ -150,9 +174,7 @@ mod tests {
             })
             .map_err(|e| e.into_current_context())
         };
-        let cast = |text: &str, ty: &str| {
-            crate::query::ast::LiteralValue::StringWithCast(text.into(), ty.into())
-        };
+        let cast = |text: &str, ty: &str| LiteralValue::StringWithCast(text.into(), ty.into());
         #[rustfmt::skip]
         let cases = [
             (&b"0.10"[..],     PgType::FLOAT4, cast("0.1", "float4")),
@@ -184,6 +206,89 @@ mod tests {
                 std::str::from_utf8(text)
             );
         }
+    }
+
+    fn text_literal(text: &'static [u8], ty: &PgType) -> AstTransformResult<LiteralValue> {
+        parameter_to_literal(&QueryParameter {
+            value: Some(Bytes::from_static(text)),
+            format: 0,
+            oid: TypeOid::from_type(ty),
+        })
+    }
+
+    /// A `bool` is read as the boolean input reads it; text it rejects is
+    /// invalid, never `false` (PGC-660).
+    #[test]
+    fn test_text_parameter_boolean_follows_boolean_input() {
+        for (text, expected) in [
+            (&b"t"[..], true),
+            (&b"yes"[..], true),
+            (&b"True"[..], true),
+            (&b"on"[..], true),
+            (&b"f"[..], false),
+            (&b"No"[..], false),
+            (&b"0"[..], false),
+        ] {
+            assert_eq!(
+                text_literal(text, &PgType::BOOL).ok(),
+                Some(LiteralValue::Boolean(expected)),
+                "{:?}",
+                std::str::from_utf8(text)
+            );
+        }
+        assert!(matches!(
+            text_literal(b"maybe", &PgType::BOOL).map_err(|e| e.into_current_context()),
+            Err(AstTransformError::InvalidParameterValue { .. })
+        ));
+    }
+
+    /// A type the binary decoder renders with a cast carries the same cast
+    /// in text format, around the client's own text; the text family and
+    /// `uuid` stay untyped in both (PGC-660).
+    #[test]
+    fn test_text_parameter_keeps_declared_type() {
+        let cast = |text: &str, ty: &str| LiteralValue::StringWithCast(text.into(), ty.into());
+        #[rustfmt::skip]
+        let cases = [
+            (&b"2.50"[..],                PgType::NUMERIC,     cast("2.50", "numeric")),
+            (&b"2024-01-15"[..],          PgType::DATE,        cast("2024-01-15", "date")),
+            (&b"2024-01-15 10:00:00"[..], PgType::TIMESTAMP,   cast("2024-01-15 10:00:00", "timestamp")),
+            (&b"2024-01-15 10:00+02"[..], PgType::TIMESTAMPTZ, cast("2024-01-15 10:00+02", "timestamptz")),
+            (&b"1 day"[..],               PgType::INTERVAL,    cast("1 day", "interval")),
+            (&b"{\"a\":1}"[..],           PgType::JSONB,       cast("{\"a\":1}", "jsonb")),
+            (&b"10.0.0.1"[..],            PgType::INET,        cast("10.0.0.1", "inet")),
+            (&b"abc"[..],                 PgType::TEXT,        LiteralValue::String("abc".into())),
+            (&b"abc"[..],                 PgType::VARCHAR,     LiteralValue::String("abc".into())),
+        ];
+        for (text, ty, expected) in cases {
+            assert_eq!(text_literal(text, &ty).ok(), Some(expected), "{ty:?}");
+        }
+
+        // The two formats agree on the type for the same value.
+        let binary = |bytes: &[u8], ty: &PgType| {
+            parameter_to_literal(&QueryParameter {
+                value: Some(Bytes::copy_from_slice(bytes)),
+                format: 1,
+                oid: TypeOid::from_type(ty),
+            })
+            .ok()
+        };
+        assert_eq!(
+            binary(&0_i32.to_be_bytes(), &PgType::DATE),
+            text_literal(b"2000-01-01", &PgType::DATE).ok()
+        );
+        assert_eq!(
+            binary(b"{}", &PgType::JSON),
+            text_literal(b"{}", &PgType::JSON).ok()
+        );
+
+        let mut node = parse_select_node("SELECT id FROM users WHERE id / $1 > 0");
+        let params = typed_text_params(vec![(Some(b"2"), PgType::NUMERIC)]);
+        query_parameters_replace_in_place(&mut node, &params).expect("to replace parameters");
+        assert_eq!(
+            node.sql(),
+            "SELECT id FROM users WHERE (id / '2'::numeric) > 0"
+        );
     }
 
     #[test]
