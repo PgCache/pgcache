@@ -244,6 +244,7 @@ async fn test_typecast_text_to_int4_uses_local_eval_on_cdc() -> Result<(), Error
 /// PGC-653: a row whose text the integer input accepts in a form other than
 /// plain digits (whitespace around, the `0x` and underscore forms of
 /// PostgreSQL 16) matches `text_col::int = N` locally, as it does at origin.
+/// One underscore may follow a radix prefix (PGC-666).
 #[tokio::test]
 async fn test_typecast_text_to_int4_accepts_integer_input_forms_on_cdc() -> Result<(), Error> {
     let mut ctx = TestContext::setup().await?;
@@ -268,7 +269,8 @@ async fn test_typecast_text_to_int4_accepts_integer_input_forms_on_cdc() -> Resu
     let m_before = ctx.metrics().await?;
     ctx.query(
         "insert into tc_text_int_forms (id, code) values \
-         (3, ' 42 '), (4, '0x2A'), (5, '4_2'), (6, '43')",
+         (3, ' 42 '), (4, '0x2A'), (5, '4_2'), (6, '43'), \
+         (7, '0x_2A'), (8, '0b_101010'), (9, '-0o_52')",
         &[],
     )
     .await?;
@@ -290,7 +292,7 @@ async fn test_typecast_text_to_int4_accepts_integer_input_forms_on_cdc() -> Resu
     let _m = assert_cache_hit(&mut ctx, m).await?;
 
     let res = ctx.simple_query(sql).await?;
-    assert_eq!(res.len(), 6, "ids 1, 3, 4 and 5 are 42");
+    assert_eq!(res.len(), 8, "ids 1, 3, 4, 5, 7 and 8 are 42");
     Ok(())
 }
 

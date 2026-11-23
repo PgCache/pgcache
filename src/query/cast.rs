@@ -503,7 +503,8 @@ mod tests {
     #[test]
     fn test_cast_target_rejects_text_for_integers() {
         for accepted in [
-            "42", " 42 ", "+7", "-7", "1_000", "0x1A", "0o17", "0b101", "\t9\n",
+            "42", " 42 ", "+7", "-7", "1_000", "0x1A", "0o17", "0b101", "\t9\n", "0x_1A", "0o_17",
+            "-0b_101", "0X_1_a",
         ] {
             assert_eq!(
                 cast_target_rejects_text(&CastTarget::Int4, accepted),
@@ -512,13 +513,16 @@ mod tests {
             );
         }
         for rejected in [
-            "abc", "", " ", "1.5", "1e3", "_1", "1_", "1__0", "0x", "4 2", "٤",
+            "abc", "", " ", "1.5", "1e3", "_1", "1_", "1__0", "0x", "4 2", "٤", "0x_", "0x__1A",
+            "0x_1A_", "0b_2",
         ] {
             assert!(
                 cast_target_rejects_text(&CastTarget::Int4, rejected).is_some(),
                 "{rejected}"
             );
         }
+        assert_eq!(integer_text_parse("0x_2A"), Some(42));
+        assert_eq!(integer_text_parse("-0b_10_1010"), Some(-42));
         assert_eq!(
             cast_target_rejects_text(&CastTarget::Int4, "2147483647"),
             None
