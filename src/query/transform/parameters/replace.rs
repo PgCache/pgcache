@@ -1,8 +1,10 @@
 //! Replace a `LiteralValue::Parameter` with its bound value.
 
+use postgres_types::Type as PgType;
 use rootcause::Report;
 
 use super::parameter_to_literal;
+use super::placeholder::integer_literal_type;
 use crate::cache::QueryParameters;
 use crate::query::ast::LiteralValue;
 use crate::query::transform::{AstTransformError, AstTransformResult};
@@ -22,6 +24,36 @@ pub(crate) fn literal_value_parameters_replace(
         })?;
 
         *literal = parameter_to_literal(&param)?;
+    }
+    Ok(())
+}
+
+/// [`literal_value_parameters_replace`], keeping the width the client
+/// declared for an integer where its size alone gives another: an `int8`
+/// that fits `int4`, and any `int2`. An integer literal is typed by its size,
+/// so such a value is bound as a string cast to its declared type (PGC-664).
+pub(crate) fn literal_value_parameters_replace_declared(
+    literal: &mut LiteralValue,
+    parameters: &QueryParameters,
+) -> AstTransformResult<()> {
+    let declared = if let LiteralValue::Parameter(placeholder) = literal {
+        parameters
+            .get(parameter_index_parse(placeholder)?)
+            .and_then(|parameter| parameter.oid.pg_type())
+    } else {
+        None
+    };
+    literal_value_parameters_replace(literal, parameters)?;
+    let cast = match declared {
+        Some(PgType::INT8) => "int8",
+        Some(PgType::INT2) => "int2",
+        _ => return Ok(()),
+    };
+    if let LiteralValue::Integer(value) = *literal
+        && integer_literal_type(value) != cast
+    {
+        let mut text = itoa::Buffer::new();
+        *literal = LiteralValue::StringWithCast(text.format(value).into(), cast.into());
     }
     Ok(())
 }

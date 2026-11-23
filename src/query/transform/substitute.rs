@@ -13,13 +13,16 @@ use smallvec::SmallVec;
 
 use super::AstTransformResult;
 use super::constant_fold::literal_arithmetic_fold;
-use super::parameters::{literal_value_parameters_replace, placeholder_row_count_literal};
+use super::parameters::{
+    literal_value_parameters_replace, literal_value_parameters_replace_declared,
+    placeholder_row_count_literal,
+};
 use crate::cache::QueryParameters;
 use crate::query::ast::rope::{
     NodeKind, NodeRef, Query, QueryTree, Remap, Replacement, Replacements, Scalar, ScalarKind,
-    TreeBuilder, View,
+    TreeBuilder, View, Where, WhereKind,
 };
-use crate::query::ast::{LiteralValue, NodeId, ScalarOp};
+use crate::query::ast::{BinaryOp, LiteralValue, NodeId, ScalarOp};
 
 /// `tree` with its placeholders bound to `parameters` and the arithmetic
 /// that exposes folded.
@@ -51,6 +54,17 @@ pub fn query_tree_parameters_replace_remapped(
     Ok(builder.finish())
 }
 
+/// How a placeholder's integer value is typed in the tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntegerWidth {
+    /// The width the client declared: an operand of an expression gives the
+    /// expression its type (`n * $1` is `int8` under an `int8` parameter).
+    Declared,
+    /// A bare integer, typed by its size: where the width cannot change the
+    /// result, as a comparison's operand or a row count (PGC-664).
+    BySize,
+}
+
 struct Pass<'a> {
     parameters: &'a QueryParameters,
     replacements: Replacements,
@@ -72,7 +86,16 @@ impl Pass<'_> {
                 self.row_counts
                     .extend(literals.into_iter().flatten().map(|literal| literal.id()));
             }
-            next = match self.position(position)? {
+            if self.comparison(position)? {
+                next = position.end();
+                continue;
+            }
+            let width = if self.row_counts.contains(&position.id()) {
+                IntegerWidth::BySize
+            } else {
+                IntegerWidth::Declared
+            };
+            next = match self.position(position, width)? {
                 Some(replacement) => {
                     self.replacements.push(position.id(), replacement);
                     position.end()
@@ -83,17 +106,53 @@ impl Pass<'_> {
         Ok(())
     }
 
+    /// A comparison's operands, each bound by size when it is a placeholder
+    /// or arithmetic that folds, and entered otherwise. `false` when
+    /// `position` is no comparison.
+    fn comparison(&mut self, position: NodeRef<'_>) -> AstTransformResult<bool> {
+        match Where::from_ref(position).kind() {
+            WhereKind::Binary(binary) if comparison_op(binary.op()) => {
+                self.comparison_operand(binary.lexpr().node_ref())?;
+                self.comparison_operand(binary.rexpr().node_ref())?;
+            }
+            WhereKind::Multi(multi) => {
+                for operand in multi.exprs() {
+                    self.comparison_operand(operand.node_ref())?;
+                }
+            }
+            WhereKind::Binary(_)
+            | WhereKind::Scalar(_)
+            | WhereKind::Unary(_)
+            | WhereKind::Subquery(_) => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn comparison_operand(&mut self, operand: NodeRef<'_>) -> AstTransformResult<()> {
+        match self.position(operand, IntegerWidth::BySize)? {
+            Some(replacement) => {
+                self.replacements.push(operand.id(), replacement);
+            }
+            None => self.subtree(operand)?,
+        }
+        Ok(())
+    }
+
     /// What `position` becomes: a bound literal for a placeholder, one
     /// literal for arithmetic that folds, nothing otherwise.
-    fn position(&self, position: NodeRef<'_>) -> AstTransformResult<Option<Replacement>> {
+    fn position(
+        &self,
+        position: NodeRef<'_>,
+        width: IntegerWidth,
+    ) -> AstTransformResult<Option<Replacement>> {
         let kind = position.kind();
         let folded = if let NodeKind::Literal(LiteralValue::Parameter(_)) = kind {
-            self.bound(Scalar::from_ref(position))?
+            self.bound(Scalar::from_ref(position), width)?
         } else if let NodeKind::Operator {
             op: ScalarOp::Arithmetic(_),
         } = kind
         {
-            self.fold(Scalar::from_ref(position))?
+            self.fold(Scalar::from_ref(position), width)?
         } else {
             None
         };
@@ -102,11 +161,15 @@ impl Pass<'_> {
 
     /// The literal `expr` folds to: a bound placeholder, a literal as it
     /// is, or arithmetic over two such; `None` for anything else.
-    fn fold(&self, expr: Scalar<'_>) -> AstTransformResult<Option<LiteralValue>> {
+    fn fold(
+        &self,
+        expr: Scalar<'_>,
+        width: IntegerWidth,
+    ) -> AstTransformResult<Option<LiteralValue>> {
         Ok(match expr.kind() {
             ScalarKind::Literal(literal) => {
                 if let LiteralValue::Parameter(_) = literal.value() {
-                    self.bound(expr)?
+                    self.bound(expr, width)?
                 } else {
                     Some(literal.value().clone())
                 }
@@ -115,9 +178,10 @@ impl Pass<'_> {
                 let ScalarOp::Arithmetic(op) = operator.op() else {
                     return Ok(None);
                 };
-                let (Some(left), Some(right)) =
-                    (self.fold(operator.left())?, self.fold(operator.right())?)
-                else {
+                let (Some(left), Some(right)) = (
+                    self.fold(operator.left(), width)?,
+                    self.fold(operator.right(), width)?,
+                ) else {
                     return Ok(None);
                 };
                 literal_arithmetic_fold(&left, op, &right)
@@ -132,7 +196,11 @@ impl Pass<'_> {
     }
 
     /// The value bound to the placeholder at `expr`.
-    fn bound(&self, expr: Scalar<'_>) -> AstTransformResult<Option<LiteralValue>> {
+    fn bound(
+        &self,
+        expr: Scalar<'_>,
+        width: IntegerWidth,
+    ) -> AstTransformResult<Option<LiteralValue>> {
         let NodeKind::Literal(value) = expr.node_ref().kind() else {
             return Ok(None);
         };
@@ -142,9 +210,20 @@ impl Pass<'_> {
             return placeholder_row_count_literal(placeholder, self.parameters).map(Some);
         }
         let mut value = value.clone();
-        literal_value_parameters_replace(&mut value, self.parameters)?;
+        match width {
+            IntegerWidth::Declared => {
+                literal_value_parameters_replace_declared(&mut value, self.parameters)?;
+            }
+            IntegerWidth::BySize => literal_value_parameters_replace(&mut value, self.parameters)?,
+        }
         Ok(Some(value))
     }
+}
+
+/// Whether `op` compares its operands: an integer operand's width then
+/// leaves the result as it is.
+fn comparison_op(op: BinaryOp) -> bool {
+    op.is_comparison() || matches!(op, BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom)
 }
 
 #[cfg(test)]
@@ -247,6 +326,42 @@ mod tests {
             ("SELECT id FROM users LIMIT $1", undeclared(&[Some(b"-1")], 0), "ERR Invalid parameter value: LIMIT/OFFSET value is negative"),
             ("SELECT id FROM users LIMIT $1", undeclared(&[Some(b"ten")], 0), "ERR Invalid parameter value: value in a bigint position is not a bigint"),
             ("SELECT id FROM users LIMIT $1", params(&[text("10")]), "ERR Invalid parameter value: value in a bigint position is not a bigint"),
+        ];
+        for (sql, parameters, expected) in cases {
+            assert_eq!(substituted(sql, &parameters), expected, "{sql}");
+        }
+    }
+
+    /// An `int8` that fits `int4`, and any `int2`, keeps its declared width
+    /// as an expression's operand, where the width decides the expression's
+    /// type; as a comparison's operand or a row count it is a bare integer
+    /// (PGC-664). An `int4`, and an `int8` too large for one, are typed
+    /// rightly by their size.
+    #[test]
+    fn test_integer_placeholder_keeps_its_width_as_an_operand() {
+        let int8 = |value: &'static str| Some((value.as_bytes(), PgType::INT8));
+        let int4 = |value: &'static str| Some((value.as_bytes(), PgType::INT4));
+        let int2 = |value: &'static str| Some((value.as_bytes(), PgType::INT2));
+        #[rustfmt::skip]
+        let cases: Vec<(&str, QueryParameters, &str)> = vec![
+            ("SELECT amount * $1 FROM orders WHERE id = $2", params(&[int8("2"), int8("5")]),
+             "SELECT (amount * '2'::int8) FROM orders WHERE id = 5"),
+            ("SELECT $1 FROM orders WHERE id = $2", params(&[int8("2"), int2("5")]),
+             "SELECT '2'::int8 FROM orders WHERE id = 5"),
+            ("SELECT id FROM orders WHERE amount + $1 > $2", params(&[int8("2"), int8("7")]),
+             "SELECT id FROM orders WHERE (amount + '2'::int8) > 7"),
+            ("SELECT amount * $1 FROM orders WHERE id IN ($2, $3)", params(&[int2("2"), int2("5"), int8("6")]),
+             "SELECT (amount * '2'::int2) FROM orders WHERE id IN (5, 6)"),
+            ("SELECT id FROM orders WHERE id BETWEEN $1 AND $2", params(&[int8("1"), int2("9")]),
+             "SELECT id FROM orders WHERE id BETWEEN 1 AND 9"),
+            ("SELECT id FROM orders WHERE id = $1 + $2", params(&[int8("2"), int8("3")]),
+             "SELECT id FROM orders WHERE id = 5"),
+            ("SELECT $1 + $2 FROM orders", params(&[int8("2"), int8("3")]),
+             "SELECT ('2'::int8 + '3'::int8) FROM orders"),
+            ("SELECT amount * $1, amount * $2 FROM orders", params(&[int8("4000000000"), int4("2")]),
+             "SELECT (amount * 4000000000), (amount * 2) FROM orders"),
+            ("SELECT id FROM orders ORDER BY id LIMIT $1 OFFSET ($2 - 1) * $1", params(&[int8("10"), int8("3")]),
+             "SELECT id FROM orders ORDER BY id ASC LIMIT 10 OFFSET 20"),
         ];
         for (sql, parameters, expected) in cases {
             assert_eq!(substituted(sql, &parameters), expected, "{sql}");

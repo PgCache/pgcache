@@ -53,7 +53,7 @@ pub(crate) fn literal_placeholder_cast(literal: &LiteralValue) -> Option<&str> {
 }
 
 /// The type origin gives an integer literal: `int4` when it fits one.
-fn integer_literal_type(value: i64) -> &'static str {
+pub(super) fn integer_literal_type(value: i64) -> &'static str {
     if i32::try_from(value).is_ok() {
         "int4"
     } else {
