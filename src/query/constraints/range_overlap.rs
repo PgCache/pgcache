@@ -655,4 +655,26 @@ mod tests {
         assert_eq!(contains(&after, &plain("2024-06-01")), Some(true));
         assert_eq!(contains(&after, &plain("2023-06-01")), Some(false));
     }
+    /// An INSERT's cell is the value the column stores; a write's predicate
+    /// literal is a comparison's operand (PGC-662). A `float4` column
+    /// stores `0.1` as the single a `'0.1'` read names, and compares it with
+    /// the number `0.1` as a different double.
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn test_assigned_literal_is_the_stored_value() {
+        let read = ConstraintValue::of_column(
+            ColumnCompare::new(&Type::FLOAT4, TextOrder::Bytes),
+            LiteralValue::String("0.1".into()),
+        );
+        let range = ColumnRange::Equal(read);
+        let written = LiteralValue::Numeric("0.1".into());
+        assert_eq!(
+            column_range_contains(&range, ValueRef::Assigned(&written)),
+            Some(true)
+        );
+        assert_eq!(
+            column_range_contains(&range, ValueRef::Raw(&written)),
+            Some(false)
+        );
+    }
 }

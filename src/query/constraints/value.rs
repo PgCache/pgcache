@@ -130,6 +130,11 @@ pub(crate) enum ValueRef<'a> {
     Typed(&'a ColumnValue),
     Opaque,
     Raw(&'a LiteralValue),
+    /// A literal an INSERT assigns to the column. A typed value reads it as
+    /// the value the column stores ([`ColumnValue::assigned_parse`]), which
+    /// a comparison's operand ([`Self::Raw`]) is not always (PGC-662).
+    #[cfg(feature = "proxy")]
+    Assigned(&'a LiteralValue),
 }
 
 impl ValueRef<'_> {
@@ -138,6 +143,8 @@ impl ValueRef<'_> {
             Self::Typed(_) => false,
             Self::Opaque => true,
             Self::Raw(literal) => literal_is_incomparable(literal),
+            #[cfg(feature = "proxy")]
+            Self::Assigned(literal) => literal_is_incomparable(literal),
         }
     }
 
@@ -151,7 +158,13 @@ impl ValueRef<'_> {
             (Self::Typed(typed), Self::Raw(literal)) | (Self::Raw(literal), Self::Typed(typed)) => {
                 typed.value_eq(&typed.literal_parse(literal)?)
             }
-            (Self::Raw(a), Self::Raw(b)) => literal_eq(a, b),
+            (Self::Typed(typed), Self::Assigned(literal))
+            | (Self::Assigned(literal), Self::Typed(typed)) => {
+                typed.value_eq(&typed.assigned_parse(literal)?)
+            }
+            (Self::Raw(a) | Self::Assigned(a), Self::Raw(b) | Self::Assigned(b)) => {
+                literal_eq(a, b)
+            }
             (Self::Opaque, _) | (_, Self::Opaque) => None,
         }
     }
@@ -166,7 +179,18 @@ impl ValueRef<'_> {
             (Self::Raw(literal), Self::Typed(typed)) => {
                 typed.literal_parse(literal)?.value_order(typed)
             }
+            #[cfg(feature = "proxy")]
+            (Self::Typed(typed), Self::Assigned(literal)) => {
+                typed.value_order(&typed.assigned_parse(literal)?)
+            }
+            #[cfg(feature = "proxy")]
+            (Self::Assigned(literal), Self::Typed(typed)) => {
+                typed.assigned_parse(literal)?.value_order(typed)
+            }
             (Self::Raw(a), Self::Raw(b)) => literal_order(a, b),
+            #[cfg(feature = "proxy")]
+            (Self::Raw(a) | Self::Assigned(a), Self::Assigned(b))
+            | (Self::Assigned(a), Self::Raw(b)) => literal_order(a, b),
             (Self::Opaque, _) | (_, Self::Opaque) => None,
         }
     }

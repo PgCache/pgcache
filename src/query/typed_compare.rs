@@ -219,6 +219,24 @@ impl ColumnValue {
         Self::parse(self.column, literal)
     }
 
+    /// `literal` as the value this one's column stores when an INSERT
+    /// assigns it, which a comparison's operand is not always (PGC-662): a
+    /// `float4` column rounds a number to a single, where a comparison
+    /// widens the column instead. `None` where the stored value is not
+    /// worked out here, a fraction assigned to an integer column included.
+    #[cfg(feature = "proxy")]
+    pub fn assigned_parse(&self, literal: &LiteralValue) -> Option<Self> {
+        let column = self.column;
+        if column.kind == ValueKind::Float4 {
+            let value = float4_assigned_parse(literal)?;
+            return Some(Self { column, value });
+        }
+        let parsed = Self::parse(column, literal)?;
+        let rounded =
+            column.kind == ValueKind::Integer && !matches!(parsed.value, TypedValue::Integer(_));
+        (!rounded).then_some(parsed)
+    }
+
     /// `row_text op self` for a present (non-NULL) row value; `None` when
     /// the row's text does not parse or the column leaves `op` undecided.
     pub fn row_compare(&self, row_text: &str, op: BinaryOp) -> Option<bool> {
@@ -749,6 +767,60 @@ fn float_literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedV
     }
 }
 
+/// A literal as the single a `float4` column stores, widened: a number is
+/// converted from its own type to a single. `None` where the conversion
+/// fails on origin.
+#[cfg(feature = "proxy")]
+fn float4_assigned_parse(literal: &LiteralValue) -> Option<TypedValue> {
+    let single = match literal {
+        LiteralValue::String(s) => return text_parse(ValueKind::Float4, s),
+        LiteralValue::StringWithCast(s, cast) => match ValueKind::of_cast_name(cast) {
+            ValueKind::Float4 => return text_parse(ValueKind::Float4, s),
+            ValueKind::Float8 => match text_parse(ValueKind::Float8, s)? {
+                TypedValue::Float(double) => double_to_single(double.into_inner())?,
+                special @ (TypedValue::Infinite { .. } | TypedValue::NaN) => return Some(special),
+                TypedValue::Integer(_)
+                | TypedValue::Decimal(_)
+                | TypedValue::Bool(_)
+                | TypedValue::Date(_)
+                | TypedValue::Timestamp(_)
+                | TypedValue::TimestampTz(_)
+                | TypedValue::Text(_) => return None,
+            },
+            ValueKind::Integer | ValueKind::Decimal => Decimal::parse(s)?.to_float4()?,
+            ValueKind::Bool
+            | ValueKind::Date
+            | ValueKind::Timestamp
+            | ValueKind::TimestampTz
+            | ValueKind::Text
+            | ValueKind::Bpchar
+            | ValueKind::Uuid
+            | ValueKind::Enum
+            | ValueKind::Unsupported => return None,
+        },
+        #[allow(clippy::cast_precision_loss)]
+        LiteralValue::Integer(n) => *n as f32,
+        LiteralValue::Numeric(text) => Decimal::parse(text)?.to_float4()?,
+        LiteralValue::Float(value) => double_to_single(value.into_inner())?,
+        LiteralValue::Boolean(_)
+        | LiteralValue::Null
+        | LiteralValue::NullWithCast(_)
+        | LiteralValue::Parameter(_)
+        | LiteralValue::SessionTerm(_)
+        | LiteralValue::Array(..) => return None,
+    };
+    float_value(f64::from(single))
+}
+
+/// A double as the single origin's `float8` to `float4` cast gives. `None`
+/// where that cast fails: beyond the range, or nonzero and rounding to zero.
+#[cfg(feature = "proxy")]
+fn double_to_single(value: f64) -> Option<f32> {
+    #[allow(clippy::cast_possible_truncation)]
+    let single = value as f32;
+    (single.is_finite() && (single != 0.0 || value == 0.0)).then_some(single)
+}
+
 /// A finite double with zero unsigned, so `-0` and `0` are one value.
 fn float_value(value: f64) -> Option<TypedValue> {
     value
@@ -1222,6 +1294,53 @@ mod tests {
         assert_eq!(
             literal_index_key(ValueKind::Float4, &LiteralValue::Numeric("0.1".into())),
             key(0.1)
+        );
+    }
+
+    /// An inserted value is the one the column stores (PGC-662): a `float4`
+    /// column rounds a number to a single, where a comparison reads the
+    /// number as a double; a fraction an integer column would round is left
+    /// undecided.
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn test_assigned_value_is_what_the_column_stores() {
+        let column = |ty: &Type| {
+            ColumnValue::parse(ColumnCompare::new(ty, TextOrder::Bytes), &text("1"))
+                .expect("a value of the column")
+        };
+        let numeric = |s: &str| LiteralValue::Numeric(s.into());
+        let cast = |s: &str, ty: &str| LiteralValue::StringWithCast(s.into(), ty.into());
+
+        let single = column(&Type::FLOAT4);
+        let stored = single.assigned_parse(&text("0.1"));
+        assert!(stored.is_some());
+        for literal in [
+            numeric("0.1"),
+            cast("0.1", "float8"),
+            cast("0.1", "numeric"),
+            cast("0.1", "float4"),
+        ] {
+            assert_eq!(single.assigned_parse(&literal), stored, "{literal:?}");
+        }
+        assert_ne!(single.literal_parse(&numeric("0.1")), stored);
+        assert_eq!(
+            single.assigned_parse(&LiteralValue::Integer(16_777_217)),
+            single.assigned_parse(&text("16777216"))
+        );
+        assert_eq!(single.assigned_parse(&numeric("1e39")), None);
+        assert_eq!(single.assigned_parse(&cast("1e-50", "float8")), None);
+
+        let integer = column(&Type::INT4);
+        assert_eq!(
+            integer.assigned_parse(&numeric("2.0")),
+            integer.assigned_parse(&LiteralValue::Integer(2))
+        );
+        assert_eq!(integer.assigned_parse(&numeric("2.5")), None);
+
+        let double = column(&Type::FLOAT8);
+        assert_eq!(
+            double.assigned_parse(&numeric("0.1")),
+            double.literal_parse(&numeric("0.1"))
         );
     }
 

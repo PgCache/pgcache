@@ -106,17 +106,21 @@ impl Decimal {
         }
     }
 
-    /// The nearest `f64`: exact for what fits, approximate beyond (an index
-    /// key may over-return; the precise comparison stays exact).
-    pub(crate) fn to_f64(&self) -> f64 {
+    /// The value in exponent notation, which the float parsers round once.
+    fn exponent_text(&self) -> String {
         let digits: String = self.digits.iter().map(|d| char::from(b'0' + d)).collect();
-        let text = format!(
+        format!(
             "{}{}e{}",
             if self.negative { "-" } else { "" },
             if digits.is_empty() { "0" } else { &digits },
             self.exponent
-        );
-        text.parse().unwrap_or(0.0)
+        )
+    }
+
+    /// The nearest `f64`: exact for what fits, approximate beyond (an index
+    /// key may over-return; the precise comparison stays exact).
+    pub(crate) fn to_f64(&self) -> f64 {
+        self.exponent_text().parse().unwrap_or(0.0)
     }
 
     /// This value as a `float8`: the nearest `f64`. `None` where the
@@ -124,6 +128,15 @@ impl Decimal {
     /// too small for one.
     pub(crate) fn to_float8(&self) -> Option<f64> {
         let nearest = self.to_f64();
+        let underflowed = nearest == 0.0 && !self.digits.is_empty();
+        (nearest.is_finite() && !underflowed).then_some(nearest)
+    }
+
+    /// This value as a `float4`: the nearest `f32`, rounded once from the
+    /// decimal. `None` where [`Self::to_float8`] is, at the `f32` range.
+    #[cfg(feature = "proxy")]
+    pub(crate) fn to_float4(&self) -> Option<f32> {
+        let nearest: f32 = self.exponent_text().parse().ok()?;
         let underflowed = nearest == 0.0 && !self.digits.is_empty();
         (nearest.is_finite() && !underflowed).then_some(nearest)
     }
@@ -382,5 +395,23 @@ mod tests {
         assert_eq!(decimal("0").to_float8(), Some(0.0));
         assert_eq!(decimal("1e400").to_float8(), None);
         assert_eq!(decimal("1e-400").to_float8(), None);
+    }
+
+    /// `float4` holds the nearest single, rounded from the decimal and not
+    /// from its double.
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn test_to_float4() {
+        assert_eq!(decimal("0.1").to_float4(), Some(0.1_f32));
+        assert_eq!(decimal("16777217").to_float4(), Some(16_777_216.0));
+        // The double nearest this value is exactly halfway between two
+        // singles and would round to the even one below.
+        assert_eq!(
+            decimal("1.00000017881393432617187500001").to_float4(),
+            Some(1.000_000_2_f32)
+        );
+        assert_eq!(decimal("0").to_float4(), Some(0.0));
+        assert_eq!(decimal("1e39").to_float4(), None);
+        assert_eq!(decimal("1e-50").to_float4(), None);
     }
 }

@@ -225,7 +225,7 @@ impl InsertAggregate {
             constrained.iter().any(|(position, range)| {
                 matches!(
                     row.get(*position),
-                    Some(Some(value)) if column_range_contains(range, ValueRef::Raw(value)) == Some(false)
+                    Some(Some(value)) if column_range_contains(range, ValueRef::Assigned(value)) == Some(false)
                 )
             })
         })
