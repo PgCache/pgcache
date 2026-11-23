@@ -55,6 +55,20 @@ impl WireResponse {
         Some(String::from_utf8_lossy(value).into_owned())
     }
 
+    /// The first column of every `DataRow` as text, in order.
+    pub(crate) fn first_column_values(&self) -> Vec<String> {
+        self.messages
+            .iter()
+            .filter(|m| m.tag == b'D')
+            .filter_map(|row| {
+                let len = i32::from_be_bytes(row.body.get(2..6)?.try_into().ok()?);
+                let len = usize::try_from(len).ok()?;
+                let value = row.body.get(6..6 + len)?;
+                Some(String::from_utf8_lossy(value).into_owned())
+            })
+            .collect()
+    }
+
     /// The SQLSTATE of the first `ErrorResponse`, if any.
     pub(crate) fn error_sqlstate(&self) -> Option<String> {
         let err = self.messages.iter().find(|m| m.tag == b'E')?;
@@ -129,6 +143,57 @@ impl WireClient {
                 return Ok(WireResponse { messages });
             }
         }
+    }
+
+    /// Run `sql` through the extended protocol with text-format parameters
+    /// of declared types, on the unnamed statement and portal, and read its
+    /// full response. tokio-postgres binds in binary and describes every
+    /// statement; this is how a test binds text under a type the client
+    /// declares.
+    pub(crate) async fn extended_query_text(
+        &mut self,
+        sql: &str,
+        parameters: &[(u32, &str)],
+    ) -> Result<WireResponse, Error> {
+        let count = u16::try_from(parameters.len()).map_err(Error::other)?;
+
+        let mut parse = vec![0];
+        parse.extend_from_slice(sql.as_bytes());
+        parse.push(0);
+        parse.extend_from_slice(&count.to_be_bytes());
+        for (oid, _) in parameters {
+            parse.extend_from_slice(&oid.to_be_bytes());
+        }
+
+        // No format codes: every parameter and result column is text.
+        let mut bind = vec![0, 0];
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        bind.extend_from_slice(&count.to_be_bytes());
+        for (_, value) in parameters {
+            let len = u32::try_from(value.len()).map_err(Error::other)?;
+            bind.extend_from_slice(&len.to_be_bytes());
+            bind.extend_from_slice(value.as_bytes());
+        }
+        bind.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut execute = vec![0];
+        execute.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut bytes = Vec::new();
+        for (tag, body) in [
+            (b'P', parse),
+            (b'B', bind),
+            (b'E', execute),
+            (b'S', Vec::new()),
+        ] {
+            let len = u32::try_from(body.len() + 4).map_err(Error::other)?;
+            bytes.push(tag);
+            bytes.extend_from_slice(&len.to_be_bytes());
+            bytes.extend_from_slice(&body);
+        }
+        self.stream.write_all(&bytes).await?;
+        self.stream.flush().await?;
+        self.response_read().await
     }
 
     /// Send one simple query and read its full response.

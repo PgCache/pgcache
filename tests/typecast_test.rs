@@ -552,6 +552,83 @@ async fn test_typecast_text_to_bool_uses_local_eval_on_cdc() -> Result<(), Error
     Ok(())
 }
 
+/// A row whose text the boolean input accepts as a prefix (`tru`, `ye`,
+/// `of`) or with whitespace and capitals matches `text_col::bool` locally,
+/// as it does at origin.
+#[tokio::test]
+async fn test_typecast_text_to_bool_accepts_boolean_input_forms_on_cdc() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+
+    ctx.query(
+        "create table tc_text_bool_forms (id integer primary key, flag text)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into tc_text_bool_forms (id, flag) values (1, 'true'), (2, 'false')",
+        &[],
+    )
+    .await?;
+
+    let sql = "select id from tc_text_bool_forms where flag::bool = true order by id";
+    let m = ctx.metrics().await?;
+    ctx.simple_query(sql).await?;
+    let _m = assert_cache_miss(&mut ctx, m).await?;
+    ctx.cache_settle().await?;
+
+    ctx.query(
+        "insert into tc_text_bool_forms (id, flag) values \
+         (3, 'tru'), (4, 'ye'), (5, ' TRUE '), (6, 'of'), (7, 'fal'), (8, 'on')",
+        &[],
+    )
+    .await?;
+    ctx.cdc_apply_settle().await?;
+
+    let m = ctx.metrics().await?;
+    assert_proxy_rows_match_origin(&mut ctx, sql).await?;
+    let _m = assert_cache_hit(&mut ctx, m).await?;
+
+    let res = ctx.simple_query(sql).await?;
+    assert_eq!(res.len(), 7, "ids 1, 3, 4, 5 and 8 are true");
+    Ok(())
+}
+
+/// `text_col::bool` under an ordering operator compares as booleans
+/// (`false < true`), as at origin.
+#[tokio::test]
+async fn test_typecast_text_to_bool_orders_as_boolean_on_cdc() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+
+    ctx.query(
+        "create table tc_text_bool_order (id integer primary key, flag text)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into tc_text_bool_order (id, flag) values (1, 'true'), (2, 'false')",
+        &[],
+    )
+    .await?;
+
+    let sql = "select id from tc_text_bool_order where flag::bool > false order by id";
+    let m = ctx.metrics().await?;
+    ctx.simple_query(sql).await?;
+    let _m = assert_cache_miss(&mut ctx, m).await?;
+    ctx.cache_settle().await?;
+
+    ctx.query(
+        "insert into tc_text_bool_order (id, flag) values (3, 'yes'), (4, 'no')",
+        &[],
+    )
+    .await?;
+    ctx.cdc_apply_settle().await?;
+
+    let m = ctx.metrics().await?;
+    assert_proxy_rows_match_origin(&mut ctx, sql).await?;
+    let _m = assert_cache_hit(&mut ctx, m).await?;
+    Ok(())
+}
+
 /// PGC-180: `WHERE timestamp_col::date = '2024-01-15'` on a plain
 /// `timestamp` column must take CDC LocalEval — the date prefix of the
 /// timestamp wire-text is extracted locally and compared lexicographically.

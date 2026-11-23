@@ -1,6 +1,6 @@
 use std::io::Error;
 
-use crate::util::{TestContext, assert_cache_hit, assert_cache_miss};
+use crate::util::{TestContext, WireClient, assert_cache_hit, assert_cache_miss};
 
 mod util;
 
@@ -298,5 +298,81 @@ async fn test_extended_protocol_parameterized_cache_hit() -> Result<(), Error> {
     assert_eq!(rows[0].get::<_, &str>("data"), "bar");
     let _m = assert_cache_hit(&mut ctx, m).await?;
 
+    Ok(())
+}
+
+/// A text-format parameter keeps the type the client declares for it in the
+/// cached query, as a binary one does. Each case binds text under a declared
+/// type that differs from what the position alone would infer, so origin's
+/// answer depends on the declared type:
+/// - `bool` text in any spelling the boolean input accepts;
+/// - a `numeric` divisor makes `id / $1` a numeric division;
+/// - a `numeric` value meets a `float4` column as a double, which the stored
+///   `0.1` does not equal.
+#[tokio::test]
+async fn test_text_parameter_keeps_declared_type() -> Result<(), Error> {
+    const BOOL: u32 = 16;
+    const NUMERIC: u32 = 1700;
+
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table text_param_items (id integer primary key, flag boolean, ratio float4)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into text_param_items values (1, true, 0.1), (2, false, 0.5)",
+        &[],
+    )
+    .await?;
+
+    let cases: [(&str, u32, &str, &[&str]); 4] = [
+        (
+            "select id from text_param_items where flag = $1 order by id",
+            BOOL,
+            "yes",
+            &["1"],
+        ),
+        (
+            "select id from text_param_items where flag = $1 and id > 0 order by id",
+            BOOL,
+            "True",
+            &["1"],
+        ),
+        (
+            "select (id / $1)::text from text_param_items where id > 0 order by id",
+            NUMERIC,
+            "2",
+            &["0.50000000000000000000", "1.00000000000000000000"],
+        ),
+        (
+            "select id from text_param_items where ratio = $1 order by id",
+            NUMERIC,
+            "0.1",
+            &[],
+        ),
+    ];
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    let mut wrong = Vec::new();
+    for (sql, oid, value, expected) in cases {
+        // The first run populates, or is answered from an earlier case's
+        // rows; either way the second is a cache hit.
+        client.extended_query_text(sql, &[(oid, value)]).await?;
+        ctx.cache_settle().await?;
+
+        let m = ctx.metrics().await?;
+        let served = client
+            .extended_query_text(sql, &[(oid, value)])
+            .await?
+            .first_column_values();
+        if served != expected {
+            wrong.push(format!(
+                "{sql} with {value:?}: served {served:?}, expected {expected:?}"
+            ));
+            continue;
+        }
+        let _ = assert_cache_hit(&mut ctx, m).await?;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
