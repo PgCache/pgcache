@@ -63,17 +63,19 @@ pub(crate) fn literal_is_parameterizable(literal: &LiteralValue) -> bool {
 
 /// The type a literal's placeholder is declared with in shape SQL
 /// (`$N::numeric`). An untyped placeholder takes its type from what it meets;
-/// these literals have one of their own, whatever they meet: a decimal is
+/// these literals have one of their own at origin, whatever they meet: an
+/// integer is `int4` or `int8` by its size (`float4_col = 16777217` compares
+/// as doubles, `int2_col < 100000` is no `int2`; PGC-658), a decimal is
 /// `numeric` (`int_col = 2.0`), a float parameter the float type it was
 /// bound as (PGC-654).
 pub(crate) fn literal_placeholder_cast(literal: &LiteralValue) -> Option<&str> {
     match literal {
+        LiteralValue::Integer(value) => Some(integer_literal_type(*value)),
         LiteralValue::Numeric(_) => Some("numeric"),
         LiteralValue::StringWithCast(_, cast) => {
             matches!(cast.as_str(), "float4" | "float8").then_some(cast.as_str())
         }
         LiteralValue::String(_)
-        | LiteralValue::Integer(_)
         | LiteralValue::Float(_)
         | LiteralValue::Boolean(_)
         | LiteralValue::Array(_, _)
@@ -81,5 +83,14 @@ pub(crate) fn literal_placeholder_cast(literal: &LiteralValue) -> Option<&str> {
         | LiteralValue::NullWithCast(_)
         | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_) => None,
+    }
+}
+
+/// The type origin gives an integer literal: `int4` when it fits one.
+fn integer_literal_type(value: i64) -> &'static str {
+    if i32::try_from(value).is_ok() {
+        "int4"
+    } else {
+        "int8"
     }
 }

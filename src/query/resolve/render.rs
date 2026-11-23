@@ -901,7 +901,7 @@ mod tests {
          &[]),
         ("SELECT name, count(*) FROM users GROUP BY name HAVING count(*) > 1 ORDER BY count(*) DESC",
          "SELECT public.users.name, count(*) FROM public.users GROUP BY public.users.name HAVING count(*) > 1 ORDER BY count(*) DESC",
-         "SELECT public.users.name, count(*) FROM public.users GROUP BY public.users.name HAVING count(*) > $1 ORDER BY count(*) DESC",
+         "SELECT public.users.name, count(*) FROM public.users GROUP BY public.users.name HAVING count(*) > $1::int4 ORDER BY count(*) DESC",
          &["1"]),
         ("SELECT u.name, (SELECT max(o.amount) FROM orders o WHERE o.user_id = u.id) FROM users u WHERE u.id IN (SELECT user_id FROM orders WHERE amount = '1')",
          "SELECT u.name, (SELECT max(o.amount) FROM public.orders o WHERE o.user_id = u.id) FROM public.users u WHERE u.id IN (SELECT public.orders.user_id FROM public.orders WHERE public.orders.amount = '1')",
@@ -925,23 +925,23 @@ mod tests {
          &[]),
         ("SELECT * FROM users NATURAL LEFT JOIN departments WHERE id = 1",
          "SELECT coalesce(public.users.id, public.departments.id) AS id, coalesce(public.users.name, public.departments.name) AS name, public.users.dept_id, public.departments.manager_id FROM public.users LEFT JOIN public.departments USING (id, name) WHERE coalesce(public.users.id, public.departments.id) = 1",
-         "SELECT coalesce(public.users.id, public.departments.id) AS id, coalesce(public.users.name, public.departments.name) AS name, public.users.dept_id, public.departments.manager_id FROM public.users LEFT JOIN public.departments USING (id, name) WHERE coalesce(public.users.id, public.departments.id) = $1",
+         "SELECT coalesce(public.users.id, public.departments.id) AS id, coalesce(public.users.name, public.departments.name) AS name, public.users.dept_id, public.departments.manager_id FROM public.users LEFT JOIN public.departments USING (id, name) WHERE coalesce(public.users.id, public.departments.id) = $1::int4",
          &["1"]),
         ("SELECT * FROM users u JOIN orders o ON u.id = o.user_id WHERE o.amount > 5 ORDER BY o.amount DESC NULLS LAST, u.id",
          "SELECT u.id, u.name, u.dept_id, o.id, o.user_id, o.amount FROM public.users u JOIN public.orders o ON u.id = o.user_id WHERE o.amount > 5 ORDER BY o.amount DESC NULLS LAST, u.id ASC",
-         "SELECT u.id, u.name, u.dept_id, o.id, o.user_id, o.amount FROM public.users u JOIN public.orders o ON u.id = o.user_id WHERE o.amount > $1 ORDER BY o.amount DESC NULLS LAST, u.id ASC",
+         "SELECT u.id, u.name, u.dept_id, o.id, o.user_id, o.amount FROM public.users u JOIN public.orders o ON u.id = o.user_id WHERE o.amount > $1::int4 ORDER BY o.amount DESC NULLS LAST, u.id ASC",
          &["5"]),
         ("WITH t AS (SELECT id, name FROM users) SELECT x.name FROM t AS x WHERE x.id = 1",
          "SELECT x.name FROM (SELECT public.users.id, public.users.name FROM public.users) x WHERE x.id = 1",
-         "SELECT x.name FROM (SELECT public.users.id, public.users.name FROM public.users) x WHERE x.id = $1",
+         "SELECT x.name FROM (SELECT public.users.id, public.users.name FROM public.users) x WHERE x.id = $1::int4",
          &["1"]),
         ("WITH a AS (SELECT id FROM users), b AS (SELECT id FROM a WHERE id = 1) SELECT b.id FROM b",
          "SELECT b.id FROM (SELECT a.id FROM (SELECT public.users.id FROM public.users) a WHERE a.id = 1) b",
-         "SELECT b.id FROM (SELECT a.id FROM (SELECT public.users.id FROM public.users) a WHERE a.id = $1) b",
+         "SELECT b.id FROM (SELECT a.id FROM (SELECT public.users.id FROM public.users) a WHERE a.id = $1::int4) b",
          &["1"]),
         ("SELECT id FROM users WHERE id IN (SELECT user_id FROM orders WHERE amount = 1 LIMIT 5) ORDER BY id LIMIT 3 OFFSET 1",
          "SELECT public.users.id FROM public.users WHERE public.users.id IN (SELECT public.orders.user_id FROM public.orders WHERE public.orders.amount = 1 LIMIT 5) ORDER BY id ASC LIMIT 3 OFFSET 1",
-         "SELECT public.users.id FROM public.users WHERE public.users.id IN (SELECT public.orders.user_id FROM public.orders WHERE public.orders.amount = $1 LIMIT 5) ORDER BY id ASC LIMIT 3 OFFSET 1",
+         "SELECT public.users.id FROM public.users WHERE public.users.id IN (SELECT public.orders.user_id FROM public.orders WHERE public.orders.amount = $1::int4 LIMIT 5) ORDER BY id ASC LIMIT 3 OFFSET 1",
          &["1"]),
         ("SELECT id FROM users UNION ALL SELECT id FROM departments ORDER BY id DESC",
          "SELECT public.users.id FROM public.users UNION ALL SELECT public.departments.id FROM public.departments ORDER BY id DESC",
@@ -949,11 +949,11 @@ mod tests {
          &[]),
         ("SELECT id FROM users WHERE id > 1 INTERSECT SELECT id FROM departments WHERE id < 9",
          "SELECT public.users.id FROM public.users WHERE public.users.id > 1 INTERSECT SELECT public.departments.id FROM public.departments WHERE public.departments.id < 9",
-         "SELECT public.users.id FROM public.users WHERE public.users.id > $1 INTERSECT SELECT public.departments.id FROM public.departments WHERE public.departments.id < $2",
+         "SELECT public.users.id FROM public.users WHERE public.users.id > $1::int4 INTERSECT SELECT public.departments.id FROM public.departments WHERE public.departments.id < $2::int4",
          &["1", "9"]),
         ("SELECT name, count(*) AS n FROM users GROUP BY name HAVING count(*) > 1 ORDER BY n DESC, name",
          "SELECT public.users.name, count(*) AS n FROM public.users GROUP BY public.users.name HAVING count(*) > 1 ORDER BY n DESC, name ASC",
-         "SELECT public.users.name, count(*) AS n FROM public.users GROUP BY public.users.name HAVING count(*) > $1 ORDER BY n DESC, name ASC",
+         "SELECT public.users.name, count(*) AS n FROM public.users GROUP BY public.users.name HAVING count(*) > $1::int4 ORDER BY n DESC, name ASC",
          &["1"]),
         ("SELECT rank() OVER (PARTITION BY dept_id ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM users",
          "SELECT rank() OVER (PARTITION BY public.users.dept_id ORDER BY public.users.id ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM public.users",
@@ -965,11 +965,11 @@ mod tests {
          &[]),
         ("SELECT DISTINCT dept_id, CASE WHEN name = 'a' THEN 1 ELSE 0 END FROM users WHERE id = ANY (ARRAY[1, 2]) AND name NOT IN ('x', 'y') AND id BETWEEN 1 AND 9",
          "SELECT DISTINCT public.users.dept_id, CASE WHEN public.users.name = 'a' THEN 1 ELSE 0 END FROM public.users WHERE public.users.id = ANY (ARRAY[1, 2]) AND public.users.name NOT IN ('x', 'y') AND public.users.id BETWEEN 1 AND 9",
-         "SELECT DISTINCT public.users.dept_id, CASE WHEN public.users.name = 'a' THEN 1 ELSE 0 END FROM public.users WHERE public.users.id = ANY (ARRAY[$1, $2]) AND public.users.name NOT IN ($3, $4) AND public.users.id BETWEEN $5 AND $6",
+         "SELECT DISTINCT public.users.dept_id, CASE WHEN public.users.name = 'a' THEN 1 ELSE 0 END FROM public.users WHERE public.users.id = ANY (ARRAY[$1::int4, $2::int4]) AND public.users.name NOT IN ($3, $4) AND public.users.id BETWEEN $5::int4 AND $6::int4",
          &["1", "2", "'x'", "'y'", "1", "9"]),
         ("SELECT (id)::text FROM users WHERE id IS NOT NULL AND NOT (id = 1 OR name = 'a')",
          "SELECT (public.users.id)::text FROM public.users WHERE public.users.id IS NOT NULL AND NOT (public.users.id = 1 OR public.users.name = 'a')",
-         "SELECT (public.users.id)::text FROM public.users WHERE public.users.id IS NOT NULL AND NOT (public.users.id = $1 OR public.users.name = $2)",
+         "SELECT (public.users.id)::text FROM public.users WHERE public.users.id IS NOT NULL AND NOT (public.users.id = $1::int4 OR public.users.name = $2)",
          &["1", "'a'"]),
         ("SELECT u.name, (SELECT max(o.amount) FROM orders o WHERE o.user_id = u.id) AS top FROM users u ORDER BY top",
          "SELECT u.name, (SELECT max(o.amount) FROM public.orders o WHERE o.user_id = u.id) AS top FROM public.users u ORDER BY top ASC",
@@ -981,7 +981,7 @@ mod tests {
          &[]),
         ("SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.amount = 3) AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id = u.id)",
          "SELECT u.id FROM public.users u WHERE EXISTS (SELECT 1 FROM public.orders o WHERE o.user_id = u.id AND o.amount = 3) AND NOT EXISTS (SELECT 1 FROM public.items i WHERE i.id = u.id)",
-         "SELECT u.id FROM public.users u WHERE EXISTS (SELECT 1 FROM public.orders o WHERE o.user_id = u.id AND o.amount = $1) AND NOT EXISTS (SELECT 1 FROM public.items i WHERE i.id = u.id)",
+         "SELECT u.id FROM public.users u WHERE EXISTS (SELECT 1 FROM public.orders o WHERE o.user_id = u.id AND o.amount = $1::int4) AND NOT EXISTS (SELECT 1 FROM public.items i WHERE i.id = u.id)",
          &["3"]),
         ("SELECT a.id, b.id FROM users a CROSS JOIN departments b WHERE a.id = b.id",
          "SELECT a.id, b.id FROM public.users a CROSS JOIN public.departments b WHERE a.id = b.id",
@@ -989,7 +989,7 @@ mod tests {
          &[]),
         ("SELECT (amount * 2) + 1 FROM orders WHERE amount <> ALL (ARRAY[1]) ORDER BY 1",
          "SELECT ((public.orders.amount * 2) + 1) FROM public.orders WHERE public.orders.amount != ALL (ARRAY[1]) ORDER BY 1 ASC",
-         "SELECT ((public.orders.amount * 2) + 1) FROM public.orders WHERE public.orders.amount != ALL (ARRAY[$1]) ORDER BY 1 ASC",
+         "SELECT ((public.orders.amount * 2) + 1) FROM public.orders WHERE public.orders.amount != ALL (ARRAY[$1::int4]) ORDER BY 1 ASC",
          &["1"]),
     ];
 
@@ -1313,7 +1313,10 @@ mod tests {
             for (index, literal) in shape.literals.iter().enumerate().rev() {
                 let mut text = String::new();
                 literal.deparse(&mut text);
-                restored = restored.replace(&format!("${}", index + 1), &text);
+                let cast = literal_placeholder_cast(literal)
+                    .map(|cast| format!("::{cast}"))
+                    .unwrap_or_default();
+                restored = restored.replace(&format!("${}{cast}", index + 1), &text);
             }
             assert_eq!(restored, bound.sql(), "{sql}");
         }
@@ -1331,6 +1334,37 @@ mod tests {
         assert_eq!(shape.key, other.key);
         let integer = bound("SELECT id FROM users WHERE id = 2", &catalog).shape();
         assert_ne!(shape.key, integer.key);
+    }
+
+    /// An integer literal's placeholder is declared `int4` or `int8` by its
+    /// size, as origin types the literal: an untyped one would take the
+    /// column's type (PGC-658).
+    #[test]
+    fn test_shape_binds_an_integer_as_its_type() {
+        let catalog = binding_catalog();
+        let shape_of = |value: &str| {
+            bound(
+                &format!("SELECT id FROM users WHERE id = {value}"),
+                &catalog,
+            )
+            .shape()
+        };
+        for (value, placeholder) in [
+            ("7", "$1::int4"),
+            ("-2147483648", "$1::int4"),
+            ("2147483647", "$1::int4"),
+            ("2147483648", "$1::int8"),
+            ("-9223372036854775808", "$1::int8"),
+        ] {
+            let shape = shape_of(value);
+            assert!(
+                shape.sql.ends_with(&format!("id = {placeholder}")),
+                "{value}: {}",
+                shape.sql
+            );
+        }
+        assert_eq!(shape_of("7").key, shape_of("8").key);
+        assert_ne!(shape_of("7").key, shape_of("2147483648").key);
     }
 
     /// A float parameter's placeholder is declared with the float type it
