@@ -16,7 +16,8 @@ use crate::cache::types::WriteTargetMap;
 use crate::cache::{CacheError, CacheResult, MapIntoReport, ReportExt};
 use crate::catalog::{
     CatalogTable, CollationName, ColumnCollation, ColumnMetadata, ColumnPosition, ColumnStore,
-    IndexMetadata, RelationName, TableMetadata, TextOrder, WriteAlias, cache_type_name_resolve,
+    IndexMetadata, RelationName, TableMetadata, TextOrder, TypeModifier, WriteAlias,
+    cache_type_name_resolve,
 };
 use crate::oid::{Oid, TypeOid};
 use crate::result::error_chain_format;
@@ -211,6 +212,7 @@ impl WriterCore {
             data_type: type_info.data_type,
             type_name: type_info.type_name,
             cache_type_name: type_info.cache_type_name,
+            type_modifier: TypeModifier::from_raw(row.get("type_modifier")),
             is_primary_key: row.get("is_primary_key"),
             collation: self.column_collation_read(row),
         })
@@ -1120,6 +1122,7 @@ const TABLE_COLUMNS_SELECT: &str = r"
         RANK() OVER (order by a.attnum) AS position,
         a.atttypid AS type_oid,
         pg_catalog.format_type(a.atttypid, a.atttypmod) as type_name,
+        a.atttypmod AS type_modifier,
         a.attnum = any(pgc.conkey) as is_primary_key,
         c.relrowsecurity AS row_security,
         co.collprovider::text AS collation_provider,
@@ -1329,6 +1332,7 @@ mod tests {
             data_type: Type::INT4,
             type_name: "int4".into(),
             cache_type_name: "int4".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key,
             collation: ColumnCollation::BYTES,
         };
@@ -1358,6 +1362,7 @@ mod tests {
             data_type: Type::TEXT,
             type_name: "text".into(),
             cache_type_name: "text".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: name == "id",
             collation,
         };

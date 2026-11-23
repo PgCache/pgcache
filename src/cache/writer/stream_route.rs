@@ -194,7 +194,7 @@ mod tests {
     use tokio_postgres::types::Type;
 
     use super::*;
-    use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition};
+    use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition, TypeModifier};
     use crate::oid::TypeOid;
     use crate::pg::protocol::ByteString;
 
@@ -209,6 +209,7 @@ mod tests {
                 data_type: data_type.clone(),
                 type_name: data_type.name().into(),
                 cache_type_name: data_type.name().into(),
+                type_modifier: TypeModifier::NONE,
                 is_primary_key: *key,
                 collation: ColumnCollation::BYTES,
             });

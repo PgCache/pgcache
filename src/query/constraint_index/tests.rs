@@ -996,7 +996,7 @@ mod point {
 
     use super::*;
     use crate::catalog::{
-        ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TextOrder,
+        ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TextOrder, TypeModifier,
     };
     use crate::oid::TypeOid;
     use crate::pg::protocol::ByteString;
@@ -1018,6 +1018,7 @@ mod point {
                 data_type: Type::INT4,
                 type_name: "integer".into(),
                 cache_type_name: "int4".into(),
+                type_modifier: TypeModifier::NONE,
                 is_primary_key: true,
                 collation: ColumnCollation::BYTES,
             },
@@ -1028,6 +1029,7 @@ mod point {
                 data_type: Type::TEXT,
                 type_name: "text".into(),
                 cache_type_name: "text".into(),
+                type_modifier: TypeModifier::NONE,
                 is_primary_key: false,
                 collation: ColumnCollation::BYTES,
             },
@@ -1038,6 +1040,7 @@ mod point {
                 data_type: Type::BOOL,
                 type_name: "boolean".into(),
                 cache_type_name: "bool".into(),
+                type_modifier: TypeModifier::NONE,
                 is_primary_key: false,
                 collation: ColumnCollation::BYTES,
             },
@@ -1139,6 +1142,7 @@ mod point {
             data_type,
             type_name: type_name.into(),
             cache_type_name: type_name.into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: position == 1,
             collation: ColumnCollation::BYTES,
         };

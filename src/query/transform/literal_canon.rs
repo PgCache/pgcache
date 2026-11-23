@@ -441,7 +441,9 @@ mod tests {
     use postgres_types::Type;
 
     use super::*;
-    use crate::catalog::{Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata};
+    use crate::catalog::{
+        Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TypeModifier,
+    };
     use crate::oid::TypeOid;
     use crate::query::ast::query_tree_parse;
     use crate::query::resolve::{ResolvedQuery, query_tree_resolve};
@@ -453,6 +455,7 @@ mod tests {
             type_oid: TypeOid::from_type(&ty),
             type_name: ty.name().into(),
             cache_type_name: ty.name().into(),
+            type_modifier: TypeModifier::NONE,
             data_type: ty,
             is_primary_key: position == 1,
             collation: ColumnCollation::BYTES,

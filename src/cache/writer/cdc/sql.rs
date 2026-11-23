@@ -353,7 +353,7 @@ mod tests {
     use tokio_postgres::types::Type;
 
     use super::*;
-    use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition};
+    use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition, TypeModifier};
     use crate::oid::TypeOid;
 
     /// A table exercising every identifier hazard: mixed-case name,
@@ -366,6 +366,7 @@ mod tests {
             data_type: Type::TEXT,
             type_name: "text".into(),
             cache_type_name: "text".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key,
             collation: ColumnCollation::BYTES,
         };

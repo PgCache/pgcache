@@ -1243,7 +1243,9 @@ mod tests {
     use postgres_types::Type;
 
     use super::*;
-    use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata};
+    use crate::catalog::{
+        ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TypeModifier,
+    };
     use crate::oid::TypeOid;
     use crate::query::ast::LiteralValue;
     use crate::query::keying_settings::RlsPolicyFold;
@@ -1266,6 +1268,7 @@ mod tests {
                     data_type: Type::TEXT,
                     type_name: "text".into(),
                     cache_type_name: "text".into(),
+                    type_modifier: TypeModifier::NONE,
                     is_primary_key: i == 0,
                     collation: ColumnCollation::BYTES,
                 });

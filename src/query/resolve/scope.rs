@@ -14,7 +14,7 @@ use super::entry::query_resolve_scoped;
 use super::join_using::MergedJoinColumn;
 use crate::catalog::{
     Catalog, CatalogTable, ColumnCollation, ColumnMetadata, ColumnPosition, ColumnStore,
-    TableMetadata,
+    TableMetadata, TypeModifier,
 };
 use crate::oid::{Oid, TypeOid};
 use crate::query::ast::NodeId;
@@ -336,6 +336,7 @@ pub(super) fn derived_table_columns(
                 data_type: Type::TEXT,
                 type_name: EcoString::from("text"),
                 cache_type_name: EcoString::from("text"),
+                type_modifier: TypeModifier::NONE,
                 is_primary_key: false,
                 // An expression's collation is not derived: no order claimed.
                 collation: ColumnCollation::LINGUISTIC,

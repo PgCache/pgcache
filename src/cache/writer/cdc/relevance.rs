@@ -51,7 +51,7 @@ mod tests {
 
     use super::*;
     use crate::cache::update_query::ColumnChange;
-    use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition};
+    use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition, TypeModifier};
     use crate::oid::TypeOid;
     use crate::pg::protocol::ByteString;
 
@@ -64,6 +64,7 @@ mod tests {
             data_type: Type::TEXT,
             type_name: "text".into(),
             cache_type_name: "text".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: i == 0,
             collation: ColumnCollation::BYTES,
         });

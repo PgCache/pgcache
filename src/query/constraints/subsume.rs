@@ -10,6 +10,8 @@ use smallvec::SmallVec;
 use super::range::{ColumnRange, column_range_build, column_range_subsumes};
 use super::{ConstraintValue, TableConstraint};
 use crate::query::cast::CastTarget;
+#[cfg(feature = "proxy")]
+use crate::query::typed_compare::AssignmentLimit;
 
 /// One column's ranges: its bare constraints reduced to one range, and one
 /// range per cast whose output domain a constraint compares in. The two are
@@ -19,6 +21,10 @@ struct ColumnRanges {
     column: EcoString,
     bare: Option<ColumnRange>,
     casts: Vec<(CastTarget, ColumnRange)>,
+    /// What the column does to a value an INSERT assigns to it, for
+    /// read-after-write; unknown until [`TableRanges::assignment_limits_set`].
+    #[cfg(feature = "proxy")]
+    assignment: AssignmentLimit,
 }
 
 /// A table's constraints reduced once to per-column ranges, as subsumption,
@@ -90,6 +96,17 @@ impl TableRanges {
             column,
             bare,
             casts,
+            #[cfg(feature = "proxy")]
+            assignment: AssignmentLimit::Unknown,
+        }
+    }
+
+    /// Record what each column does to a value assigned to it, where the
+    /// ranges are built with the catalog at hand.
+    #[cfg(feature = "proxy")]
+    pub(crate) fn assignment_limits_set(&mut self, limit: impl Fn(&str) -> AssignmentLimit) {
+        for entry in self.columns.make_mut() {
+            entry.assignment = limit(&entry.column);
         }
     }
 
@@ -102,6 +119,8 @@ impl TableRanges {
                 column,
                 bare: Some(range),
                 casts: Vec::new(),
+                #[cfg(feature = "proxy")]
+                assignment: AssignmentLimit::None,
             })
             .collect();
         columns.sort_by(|a, b| a.column.cmp(&b.column));
@@ -161,6 +180,14 @@ impl TableRanges {
     #[cfg(feature = "proxy")]
     pub(crate) fn bare_range(&self, column: &str) -> Option<&ColumnRange> {
         self.column(column)?.bare.as_ref()
+    }
+
+    /// [`Self::bare_range`] with what the column does to a value an INSERT
+    /// assigns to it.
+    #[cfg(feature = "proxy")]
+    pub(crate) fn assigned_range(&self, column: &str) -> Option<(&ColumnRange, AssignmentLimit)> {
+        let entry = self.column(column)?;
+        Some((entry.bare.as_ref()?, entry.assignment))
     }
 
     /// Every column's bare range, in column order ([`Self::bare_range`]).

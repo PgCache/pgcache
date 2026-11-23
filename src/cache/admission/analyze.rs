@@ -423,7 +423,9 @@ mod tests {
         CandidateState, SubsumerCandidate, SubsumerSource, SubsumptionReference,
         subsumption_covered, subsumption_pending_parent, subsumption_references,
     };
-    use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata};
+    use crate::catalog::{
+        ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TypeModifier,
+    };
     use crate::oid::TypeOid;
     use crate::query::constraints::{TableRanges, table_constraints_subsumed};
     use crate::query::join_region::query_join_region;
@@ -436,6 +438,7 @@ mod tests {
             data_type: Type::INT4,
             type_name: "int4".into(),
             cache_type_name: "int4".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: position == 1,
             collation: ColumnCollation::BYTES,
         };

@@ -259,7 +259,7 @@ mod tests {
     use tokio_postgres::types::Type;
 
     use super::*;
-    use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition};
+    use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition, TypeModifier};
     use crate::oid::TypeOid;
     use crate::query::ast::LiteralValue;
     use crate::query::cast::CastTarget;
@@ -273,6 +273,7 @@ mod tests {
             data_type,
             type_name: type_name.into(),
             cache_type_name: type_name.into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: position == 1,
             collation: ColumnCollation::BYTES,
         };

@@ -12,6 +12,8 @@ use std::sync::Arc;
 use crate::catalog::{ColumnPosition, TableMetadata};
 use crate::query::constraints::{ColumnConstraintKind, NullTest, TableRanges};
 use crate::query::resolve::{Bindings, ColumnBinding, SlotId, TableSlot};
+#[cfg(feature = "proxy")]
+use crate::query::typed_compare::AssignmentLimit;
 use crate::query::typed_compare::ColumnCompare;
 
 impl FromJoin {
@@ -513,11 +515,16 @@ fn relation_predicates_project(
     slot: SlotId,
     predicates: &TableReferencePredicates,
 ) -> Option<RelationPredicates> {
+    #[cfg(feature = "proxy")]
+    let mut assignment_limits = Vec::new();
     let filters = predicates
         .filters
         .iter()
         .map(|constraint| {
-            let name = bindings.binding_column(&constraint.column)?.name.clone();
+            let column = bindings.binding_column(&constraint.column)?;
+            #[cfg(feature = "proxy")]
+            assignment_limits.push((column.name.clone(), AssignmentLimit::of_column(column)));
+            let name = column.name.clone();
             Some(constraint.clone().map_column(|_| name))
         })
         .collect::<Option<Vec<_>>>()?;
@@ -531,7 +538,15 @@ fn relation_predicates_project(
                 .map(|column| column.name.clone())
         })
         .collect::<Option<Vec<_>>>()?;
-    let ranges = TableRanges::build(&filters);
+    #[cfg_attr(not(feature = "proxy"), expect(unused_mut))]
+    let mut ranges = TableRanges::build(&filters);
+    #[cfg(feature = "proxy")]
+    ranges.assignment_limits_set(|column| {
+        assignment_limits
+            .iter()
+            .find(|(name, _)| name == column)
+            .map_or(AssignmentLimit::Unknown, |(_, limit)| *limit)
+    });
     Some(RelationPredicates {
         filters: filters.into(),
         ranges,
@@ -572,7 +587,7 @@ mod tests {
     use postgres_types::Type;
 
     use super::*;
-    use crate::catalog::{Catalog, ColumnCollation, ColumnMetadata, TableMetadata};
+    use crate::catalog::{Catalog, ColumnCollation, ColumnMetadata, TableMetadata, TypeModifier};
     use crate::oid::TypeOid;
     use crate::query::ast::NodeId;
     use crate::query::ast::rope::{NodeKind, View};
@@ -590,6 +605,7 @@ mod tests {
             data_type: Type::INT4,
             type_name: "int4".into(),
             cache_type_name: "int4".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: position == 1,
             collation: ColumnCollation::BYTES,
         };

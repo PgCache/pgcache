@@ -196,6 +196,8 @@ mod tests {
     use crate::catalog::TextOrder;
     use crate::query::ast::LiteralValue;
     use crate::query::constraints::value::int_float_cmp;
+    #[cfg(feature = "proxy")]
+    use crate::query::typed_compare::AssignmentLimit;
     use crate::query::typed_compare::ColumnCompare;
 
     fn range_from_comparisons(comparisons: &[(BinaryOp, ConstraintValue)]) -> ColumnRange {
@@ -669,7 +671,7 @@ mod tests {
         let range = ColumnRange::Equal(read);
         let written = LiteralValue::Numeric("0.1".into());
         assert_eq!(
-            column_range_contains(&range, ValueRef::Assigned(&written)),
+            column_range_contains(&range, ValueRef::Assigned(&written, AssignmentLimit::None)),
             Some(true)
         );
         assert_eq!(

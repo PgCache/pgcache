@@ -211,7 +211,9 @@ mod tests {
     use postgres_types::Type;
 
     use super::*;
-    use crate::catalog::{Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata};
+    use crate::catalog::{
+        Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TypeModifier,
+    };
     use crate::oid::TypeOid;
     use crate::query::evaluate::where_expr_supported;
     use crate::query::resolve::ResolvedQuery;
@@ -232,6 +234,7 @@ mod tests {
             type_oid: TypeOid::from_type(&ty),
             type_name: ty.name().into(),
             cache_type_name: ty.name().into(),
+            type_modifier: TypeModifier::NONE,
             data_type: ty,
             is_primary_key: index == 0,
             collation: ColumnCollation::BYTES,

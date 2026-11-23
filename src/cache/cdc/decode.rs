@@ -13,7 +13,7 @@ use tracing::error;
 use super::CdcDecodeError;
 use crate::cache::messages::CdcValue;
 use crate::catalog::{
-    ColumnCollation, ColumnMetadata, ColumnPosition, ColumnStore, TableMetadata,
+    ColumnCollation, ColumnMetadata, ColumnPosition, ColumnStore, TableMetadata, TypeModifier,
     cache_type_name_resolve,
 };
 use crate::oid::{Oid, TypeOid};
@@ -58,6 +58,7 @@ pub(super) fn parse_relation_to_table_metadata(relation_body: &RelationBody) -> 
             data_type,
             type_name: type_name.into(),
             cache_type_name: cache_type_name.into(),
+            type_modifier: TypeModifier::from_raw(column.type_modifier()),
             is_primary_key,
             collation: ColumnCollation::UNRESOLVED,
         };

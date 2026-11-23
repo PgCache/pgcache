@@ -13,6 +13,7 @@ use crate::query::constraints::{
     ColumnConstraintKind, ColumnRange, TableConstraint, ValueRef, column_range_contains,
     table_column_ranges,
 };
+use crate::query::typed_compare::AssignmentLimit;
 use crate::query::update::ReferenceRanges;
 use crate::query::write::{InsertRow, InsertStatement, UpdateStatement};
 
@@ -208,24 +209,26 @@ impl InsertAggregate {
     /// applies, minus the per-row maps.
     pub(super) fn disjoint(&self, read_ranges: &ReferenceRanges) -> bool {
         // Resolve the read's constrained columns to positions once.
-        let constrained: Vec<(usize, &ColumnRange)> = self
+        let constrained: Vec<(usize, &ColumnRange, AssignmentLimit)> = self
             .columns
             .iter()
             .enumerate()
             .filter_map(|(position, column)| {
                 read_ranges
-                    .bare_range(column)
-                    .map(|range| (position, range))
+                    .assigned_range(column)
+                    .map(|(range, limit)| (position, range, limit))
             })
             .collect();
         if constrained.is_empty() {
             return self.rows.is_empty();
         }
         self.rows.iter().all(|row| {
-            constrained.iter().any(|(position, range)| {
+            constrained.iter().any(|(position, range, limit)| {
                 matches!(
                     row.get(*position),
-                    Some(Some(value)) if column_range_contains(range, ValueRef::Assigned(value)) == Some(false)
+                    Some(Some(value))
+                        if column_range_contains(range, ValueRef::Assigned(value, *limit))
+                            == Some(false)
                 )
             })
         })

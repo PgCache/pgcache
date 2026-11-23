@@ -631,7 +631,9 @@ mod tests {
 
     use super::*;
     use crate::cache::admission::{AdmissionDepth, AdmissionQuery, query_admission_analyze};
-    use crate::catalog::{Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata};
+    use crate::catalog::{
+        Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TypeModifier,
+    };
     use crate::id_hash::BuildIdHasher;
     use crate::oid::TypeOid;
     use crate::pg::protocol::ByteString;
@@ -649,6 +651,7 @@ mod tests {
             data_type,
             type_name: type_name.into(),
             cache_type_name: type_name.into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: position == 1,
             collation: ColumnCollation::BYTES,
         }

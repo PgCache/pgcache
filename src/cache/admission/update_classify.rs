@@ -279,7 +279,7 @@ mod classify_tests {
     use crate::cache::query::CacheableQuery;
     use crate::catalog::{
         Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, FunctionCatalog,
-        FunctionVolatility, TableMetadata,
+        FunctionVolatility, TableMetadata, TypeModifier,
     };
     use crate::oid::{Oid, TypeOid};
     use crate::query::ast::query_tree_parse;
@@ -295,6 +295,7 @@ mod classify_tests {
                 data_type: if is_pk { Type::INT4 } else { Type::TEXT },
                 type_name: if is_pk { "int4" } else { "text" }.into(),
                 cache_type_name: if is_pk { "int4" } else { "text" }.into(),
+                type_modifier: TypeModifier::NONE,
                 is_primary_key: is_pk,
                 collation: ColumnCollation::BYTES,
             }

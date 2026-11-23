@@ -471,6 +471,7 @@ mod tests {
     use crate::cache::query::CacheableQuery;
     use crate::catalog::{
         Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, FunctionCatalog, TableMetadata,
+        TypeModifier,
     };
     use crate::oid::TypeOid;
     #[cfg(feature = "proxy")]
@@ -496,6 +497,7 @@ mod tests {
             data_type: Type::INT4,
             type_name: "int4".into(),
             cache_type_name: "int4".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: position == 1,
             collation: ColumnCollation::BYTES,
         };
@@ -634,6 +636,7 @@ mod tests {
             data_type: Type::INT4,
             type_name: "int4".into(),
             cache_type_name: "int4".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: position == 1,
             collation: ColumnCollation::BYTES,
         };
@@ -696,6 +699,7 @@ mod tests {
                 data_type: if is_pk { Type::INT4 } else { Type::TEXT },
                 type_name: if is_pk { "int4" } else { "text" }.into(),
                 cache_type_name: if is_pk { "int4" } else { "text" }.into(),
+                type_modifier: TypeModifier::NONE,
                 is_primary_key: is_pk,
                 collation: ColumnCollation::BYTES,
             }

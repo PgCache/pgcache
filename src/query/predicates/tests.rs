@@ -9,7 +9,9 @@ use ecow::EcoString;
 
 use super::*;
 use crate::cache::UpdateQuerySource;
-use crate::catalog::{Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata};
+use crate::catalog::{
+    Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TypeModifier,
+};
 use crate::oid::{Oid, TypeOid};
 use crate::query::ast::rope::Select;
 use crate::query::ast::{BinaryOp, LiteralValue};
@@ -33,6 +35,7 @@ fn test_table_metadata(name: &str, relation_oid: Oid) -> TableMetadata {
             data_type: Type::INT4,
             type_name: "int4".into(),
             cache_type_name: "int4".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: true,
             collation: ColumnCollation::LINGUISTIC,
         },
@@ -43,6 +46,7 @@ fn test_table_metadata(name: &str, relation_oid: Oid) -> TableMetadata {
             data_type: Type::TEXT,
             type_name: "text".into(),
             cache_type_name: "text".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: false,
             collation: ColumnCollation::LINGUISTIC,
         },
@@ -982,6 +986,7 @@ fn test_transitive_propagation() {
                 data_type: Type::INT4,
                 type_name: "int4".into(),
                 cache_type_name: "int4".into(),
+                type_modifier: TypeModifier::NONE,
                 is_primary_key: true,
                 collation: ColumnCollation::LINGUISTIC,
             }],

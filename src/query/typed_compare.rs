@@ -164,6 +164,102 @@ impl ColumnCompare {
     }
 }
 
+/// What a column's declaration does to a value assigned to it beyond
+/// converting it to the column's type (PGC-662). A value the limit would
+/// change is not worked out here, so nothing is decided about it.
+#[cfg(feature = "proxy")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignmentLimit {
+    /// The converted value is stored as it is.
+    None,
+    /// `numeric(p,s)`: rounded to `s` fractional digits, or to whole digits
+    /// under a negative `s`.
+    Scale(i32),
+    /// `varchar(n)`: spaces beyond `n` characters are dropped.
+    Length(usize),
+    /// `timestamp(p)` and `timestamptz(p)`: rounded to `p` fractional digits
+    /// of a second, six when undeclared.
+    SecondPrecision(u32),
+    /// Not known: a domain's base type carries a modifier the column does
+    /// not, `name` truncates, or the ranges were built without the column.
+    Unknown,
+}
+
+#[cfg(feature = "proxy")]
+impl AssignmentLimit {
+    /// The bytes PostgreSQL adds to the length and the `numeric` precision
+    /// and scale it packs into a modifier.
+    const MODIFIER_HEADER: i32 = 4;
+    const SECOND_DIGITS: u32 = 6;
+
+    pub fn of_column(column: &ColumnMetadata) -> Self {
+        let ty = &column.data_type;
+        if let Kind::Domain(_) = ty.kind() {
+            return match ValueKind::of_type(ty) {
+                ValueKind::Decimal
+                | ValueKind::Text
+                | ValueKind::Timestamp
+                | ValueKind::TimestampTz => Self::Unknown,
+                ValueKind::Integer
+                | ValueKind::Float4
+                | ValueKind::Float8
+                | ValueKind::Bool
+                | ValueKind::Date
+                | ValueKind::Bpchar
+                | ValueKind::Uuid
+                | ValueKind::Enum
+                | ValueKind::Unsupported => Self::None,
+            };
+        }
+        let modifier = column.type_modifier.get();
+        match *ty {
+            Type::NUMERIC => modifier.map_or(Self::None, |modifier| {
+                // The scale is the low 11 bits, signed since PostgreSQL 15.
+                Self::Scale((((modifier - Self::MODIFIER_HEADER) & 0x7ff) ^ 1024) - 1024)
+            }),
+            Type::VARCHAR => modifier.map_or(Self::None, |modifier| {
+                usize::try_from(modifier - Self::MODIFIER_HEADER)
+                    .map_or(Self::Unknown, Self::Length)
+            }),
+            Type::TIMESTAMP | Type::TIMESTAMPTZ => Self::SecondPrecision(
+                modifier
+                    .and_then(|modifier| u32::try_from(modifier).ok())
+                    .map_or(Self::SECOND_DIGITS, |digits| {
+                        digits.min(Self::SECOND_DIGITS)
+                    }),
+            ),
+            Type::NAME => Self::Unknown,
+            _ => Self::None,
+        }
+    }
+
+    /// Whether the column stores `value` as it is.
+    fn keeps(self, value: &TypedValue) -> bool {
+        match (self, value) {
+            (Self::None, _) => true,
+            (Self::Unknown, _) => false,
+            (Self::Scale(scale), TypedValue::Decimal(decimal)) => decimal.fits_scale(scale),
+            (Self::Scale(scale), TypedValue::Integer(_)) => scale >= 0,
+            (Self::Length(length), TypedValue::Text(text)) => text.chars().count() <= length,
+            (Self::SecondPrecision(digits), TypedValue::Timestamp(civil)) => {
+                subsecond_fits(civil.subsec_nanosecond(), digits)
+            }
+            (Self::SecondPrecision(digits), TypedValue::TimestampTz(instant)) => {
+                subsecond_fits(instant.subsec_nanosecond(), digits)
+            }
+            // An infinity or NaN is stored as it is or rejected.
+            (Self::Scale(_) | Self::Length(_) | Self::SecondPrecision(_), _) => true,
+        }
+    }
+}
+
+/// Whether `nanoseconds` of a second has no digit beyond `digits` fractional
+/// ones.
+#[cfg(feature = "proxy")]
+fn subsecond_fits(nanoseconds: i32, digits: u32) -> bool {
+    nanoseconds % 10_i32.pow(9_u32.saturating_sub(digits)) == 0
+}
+
 /// A literal parsed as the value it is in its column, in one form per
 /// value: `'10.50'` and `10.5` in a `numeric` column are the same
 /// `ColumnValue`, as are `'a '` and `'a'` in a `char(n)` one. Constraints and
@@ -223,9 +319,10 @@ impl ColumnValue {
     /// assigns it, which a comparison's operand is not always (PGC-662): a
     /// `float4` column rounds a number to a single, where a comparison
     /// widens the column instead. `None` where the stored value is not
-    /// worked out here, a fraction assigned to an integer column included.
+    /// worked out here: a fraction assigned to an integer column, and a
+    /// value `limit` would change.
     #[cfg(feature = "proxy")]
-    pub fn assigned_parse(&self, literal: &LiteralValue) -> Option<Self> {
+    pub fn assigned_parse(&self, literal: &LiteralValue, limit: AssignmentLimit) -> Option<Self> {
         let column = self.column;
         if column.kind == ValueKind::Float4 {
             let value = float4_assigned_parse(literal)?;
@@ -234,7 +331,7 @@ impl ColumnValue {
         let parsed = Self::parse(column, literal)?;
         let rounded =
             column.kind == ValueKind::Integer && !matches!(parsed.value, TypedValue::Integer(_));
-        (!rounded).then_some(parsed)
+        (!rounded && limit.keeps(&parsed.value)).then_some(parsed)
     }
 
     /// `row_text op self` for a present (non-NULL) row value; `None` when
@@ -1030,6 +1127,10 @@ fn two_digits_parse(part: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "proxy")]
+    use crate::catalog::{ColumnCollation, ColumnPosition, TypeModifier};
+    #[cfg(feature = "proxy")]
+    use crate::oid::TypeOid;
     use crate::query::ast::BinaryOp::{Equal, GreaterThan, LessThan, NotEqual};
 
     /// The pre-parsed literal decides exactly as the one-shot comparator for
@@ -1312,7 +1413,7 @@ mod tests {
         let cast = |s: &str, ty: &str| LiteralValue::StringWithCast(s.into(), ty.into());
 
         let single = column(&Type::FLOAT4);
-        let stored = single.assigned_parse(&text("0.1"));
+        let stored = single.assigned_parse(&text("0.1"), AssignmentLimit::None);
         assert!(stored.is_some());
         for literal in [
             numeric("0.1"),
@@ -1320,28 +1421,134 @@ mod tests {
             cast("0.1", "numeric"),
             cast("0.1", "float4"),
         ] {
-            assert_eq!(single.assigned_parse(&literal), stored, "{literal:?}");
+            assert_eq!(
+                single.assigned_parse(&literal, AssignmentLimit::None),
+                stored,
+                "{literal:?}"
+            );
         }
         assert_ne!(single.literal_parse(&numeric("0.1")), stored);
         assert_eq!(
-            single.assigned_parse(&LiteralValue::Integer(16_777_217)),
-            single.assigned_parse(&text("16777216"))
+            single.assigned_parse(&LiteralValue::Integer(16_777_217), AssignmentLimit::None),
+            single.assigned_parse(&text("16777216"), AssignmentLimit::None)
         );
-        assert_eq!(single.assigned_parse(&numeric("1e39")), None);
-        assert_eq!(single.assigned_parse(&cast("1e-50", "float8")), None);
+        assert_eq!(
+            single.assigned_parse(&numeric("1e39"), AssignmentLimit::None),
+            None
+        );
+        assert_eq!(
+            single.assigned_parse(&cast("1e-50", "float8"), AssignmentLimit::None),
+            None
+        );
 
         let integer = column(&Type::INT4);
         assert_eq!(
-            integer.assigned_parse(&numeric("2.0")),
-            integer.assigned_parse(&LiteralValue::Integer(2))
+            integer.assigned_parse(&numeric("2.0"), AssignmentLimit::None),
+            integer.assigned_parse(&LiteralValue::Integer(2), AssignmentLimit::None)
         );
-        assert_eq!(integer.assigned_parse(&numeric("2.5")), None);
+        assert_eq!(
+            integer.assigned_parse(&numeric("2.5"), AssignmentLimit::None),
+            None
+        );
 
         let double = column(&Type::FLOAT8);
         assert_eq!(
-            double.assigned_parse(&numeric("0.1")),
+            double.assigned_parse(&numeric("0.1"), AssignmentLimit::None),
             double.literal_parse(&numeric("0.1"))
         );
+    }
+
+    /// A declared scale, length or precision leaves a value it would change
+    /// undecided, and a value within it stored as written (PGC-662).
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn test_assignment_limit_leaves_a_changed_value_undecided() {
+        let column = |ty: Type, modifier: i32| ColumnMetadata {
+            name: "c".into(),
+            position: ColumnPosition::from_raw(1),
+            type_oid: TypeOid::from_type(&ty),
+            type_name: ty.name().into(),
+            cache_type_name: ty.name().into(),
+            data_type: ty,
+            type_modifier: TypeModifier::from_raw(modifier),
+            is_primary_key: false,
+            collation: ColumnCollation::BYTES,
+        };
+        // `numeric(p,s)` packs `(p << 16 | s) + 4`, `varchar(n)` is `n + 4`.
+        let numeric_10_2 = (10 << 16 | 2) + 4;
+        let numeric_5_minus_2 = (5 << 16 | (-2 & 0x7ff)) + 4;
+        // (column, its limit, a value stored as written, a value it changes)
+        let cases = [
+            (
+                column(Type::NUMERIC, numeric_10_2),
+                AssignmentLimit::Scale(2),
+                "19.99",
+                Some("1.005"),
+            ),
+            (
+                column(Type::NUMERIC, numeric_5_minus_2),
+                AssignmentLimit::Scale(-2),
+                "1200",
+                Some("1234"),
+            ),
+            (
+                column(Type::NUMERIC, -1),
+                AssignmentLimit::None,
+                "1.005",
+                None,
+            ),
+            (
+                column(Type::VARCHAR, 3 + 4),
+                AssignmentLimit::Length(3),
+                "abc",
+                Some("ab   "),
+            ),
+            (column(Type::TEXT, -1), AssignmentLimit::None, "ab   ", None),
+            (
+                column(Type::TIMESTAMP, 0),
+                AssignmentLimit::SecondPrecision(0),
+                "2024-01-01 00:00:01",
+                Some("2024-01-01 00:00:00.6"),
+            ),
+            (
+                column(Type::TIMESTAMP, -1),
+                AssignmentLimit::SecondPrecision(6),
+                "2024-01-01 00:00:00.123456",
+                Some("2024-01-01 00:00:00.1234567"),
+            ),
+            (
+                column(Type::TIMESTAMPTZ, 3),
+                AssignmentLimit::SecondPrecision(3),
+                "2024-01-01 00:00:00.123+00",
+                Some("2024-01-01 00:00:00.1234+00"),
+            ),
+            (
+                column(Type::NAME, -1),
+                AssignmentLimit::Unknown,
+                "",
+                Some("pg_class"),
+            ),
+        ];
+        for (metadata, limit, kept, changed) in cases {
+            let name = metadata.data_type.name().to_owned();
+            assert_eq!(AssignmentLimit::of_column(&metadata), limit, "{name}");
+            let read = ColumnValue::parse(ColumnCompare::of_column(&metadata), &text(kept))
+                .expect("a value of the column");
+            if limit != AssignmentLimit::Unknown {
+                assert_eq!(
+                    read.assigned_parse(&text(kept), limit),
+                    Some(read.clone()),
+                    "{name} {kept}"
+                );
+            }
+            if let Some(changed) = changed {
+                assert_eq!(
+                    read.assigned_parse(&text(changed), limit),
+                    None,
+                    "{name} {changed}"
+                );
+            }
+        }
     }
 
     #[test]

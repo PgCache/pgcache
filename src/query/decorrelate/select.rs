@@ -18,7 +18,9 @@ use super::scope::{
     Correlations, Scope, correlated_subquery, query_is_correlated, scalar_has_correlation,
     where_correlation_partition, where_has_correlation, where_scalar_subquery,
 };
-use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition, ColumnStore, TableMetadata};
+use crate::catalog::{
+    ColumnCollation, ColumnMetadata, ColumnPosition, ColumnStore, TableMetadata, TypeModifier,
+};
 use crate::oid::{Oid, TypeOid};
 use crate::query::ast::rope::{
     Body, Column, NodeKind, Query, Replacement, Scalar, ScalarKind, Select, SelectItem, Star, View,
@@ -770,6 +772,7 @@ impl<'t> Planner<'t> {
             data_type: Type::TEXT,
             type_name: EcoString::from("text"),
             cache_type_name: EcoString::from("text"),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: false,
             // An expression's collation is not derived: no order claimed.
             collation: ColumnCollation::LINGUISTIC,

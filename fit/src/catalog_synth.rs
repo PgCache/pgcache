@@ -11,6 +11,7 @@ use ecow::EcoString;
 use iddqd::BiHashMap;
 use pgcache_lib::catalog::{
     Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, ColumnStore, TableMetadata,
+    TypeModifier,
 };
 use pgcache_lib::oid::{Oid, TypeOid};
 use pgcache_lib::query::ast::LiteralValue;
@@ -247,6 +248,7 @@ impl Synthesizer {
                     data_type,
                     type_name: type_name.into(),
                     cache_type_name: type_name.into(),
+                    type_modifier: TypeModifier::NONE,
                     is_primary_key,
                     collation: ColumnCollation::LINGUISTIC,
                 }

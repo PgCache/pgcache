@@ -33,7 +33,7 @@ use postgres_types::Type;
 
 use pgcache_lib::cache::admission::{AdmissionDepth, AdmissionQuery, query_admission_analyze};
 use pgcache_lib::catalog::{
-    Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata,
+    Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TypeModifier,
 };
 use pgcache_lib::oid::TypeOid;
 use pgcache_lib::pg::ByteString;
@@ -115,6 +115,7 @@ fn column(name: &str, index: usize, data_type: Type, is_primary_key: bool) -> Co
         type_oid: TypeOid::from_type(&data_type),
         type_name: data_type.name().into(),
         cache_type_name: data_type.name().into(),
+        type_modifier: TypeModifier::NONE,
         data_type,
         is_primary_key,
         collation: ColumnCollation::BYTES,

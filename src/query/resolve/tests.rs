@@ -7,7 +7,9 @@ use postgres_types::Type;
 use std::sync::Arc;
 
 use super::*;
-use crate::catalog::{Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata};
+use crate::catalog::{
+    Catalog, ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TypeModifier,
+};
 use crate::oid::{Oid, TypeOid};
 use crate::query::ast::rope::{
     Binary, Body, Column, Function, Join, JoinQual, NodeKind, ScalarKind, Select, SelectItem,
@@ -33,6 +35,7 @@ fn test_table_metadata(name: &str, relation_oid: Oid) -> TableMetadata {
             data_type: Type::INT4,
             type_name: "int4".into(),
             cache_type_name: "int4".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: true,
             collation: ColumnCollation::BYTES,
         },
@@ -43,6 +46,7 @@ fn test_table_metadata(name: &str, relation_oid: Oid) -> TableMetadata {
             data_type: Type::TEXT,
             type_name: "text".into(),
             cache_type_name: "text".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: false,
             collation: ColumnCollation::BYTES,
         },
@@ -77,6 +81,7 @@ fn test_table_metadata_with_columns(
             data_type: Type::TEXT,
             type_name: "text".into(),
             cache_type_name: "text".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key: i == 0,
             collation: ColumnCollation::BYTES,
         });

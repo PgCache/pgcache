@@ -10,6 +10,8 @@ use crate::query::ast::BinaryOp;
 use crate::query::ast::LiteralValue;
 use crate::query::decimal::Decimal;
 #[cfg(feature = "proxy")]
+use crate::query::typed_compare::AssignmentLimit;
+#[cfg(feature = "proxy")]
 use crate::query::typed_compare::typed_compare;
 use crate::query::typed_compare::{ColumnCompare, ColumnValue};
 
@@ -134,7 +136,7 @@ pub(crate) enum ValueRef<'a> {
     /// the value the column stores ([`ColumnValue::assigned_parse`]), which
     /// a comparison's operand ([`Self::Raw`]) is not always (PGC-662).
     #[cfg(feature = "proxy")]
-    Assigned(&'a LiteralValue),
+    Assigned(&'a LiteralValue, AssignmentLimit),
 }
 
 impl ValueRef<'_> {
@@ -144,7 +146,7 @@ impl ValueRef<'_> {
             Self::Opaque => true,
             Self::Raw(literal) => literal_is_incomparable(literal),
             #[cfg(feature = "proxy")]
-            Self::Assigned(literal) => literal_is_incomparable(literal),
+            Self::Assigned(literal, _) => literal_is_incomparable(literal),
         }
     }
 
@@ -158,11 +160,11 @@ impl ValueRef<'_> {
             (Self::Typed(typed), Self::Raw(literal)) | (Self::Raw(literal), Self::Typed(typed)) => {
                 typed.value_eq(&typed.literal_parse(literal)?)
             }
-            (Self::Typed(typed), Self::Assigned(literal))
-            | (Self::Assigned(literal), Self::Typed(typed)) => {
-                typed.value_eq(&typed.assigned_parse(literal)?)
+            (Self::Typed(typed), Self::Assigned(literal, limit))
+            | (Self::Assigned(literal, limit), Self::Typed(typed)) => {
+                typed.value_eq(&typed.assigned_parse(literal, limit)?)
             }
-            (Self::Raw(a) | Self::Assigned(a), Self::Raw(b) | Self::Assigned(b)) => {
+            (Self::Raw(a) | Self::Assigned(a, _), Self::Raw(b) | Self::Assigned(b, _)) => {
                 literal_eq(a, b)
             }
             (Self::Opaque, _) | (_, Self::Opaque) => None,
@@ -180,17 +182,17 @@ impl ValueRef<'_> {
                 typed.literal_parse(literal)?.value_order(typed)
             }
             #[cfg(feature = "proxy")]
-            (Self::Typed(typed), Self::Assigned(literal)) => {
-                typed.value_order(&typed.assigned_parse(literal)?)
+            (Self::Typed(typed), Self::Assigned(literal, limit)) => {
+                typed.value_order(&typed.assigned_parse(literal, limit)?)
             }
             #[cfg(feature = "proxy")]
-            (Self::Assigned(literal), Self::Typed(typed)) => {
-                typed.assigned_parse(literal)?.value_order(typed)
+            (Self::Assigned(literal, limit), Self::Typed(typed)) => {
+                typed.assigned_parse(literal, limit)?.value_order(typed)
             }
             (Self::Raw(a), Self::Raw(b)) => literal_order(a, b),
             #[cfg(feature = "proxy")]
-            (Self::Raw(a) | Self::Assigned(a), Self::Assigned(b))
-            | (Self::Assigned(a), Self::Raw(b)) => literal_order(a, b),
+            (Self::Raw(a) | Self::Assigned(a, _), Self::Assigned(b, _))
+            | (Self::Assigned(a, _), Self::Raw(b)) => literal_order(a, b),
             (Self::Opaque, _) | (_, Self::Opaque) => None,
         }
     }

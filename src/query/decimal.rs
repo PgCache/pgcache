@@ -141,6 +141,13 @@ impl Decimal {
         (nearest.is_finite() && !underflowed).then_some(nearest)
     }
 
+    /// Whether no digit sits beyond `scale` fractional digits, so rounding
+    /// to that scale keeps the value. A negative scale counts whole digits.
+    #[cfg(feature = "proxy")]
+    pub(crate) fn fits_scale(&self, scale: i32) -> bool {
+        self.digits.is_empty() || self.exponent >= scale.saturating_neg()
+    }
+
     /// Position of the most significant digit relative to the point.
     fn magnitude(&self) -> i64 {
         i64::try_from(self.digits.len()).unwrap_or(i64::MAX) + i64::from(self.exponent)
@@ -399,6 +406,18 @@ mod tests {
 
     /// `float4` holds the nearest single, rounded from the decimal and not
     /// from its double.
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn test_fits_scale() {
+        assert!(decimal("19.99").fits_scale(2));
+        assert!(decimal("19.990").fits_scale(2));
+        assert!(!decimal("1.005").fits_scale(2));
+        assert!(decimal("1200").fits_scale(-2));
+        assert!(!decimal("1234").fits_scale(-2));
+        assert!(decimal("0.000").fits_scale(-2));
+        assert!(!decimal("0.5").fits_scale(0));
+    }
+
     #[cfg(feature = "proxy")]
     #[test]
     fn test_to_float4() {

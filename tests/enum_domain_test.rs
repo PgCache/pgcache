@@ -81,6 +81,52 @@ async fn test_enum_table_stays_cached_through_cdc() -> Result<(), Error> {
     Ok(())
 }
 
+/// A column's declared modifier (`numeric(10,2)`, `varchar(20)`,
+/// `timestamp(3)`, `char(4)`) reads the same from the registration catalog
+/// and from a CDC Relation message (PGC-662), so a write to the table is not
+/// taken for a schema change and its queries stay cached.
+#[tokio::test]
+async fn test_modifier_table_stays_cached_through_cdc() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+
+    ctx.simple_query(
+        "CREATE TABLE priced (id int primary key, price numeric(10,2), code varchar(20), \
+         at timestamp(3), tag char(4))",
+    )
+    .await?;
+    ctx.simple_query(
+        "INSERT INTO priced VALUES \
+         (1, 19.99, 'a', '2024-01-01 00:00:00', 'x'), (2, 5.00, 'b', '2024-01-02 00:00:00', 'y')",
+    )
+    .await?;
+    ctx.cdc_decode_settle().await?;
+
+    let q = "SELECT id FROM priced WHERE price = 19.99 ORDER BY id";
+
+    let m = ctx.metrics().await?;
+    let res = ctx.simple_query(q).await?;
+    assert_eq!(rows_of(&res).len(), 1);
+    let m = assert_cache_miss(&mut ctx, m).await?;
+
+    ctx.cache_settle().await?;
+
+    let res = ctx.simple_query(q).await?;
+    assert_eq!(rows_of(&res).len(), 1);
+    let m = assert_cache_hit(&mut ctx, m).await?;
+
+    ctx.origin_query(
+        "INSERT INTO priced VALUES (3, 19.99, 'c', '2024-01-03 00:00:00', 'z')",
+        &[],
+    )
+    .await?;
+    ctx.cdc_apply_settle().await?;
+    let res = ctx.simple_query(q).await?;
+    assert_eq!(rows_of(&res).len(), 2, "CDC INSERT landed in cache");
+    let _m = assert_cache_hit(&mut ctx, m).await?;
+
+    Ok(())
+}
+
 /// Order-dependent enum usage is gated from admission (text storage does
 /// not preserve enum order), while equality queries on the same table
 /// still cache.

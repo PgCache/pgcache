@@ -425,6 +425,27 @@ impl ColumnCollation {
     }
 }
 
+/// A column's type modifier (`pg_attribute.atttypmod`): what its declaration
+/// adds to the type, such as the scale of `numeric(10,2)` or the length of
+/// `varchar(3)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeModifier(i32);
+
+impl TypeModifier {
+    /// A column declared with the bare type.
+    pub const NONE: Self = Self(-1);
+
+    pub fn from_raw(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    /// The modifier as PostgreSQL encodes it for the column's type; `None`
+    /// for a bare type.
+    pub fn get(self) -> Option<i32> {
+        (self.0 >= 0).then_some(self.0)
+    }
+}
+
 /// Metadata about a table column.
 ///
 /// Contains type information and position data for a single column
@@ -448,6 +469,8 @@ pub struct ColumnMetadata {
     pub type_name: EcoString,
     /// Type name for cache table creation (e.g., "integer" for year domain, "text" for enums)
     pub cache_type_name: EcoString,
+    /// What the column's declaration adds to its type
+    pub type_modifier: TypeModifier,
     /// Whether this column is part of the primary key
     pub is_primary_key: bool,
     /// The collation text in this column compares under
@@ -514,6 +537,7 @@ impl std::hash::Hash for ColumnMetadata {
         self.type_oid.hash(state);
         self.type_name.hash(state);
         self.cache_type_name.hash(state);
+        self.type_modifier.hash(state);
         self.is_primary_key.hash(state);
         self.collation.hash(state);
     }
@@ -682,6 +706,7 @@ mod tests {
             data_type: Type::TEXT,
             type_name: "text".into(),
             cache_type_name: "text".into(),
+            type_modifier: TypeModifier::NONE,
             is_primary_key,
             collation: ColumnCollation::BYTES,
         }
