@@ -55,12 +55,13 @@ impl WireResponse {
         Some(String::from_utf8_lossy(value).into_owned())
     }
 
-    /// The first column of every `DataRow` as text, in order.
-    pub(crate) fn first_column_values(&self) -> Vec<String> {
+    /// The first column of every `DataRow` as text, in order; `None` for a
+    /// NULL.
+    pub(crate) fn first_column_values(&self) -> Vec<Option<String>> {
         self.messages
             .iter()
             .filter(|m| m.tag == b'D')
-            .filter_map(|row| {
+            .map(|row| {
                 let len = i32::from_be_bytes(row.body.get(2..6)?.try_into().ok()?);
                 let len = usize::try_from(len).ok()?;
                 let value = row.body.get(6..6 + len)?;

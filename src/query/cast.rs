@@ -121,7 +121,7 @@ pub fn cast_target_is_coercion_supported(target: &CastTarget, base: &Type) -> bo
 /// exact decimal (PGC-179), one cast to an integer type an integer input
 /// (PGC-653), and one cast to `bool` a boolean input, ordered `false < true`
 /// (PGC-659). `None` for a cast `cast_target_coerce_text` coerces instead.
-pub fn cast_target_compare(target: &CastTarget) -> Option<ColumnCompare> {
+pub(crate) fn cast_target_compare(target: &CastTarget) -> Option<ColumnCompare> {
     let ty = match target {
         CastTarget::Numeric => &Type::NUMERIC,
         CastTarget::Int4 => &Type::INT4,
@@ -137,7 +137,7 @@ pub fn cast_target_compare(target: &CastTarget) -> Option<ColumnCompare> {
 /// Whether a present row value satisfies `row_text::target op value` under a
 /// coercion `cast_target_coerce_text` applies. A row the coercion cannot
 /// read never matches.
-pub fn cast_coerced_matches(
+pub(crate) fn cast_coerced_matches(
     target: &CastTarget,
     row_text: &str,
     op: BinaryOp,

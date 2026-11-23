@@ -301,6 +301,17 @@ async fn test_extended_protocol_parameterized_cache_hit() -> Result<(), Error> {
     Ok(())
 }
 
+/// A parameter's text and the ids the query returns for it.
+type BoundCase = (&'static str, &'static [&'static str]);
+
+/// The column a query returns when none of its values is NULL.
+fn non_null_values(values: &[&str]) -> Vec<Option<String>> {
+    values
+        .iter()
+        .map(|value| Some((*value).to_owned()))
+        .collect()
+}
+
 /// A text-format parameter keeps the type the client declares for it in the
 /// cached query, as a binary one does. Each case binds text under a declared
 /// type that differs from what the position alone would infer, so origin's
@@ -365,7 +376,7 @@ async fn test_text_parameter_keeps_declared_type() -> Result<(), Error> {
             .extended_query_text(sql, &[(oid, value)])
             .await?
             .first_column_values();
-        if served != expected {
+        if served != non_null_values(expected) {
             wrong.push(format!(
                 "{sql} with {value:?}: served {served:?}, expected {expected:?}"
             ));
@@ -402,7 +413,7 @@ async fn test_typed_text_parameters_share_a_served_shape() -> Result<(), Error> 
     )
     .await?;
 
-    let cases: [(&str, u32, [(&str, &[&str]); 2]); 4] = [
+    let cases: [(&str, u32, [BoundCase; 2]); 4] = [
         (
             "select id from typed_param_items where day = $1 order by id",
             DATE,
@@ -433,7 +444,7 @@ async fn test_typed_text_parameters_share_a_served_shape() -> Result<(), Error> 
             let first = client.extended_query_text(sql, &[(oid, value)]).await?;
             assert_eq!(
                 first.first_column_values(),
-                expected,
+                non_null_values(expected),
                 "{sql} with {value:?}"
             );
             ctx.cache_settle().await?;
@@ -442,7 +453,7 @@ async fn test_typed_text_parameters_share_a_served_shape() -> Result<(), Error> 
             let served = client.extended_query_text(sql, &[(oid, value)]).await?;
             assert_eq!(
                 served.first_column_values(),
-                expected,
+                non_null_values(expected),
                 "{sql} with {value:?}"
             );
             let _ = assert_cache_hit(&mut ctx, m).await?;
