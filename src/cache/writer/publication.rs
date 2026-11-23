@@ -61,17 +61,54 @@ impl WriterCore {
     /// frame holds, with the writer loop that commits the frame stuck here
     /// (PGC-501). Removals wait for the guarded drain.
     pub(super) async fn publication_relations_add(&mut self) -> CacheResult<()> {
-        let added: Vec<Oid> = self
-            .relation_refcounts
+        let mut added = self.relations_unpublished();
+        if added.is_empty() {
+            return Ok(());
+        }
+        let mut outcome = self.publication_add_execute(&added).await;
+        // A relation someone else published is unknown here, and the add
+        // names it again. Record it and add the rest (PGC-655).
+        if outcome
+            .as_ref()
+            .is_err_and(|error| error.code() == Some(&SqlState::DUPLICATE_OBJECT))
+        {
+            let members = self.publication_members_among(&added).await?;
+            self.publication_oids.extend(members);
+            added = self.relations_unpublished();
+            if added.is_empty() {
+                return Ok(());
+            }
+            outcome = self.publication_add_execute(&added).await;
+        }
+        if let Err(error) = outcome {
+            if error.code() == Some(&SqlState::UNDEFINED_TABLE) {
+                return Err(CacheError::UnknownTable {
+                    oid: None,
+                    name: None,
+                }
+                .into());
+            }
+            return Err(error)
+                .map_into_report::<CacheError>()
+                .attach_loc("adding relations to the publication");
+        }
+        self.publication_oids.extend(added);
+        Ok(())
+    }
+
+    /// The active relations with a cache table that the publication is not
+    /// known to hold.
+    fn relations_unpublished(&self) -> Vec<Oid> {
+        self.relation_refcounts
             .keys()
             .copied()
             .filter(|oid| {
                 !self.publication_oids.contains(oid) && self.cache.tables.contains_key1(oid)
             })
-            .collect();
-        if added.is_empty() {
-            return Ok(());
-        }
+            .collect()
+    }
+
+    async fn publication_add_execute(&self, added: &[Oid]) -> Result<(), tokio_postgres::Error> {
         // The statement names tables, and a name may have passed to another
         // table (dropped and recreated) since its OID was read. The check
         // runs in the statement's transaction, so a mismatch publishes
@@ -91,25 +128,28 @@ impl WriterCore {
                  USING ERRCODE = 'undefined_table'; \
              END IF; END $$",
             publication = self.publication_name,
-            tables = self.oids_to_table_list(&added),
+            tables = self.oids_to_table_list(added),
             publication_literal = escape::escape_literal(&self.publication_name),
             count = added.len(),
         );
         debug!("publication add: {sql}");
-        if let Err(error) = self.db_origin.batch_execute(&sql).await {
-            if error.code() == Some(&SqlState::UNDEFINED_TABLE) {
-                return Err(CacheError::UnknownTable {
-                    oid: None,
-                    name: None,
-                }
-                .into());
-            }
-            return Err(error)
-                .map_into_report::<CacheError>()
-                .attach_loc("adding relations to the publication");
-        }
-        self.publication_oids.extend(added);
-        Ok(())
+        self.db_origin.batch_execute(&sql).await
+    }
+
+    /// Which of `oids` origin has in the publication.
+    async fn publication_members_among(&self, oids: &[Oid]) -> CacheResult<Vec<Oid>> {
+        let rows = self
+            .db_origin
+            .query(
+                "SELECT r.prrelid FROM pg_publication_rel r \
+                 JOIN pg_publication p ON p.oid = r.prpubid \
+                 WHERE p.pubname = $1 AND r.prrelid = ANY($2)",
+                &[&self.publication_name.as_str(), &oids],
+            )
+            .await
+            .map_into_report::<CacheError>()
+            .attach_loc("reading which relations are already published")?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
     }
 
     /// Bring the publication to the active set and drop the cache tables of
