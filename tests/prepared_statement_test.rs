@@ -11,7 +11,9 @@
 
 use std::io::Error;
 
-use crate::util::{TestContext, assert_cache_hit, assert_cache_miss};
+use tokio_postgres::types::{ToSql, Type};
+
+use crate::util::{TestContext, assert_cache_hit, assert_cache_miss, metrics_delta};
 
 mod util;
 
@@ -221,5 +223,105 @@ async fn test_float8_parameter_keeps_its_type() -> Result<(), Error> {
         assert_eq!(served, expected, "{sql}");
         let _ = assert_cache_hit(&mut ctx, m).await?;
     }
+    Ok(())
+}
+
+/// An `int8` or `int2` parameter keeps the width the client declares for it
+/// in the cached query (PGC-664). Typed by its size instead, an `int8` `2` is
+/// an `int4`: `n * $1` then has an `int4` result the client reads as the
+/// `int8` origin described, or overflows where origin does not.
+#[tokio::test]
+async fn test_integer_parameter_keeps_its_declared_width() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "CREATE TABLE int_param_items (id INTEGER PRIMARY KEY, n INTEGER, small INT2)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "INSERT INTO int_param_items VALUES (1, 2000000000, 20000), (2, 5, 3)",
+        &[],
+    )
+    .await?;
+
+    // Each row's one column as the integer its described type decodes to.
+    let values = |rows: &[tokio_postgres::Row]| -> Vec<Result<i64, String>> {
+        rows.iter()
+            .map(|row| {
+                let decoded = match *row.columns()[0].type_() {
+                    Type::INT2 => row.try_get::<_, i16>(0).map(i64::from),
+                    Type::INT4 => row.try_get::<_, i32>(0).map(i64::from),
+                    _ => row.try_get::<_, i64>(0),
+                };
+                decoded.map_err(|e| e.to_string())
+            })
+            .collect()
+    };
+    let cases: [(&str, Type, i64, &[i64]); 5] = [
+        (
+            "SELECT n * $1 AS value FROM int_param_items WHERE id = 2",
+            Type::INT8,
+            2,
+            &[10],
+        ),
+        (
+            "SELECT $1 AS value FROM int_param_items WHERE id = 2",
+            Type::INT8,
+            2,
+            &[2],
+        ),
+        (
+            "SELECT n * $1 AS value FROM int_param_items WHERE id = 1",
+            Type::INT8,
+            2,
+            &[4_000_000_000],
+        ),
+        (
+            "SELECT id::int8 AS value FROM int_param_items WHERE n + $1 > 2147483647 ORDER BY id",
+            Type::INT8,
+            200_000_000,
+            &[1],
+        ),
+        (
+            "SELECT small * $1 AS value FROM int_param_items WHERE id = 2",
+            Type::INT2,
+            2,
+            &[6],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, declared, value, expected) in cases {
+        let small = if declared == Type::INT2 {
+            i16::try_from(value).map_err(Error::other)?
+        } else {
+            0
+        };
+        let parameter: &(dyn ToSql + Sync) = if declared == Type::INT2 {
+            &small
+        } else {
+            &value
+        };
+        let expected: Vec<Result<i64, String>> = expected.iter().copied().map(Ok).collect();
+        let statement = ctx
+            .cache
+            .prepare_typed(sql, std::slice::from_ref(&declared))
+            .await
+            .map_err(Error::other)?;
+        // The first run populates, or is answered from an earlier case's rows.
+        let first = ctx.query(&statement, &[parameter]).await;
+        ctx.cache_settle().await?;
+
+        let m = ctx.metrics().await?;
+        let served = ctx.query(&statement, &[parameter]).await;
+        let delta = metrics_delta(&m, &ctx.metrics_after_outcomes(&m, 1).await?);
+        let served = served.map(|rows| values(&rows)).map_err(|e| e.to_string());
+        if first.is_err() || served.as_ref() != Ok(&expected) || delta.queries_cache_hit != 1 {
+            wrong.push(format!(
+                "{sql} with {value}: served {served:?} (cache hits {}), expected {expected:?}",
+                delta.queries_cache_hit
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
