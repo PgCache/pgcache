@@ -1367,9 +1367,8 @@ mod tests {
         assert_ne!(shape_of("7").key, shape_of("2147483648").key);
     }
 
-    /// A float parameter's placeholder is declared with the float type it
-    /// was bound as, and its values share a shape (PGC-654). Any other cast
-    /// literal stays inline.
+    /// A typed parameter's placeholder is declared with the type it was
+    /// bound as, and its values share a shape (PGC-654, PGC-660).
     #[test]
     fn test_shape_binds_a_float_parameter_as_its_type() {
         let catalog = binding_catalog();
@@ -1395,10 +1394,9 @@ mod tests {
         let single = shape_of(b"0.5", Type::FLOAT4);
         assert!(single.sql.contains("id = $1::float4"), "{}", single.sql);
         assert_ne!(shape.key, single.key);
-        assert!(!literal_is_parameterizable(&LiteralValue::StringWithCast(
-            "2024-01-01".into(),
-            "date".into()
-        )));
+        let date = shape_of(b"2024-01-15", Type::DATE);
+        assert!(date.sql.contains("id = $1::date"), "{}", date.sql);
+        assert_eq!(date.key, shape_of(b"2024-02-01", Type::DATE).key);
     }
 
     #[test]

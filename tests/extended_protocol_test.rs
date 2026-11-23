@@ -376,3 +376,77 @@ async fn test_text_parameter_keeps_declared_type() -> Result<(), Error> {
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
+
+/// A typed string parameter is bound to the cache database under its type
+/// (`$N::date`), so the values of one query share a statement and each is
+/// served right: a date, an instant, bytes and a document (PGC-660).
+#[tokio::test]
+async fn test_typed_text_parameters_share_a_served_shape() -> Result<(), Error> {
+    const BYTEA: u32 = 17;
+    const DATE: u32 = 1082;
+    const TIMESTAMPTZ: u32 = 1184;
+    const JSONB: u32 = 3802;
+
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table typed_param_items \
+         (id integer primary key, day date, at timestamptz, payload bytea, doc jsonb)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into typed_param_items values \
+         (1, '2024-01-15', '2024-01-15 10:00:00+00', '\\x0102', '{\"a\": 1}'), \
+         (2, '2024-02-01', '2024-02-01 00:00:00+00', '\\xff', '{\"a\": 2}')",
+        &[],
+    )
+    .await?;
+
+    let cases: [(&str, u32, [(&str, &[&str]); 2]); 4] = [
+        (
+            "select id from typed_param_items where day = $1 order by id",
+            DATE,
+            [("2024-01-15", &["1"]), ("2024-02-01", &["2"])],
+        ),
+        (
+            "select id from typed_param_items where at >= $1 order by id",
+            TIMESTAMPTZ,
+            [
+                ("2024-01-20 00:00:00+00", &["2"]),
+                ("2024-01-01 00:00:00+00", &["1", "2"]),
+            ],
+        ),
+        (
+            "select id from typed_param_items where payload = $1 order by id",
+            BYTEA,
+            [("\\x0102", &["1"]), ("\\xff", &["2"])],
+        ),
+        (
+            "select id from typed_param_items where doc = $1 order by id",
+            JSONB,
+            [("{\"a\": 1}", &["1"]), ("{\"a\":2}", &["2"])],
+        ),
+    ];
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    for (sql, oid, values) in cases {
+        for (value, expected) in values {
+            let first = client.extended_query_text(sql, &[(oid, value)]).await?;
+            assert_eq!(
+                first.first_column_values(),
+                expected,
+                "{sql} with {value:?}"
+            );
+            ctx.cache_settle().await?;
+
+            let m = ctx.metrics().await?;
+            let served = client.extended_query_text(sql, &[(oid, value)]).await?;
+            assert_eq!(
+                served.first_column_values(),
+                expected,
+                "{sql} with {value:?}"
+            );
+            let _ = assert_cache_hit(&mut ctx, m).await?;
+        }
+    }
+    Ok(())
+}

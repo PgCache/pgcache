@@ -13,7 +13,6 @@ use crate::cache::{CacheError, CacheResult};
 use crate::oid::TypeOid;
 use crate::query::ShapeKey;
 use crate::query::ast::LiteralValue;
-use crate::query::transform::literal_is_parameterizable;
 
 /// Postgres `int8` (bigint) type OID, declared for the parameterized
 /// `LIMIT $1 OFFSET $2` placeholders so the planner doesn't have to infer it.
@@ -92,7 +91,9 @@ pub(crate) fn bind_text_write(buf: &mut BytesMut, bytes: &[u8]) -> CacheResult<(
 /// logic error and binds empty under a debug assertion.
 pub(crate) fn bind_value_write(buf: &mut BytesMut, literal: &LiteralValue) -> CacheResult<()> {
     match literal {
-        LiteralValue::String(s) => bind_text_write(buf, s.as_bytes()),
+        LiteralValue::String(s) | LiteralValue::StringWithCast(s, _) => {
+            bind_text_write(buf, s.as_bytes())
+        }
         LiteralValue::Integer(i) => {
             let mut itoa_buf = itoa::Buffer::new();
             bind_text_write(buf, itoa_buf.format(*i).as_bytes())
@@ -104,11 +105,7 @@ pub(crate) fn bind_value_write(buf: &mut BytesMut, literal: &LiteralValue) -> Ca
             let _ = write!(s, "{}", f.into_inner());
             bind_text_write(buf, s.as_bytes())
         }
-        LiteralValue::StringWithCast(text, _) if literal_is_parameterizable(literal) => {
-            bind_text_write(buf, text.as_bytes())
-        }
-        LiteralValue::StringWithCast(..)
-        | LiteralValue::Array(..)
+        LiteralValue::Array(..)
         | LiteralValue::Null
         | LiteralValue::NullWithCast(_)
         | LiteralValue::Parameter(_)

@@ -32,27 +32,22 @@ fn parameter_to_literal(param: &QueryParameter) -> AstTransformResult<LiteralVal
     }
 }
 
-/// Whether a literal becomes a bound parameter. Only the scalar forms whose
-/// bind type PG can infer from context are parameterized, and those whose
-/// placeholder carries its type ([`literal_placeholder_cast`]). Everything
-/// else stays inline in the shape SQL:
-/// - `StringWithCast`/`Array` carry an explicit `::cast` that disambiguates their
-///   type; binding them as text would drop the cast and rely on context inference,
-///   which is not always sound (e.g. `'2024-01-01'::date`, `'{1,2}'::int4[]`).
+/// Whether a literal becomes a bound parameter: every scalar form with a
+/// value. A string, a boolean and a number bind as text; one with a type of
+/// its own declares it on the placeholder ([`literal_placeholder_cast`]), so
+/// no value is ever bound at a type taken from context that it does not
+/// have. What stays inline in the shape SQL:
+/// - `Array`: its elements are rendered into one array literal.
 /// - `Null`/`NullWithCast` have no unambiguous bind type.
 /// - `Parameter` is already a placeholder.
-///
-/// Keeping cast/array literals inline means two queries differing only in such a
-/// literal get distinct shapes — accepted minor proliferation for those rarer
-/// forms in exchange for never binding a value at the wrong type.
 pub(crate) fn literal_is_parameterizable(literal: &LiteralValue) -> bool {
     match literal {
         LiteralValue::String(_)
+        | LiteralValue::StringWithCast(_, _)
         | LiteralValue::Integer(_)
         | LiteralValue::Numeric(_)
         | LiteralValue::Float(_)
         | LiteralValue::Boolean(_) => true,
-        LiteralValue::StringWithCast(_, _) => literal_placeholder_cast(literal).is_some(),
         LiteralValue::Array(_, _)
         | LiteralValue::Null
         | LiteralValue::NullWithCast(_)
@@ -66,15 +61,13 @@ pub(crate) fn literal_is_parameterizable(literal: &LiteralValue) -> bool {
 /// these literals have one of their own at origin, whatever they meet: an
 /// integer is `int4` or `int8` by its size (`float4_col = 16777217` compares
 /// as doubles, `int2_col < 100000` is no `int2`; PGC-658), a decimal is
-/// `numeric` (`int_col = 2.0`), a float parameter the float type it was
-/// bound as (PGC-654).
+/// `numeric` (`int_col = 2.0`), and a typed string the type it is cast to
+/// (`'2024-01-01'::date`, a float or `numeric` parameter; PGC-654, PGC-660).
 pub(crate) fn literal_placeholder_cast(literal: &LiteralValue) -> Option<&str> {
     match literal {
         LiteralValue::Integer(value) => Some(integer_literal_type(*value)),
         LiteralValue::Numeric(_) => Some("numeric"),
-        LiteralValue::StringWithCast(_, cast) => {
-            matches!(cast.as_str(), "float4" | "float8").then_some(cast.as_str())
-        }
+        LiteralValue::StringWithCast(_, cast) => Some(cast.as_str()),
         LiteralValue::String(_)
         | LiteralValue::Float(_)
         | LiteralValue::Boolean(_)
