@@ -266,6 +266,76 @@ async fn test_decimal_literal_rounds_to_double_in_float_column() -> Result<(), E
     Ok(())
 }
 
+/// A `float4` column compares widened to a double against a numeric literal,
+/// as at origin: a stored `0.1` is above the literal `0.1` and equal to its
+/// own widened value, so the row joins both results over CDC. A string
+/// literal is read as `float4` and equals it (PGC-652). One table per
+/// predicate, so a row one predicate admits is not there for another's.
+#[tokio::test]
+async fn test_float4_column_compares_widened_to_double() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    let cases = [
+        ("single_above", "ratio > 0.1"),
+        ("single_widened", "ratio = 0.10000000149011612"),
+        ("single_text", "ratio = '0.1'"),
+    ];
+    for (table, predicate) in cases {
+        ctx.query(
+            &format!("create table {table} (id integer primary key, ratio float4)"),
+            &[],
+        )
+        .await?;
+        ctx.query(&format!("insert into {table} values (1, 0.5)"), &[])
+            .await?;
+        let sql = format!("select id from {table} where {predicate} order by id");
+        warm(&mut ctx, &sql).await?;
+
+        ctx.origin_query(
+            &format!("insert into {table} values (2, 0.1), (3, 0.05)"),
+            &[],
+        )
+        .await?;
+        ctx.cdc_apply_settle().await?;
+        let m = ctx.metrics().await?;
+        assert_proxy_rows_match_origin(&mut ctx, &sql).await?;
+        let _ = assert_cache_hit(&mut ctx, m).await?;
+    }
+    Ok(())
+}
+
+/// An integer literal is `int4` or `int8` on the cache database as at
+/// origin, whatever column it meets (PGC-658): against a `float4` column it
+/// compares as a double, and against a narrower integer column it is not
+/// read as that column's type.
+#[tokio::test]
+async fn test_integer_literal_keeps_its_type_against_narrower_column() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table narrow_items (id integer primary key, ratio float4, small int2, n int4)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into narrow_items values (1, 16777216, 7, 7), (2, 0.5, 8, 8)",
+        &[],
+    )
+    .await?;
+    // The first query puts row 1 in the cache table for the second to meet.
+    for sql in [
+        "select id from narrow_items where id = 1 order by id",
+        "select id from narrow_items where ratio = 16777217 order by id",
+        "select id from narrow_items where small < 100000 order by id",
+        "select id from narrow_items where n < 3000000000 order by id",
+    ] {
+        ctx.simple_query(sql).await?;
+        ctx.cache_settle().await?;
+        let m = ctx.metrics().await?;
+        assert_proxy_rows_match_origin(&mut ctx, sql).await?;
+        let _ = assert_cache_hit(&mut ctx, m).await?;
+    }
+    Ok(())
+}
+
 /// A date spelled with time of day matches the `date` column's wire text,
 /// and an update moving a row into the predicate is applied in place.
 #[tokio::test]

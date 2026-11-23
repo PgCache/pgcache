@@ -165,3 +165,61 @@ async fn test_binary_reconciliation_closes_evicted_statement() -> Result<(), Err
 
     Ok(())
 }
+
+/// A `float8` bind parameter keeps its type in the cached query (PGC-654):
+/// against a `numeric` column the comparison is a `float8` one, so every
+/// value that rounds to the parameter's double matches, and `id / $1` is a
+/// float division.
+#[tokio::test]
+async fn test_float8_parameter_keeps_its_type() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "CREATE TABLE float_param_amounts (id INTEGER PRIMARY KEY, amount NUMERIC)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "INSERT INTO float_param_amounts VALUES \
+         (1, 0.1), (2, 0.10000000000000000001), (3, 0.2)",
+        &[],
+    )
+    .await?;
+
+    let float8 = [tokio_postgres::types::Type::FLOAT8];
+    let cases: [(&str, f64); 2] = [
+        (
+            "SELECT id::text AS value FROM float_param_amounts WHERE amount = $1 ORDER BY id",
+            0.1,
+        ),
+        (
+            "SELECT (id / $1)::text AS value FROM float_param_amounts WHERE id > 0 ORDER BY id",
+            2.0,
+        ),
+    ];
+    for (sql, parameter) in cases {
+        let values = |rows: &[tokio_postgres::Row]| -> Vec<String> {
+            rows.iter().map(|row| row.get("value")).collect()
+        };
+        let origin_statement = ctx
+            .origin
+            .prepare_typed(sql, &float8)
+            .await
+            .map_err(Error::other)?;
+        let expected = values(&ctx.origin_query(&origin_statement, &[&parameter]).await?);
+
+        let statement = ctx
+            .cache
+            .prepare_typed(sql, &float8)
+            .await
+            .map_err(Error::other)?;
+        let m = ctx.metrics().await?;
+        ctx.query(&statement, &[&parameter]).await?;
+        let m = assert_cache_miss(&mut ctx, m).await?;
+        ctx.cache_settle().await?;
+
+        let served = values(&ctx.query(&statement, &[&parameter]).await?);
+        assert_eq!(served, expected, "{sql}");
+        let _ = assert_cache_hit(&mut ctx, m).await?;
+    }
+    Ok(())
+}
