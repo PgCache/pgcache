@@ -2,13 +2,14 @@ use std::collections::HashSet;
 
 use postgres_protocol::escape;
 use tokio_postgres::error::SqlState;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::core::WriterCore;
 #[cfg(feature = "fault-injection")]
 use super::core::fault;
-use crate::cache::{CacheError, CacheResult, MapIntoReport, ReportExt};
+use crate::cache::{CacheError, CacheResult, MapIntoReport, PublicationLoss, ReportExt};
 use crate::oid::Oid;
+use crate::result::error_chain_format;
 
 impl WriterCore {
     /// Increment refcounts for each relation_oid the new cached_query
@@ -61,23 +62,20 @@ impl WriterCore {
     /// frame holds, with the writer loop that commits the frame stuck here
     /// (PGC-501). Removals wait for the guarded drain.
     pub(super) async fn publication_relations_add(&mut self) -> CacheResult<()> {
-        let mut added = self.relations_unpublished();
+        let added = self.relations_unpublished();
         if added.is_empty() {
             return Ok(());
         }
         let mut outcome = self.publication_add_execute(&added).await;
-        // A relation someone else published is unknown here, and the add
-        // names it again. Record it and add the rest (PGC-655).
+        // The add names a relation someone else already published. Their
+        // entries are taken out, whatever filter they carry, and the add is
+        // issued again (PGC-655, PGC-672).
         if outcome
             .as_ref()
             .is_err_and(|error| error.code() == Some(&SqlState::DUPLICATE_OBJECT))
         {
-            let members = self.publication_members_among(&added).await?;
-            self.publication_oids.extend(members);
-            added = self.relations_unpublished();
-            if added.is_empty() {
-                return Ok(());
-            }
+            let drift = self.publication_drift_read().await?;
+            self.publication_extras_drop(&drift).await?;
             outcome = self.publication_add_execute(&added).await;
         }
         if let Err(error) = outcome {
@@ -136,20 +134,103 @@ impl WriterCore {
         self.db_origin.batch_execute(&sql).await
     }
 
-    /// Which of `oids` origin has in the publication.
-    async fn publication_members_among(&self, oids: &[Oid]) -> CacheResult<Vec<Oid>> {
-        let rows = self
+    /// One audit of the publication against the state the writer maintains
+    /// (PGC-672). Entries pgcache never added are taken out in place. A
+    /// difference that kept changes off the stream is an error: the caller
+    /// resets the cache.
+    pub(super) async fn publication_poll(&self) -> CacheResult<()> {
+        let drift = self.publication_drift_read().await?;
+        if let Some(loss) = drift.loss {
+            return Err(CacheError::PublicationAltered { loss }.into());
+        }
+        if drift.extra_tables.is_empty() && drift.extra_schemas.is_empty() {
+            return Ok(());
+        }
+        warn!(
+            tables = drift.extra_tables.len(),
+            schemas = drift.extra_schemas.len(),
+            "the publication holds entries pgcache did not add: removing them"
+        );
+        // Whoever added them may have taken them out again since the read;
+        // the next poll audits afresh.
+        if let Err(error) = self.publication_extras_drop(&drift).await {
+            warn!(
+                "removing outside publication entries failed: {}",
+                error_chain_format(error.current_context())
+            );
+        }
+        Ok(())
+    }
+
+    /// How origin's publication differs from `publication_oids`. Only a
+    /// relation the cache still has a table for can be missed: one forgotten
+    /// after a schema change waits in `publication_oids` for the drain. A
+    /// relation dropped on origin leaves the publication before its drop
+    /// signal arrives here, so it counts as removed only while it exists.
+    async fn publication_drift_read(&self) -> CacheResult<PublicationDrift> {
+        let held: Vec<Oid> = self.publication_oids.iter().copied().collect();
+        let cached: Vec<Oid> = held
+            .iter()
+            .copied()
+            .filter(|oid| self.cache.tables.contains_key1(oid))
+            .collect();
+        let row = self
             .db_origin
-            .query(
-                "SELECT r.prrelid FROM pg_publication_rel r \
-                 JOIN pg_publication p ON p.oid = r.prpubid \
-                 WHERE p.pubname = $1 AND r.prrelid = ANY($2)",
-                &[&self.publication_name.as_str(), &oids],
+            .query_one(
+                PUBLICATION_DRIFT_SQL,
+                &[&self.publication_name.as_str(), &held, &cached],
             )
             .await
             .map_into_report::<CacheError>()
-            .attach_loc("reading which relations are already published")?;
-        Ok(rows.iter().map(|row| row.get(0)).collect())
+            .attach_loc("auditing the publication")?;
+        let present: i64 = row.get("present");
+        let options_default: Option<bool> = row.get("options_default");
+        // The widest loss first.
+        let loss = [
+            (present == 0, PublicationLoss::Missing),
+            (options_default != Some(true), PublicationLoss::Options),
+            (row.get("removed"), PublicationLoss::TableRemoved),
+            (row.get("narrowed"), PublicationLoss::TableNarrowed),
+        ]
+        .into_iter()
+        .find_map(|(found, loss)| found.then_some(loss));
+        Ok(PublicationDrift {
+            extra_tables: row.get("extra_tables"),
+            extra_schemas: row.get("extra_schemas"),
+            loss,
+        })
+    }
+
+    /// Take the entries pgcache never added out of the publication.
+    async fn publication_extras_drop(&self, drift: &PublicationDrift) -> CacheResult<()> {
+        let mut objects = Vec::new();
+        let tables = self.origin_table_list(&drift.extra_tables).await?;
+        if !tables.is_empty() {
+            objects.push(format!("TABLE {tables}"));
+        }
+        if !drift.extra_schemas.is_empty() {
+            let schemas = drift
+                .extra_schemas
+                .iter()
+                .map(|schema| escape::escape_identifier(schema))
+                .collect::<Vec<_>>()
+                .join(", ");
+            objects.push(format!("TABLES IN SCHEMA {schemas}"));
+        }
+        if objects.is_empty() {
+            return Ok(());
+        }
+        let sql = format!(
+            "ALTER PUBLICATION {} DROP {}",
+            self.publication_name,
+            objects.join(", ")
+        );
+        debug!("publication drift: {sql}");
+        self.db_origin
+            .batch_execute(&sql)
+            .await
+            .map_into_report::<CacheError>()
+            .attach_loc("removing outside entries from the publication")
     }
 
     /// Bring the publication to the active set and drop the cache tables of
@@ -248,6 +329,42 @@ impl WriterCore {
             .join(", "))
     }
 }
+
+/// How origin's publication differs from the one the writer maintains.
+struct PublicationDrift {
+    /// Tables and schemas pgcache never added: more on the stream, nothing
+    /// lost.
+    extra_tables: Vec<Oid>,
+    extra_schemas: Vec<String>,
+    loss: Option<PublicationLoss>,
+}
+
+/// `$1` the publication's name, `$2` the relations the writer holds in it,
+/// `$3` those of them the cache has a table for.
+const PUBLICATION_DRIFT_SQL: &str = "\
+    WITH publication AS ( \
+        SELECT p.oid, \
+               NOT p.puballtables AND p.pubinsert AND p.pubupdate AND p.pubdelete \
+               AND p.pubtruncate AND NOT p.pubviaroot \
+               AND coalesce(to_jsonb(p) ->> 'pubgencols', 'n') = 'n' AS options_default \
+        FROM pg_publication p WHERE p.pubname = $1) \
+    SELECT \
+        (SELECT count(*) FROM publication) AS present, \
+        (SELECT bool_and(options_default) FROM publication) AS options_default, \
+        ARRAY(SELECT r.prrelid FROM pg_publication_rel r \
+              JOIN publication p ON p.oid = r.prpubid \
+              WHERE r.prrelid <> ALL($2)) AS extra_tables, \
+        ARRAY(SELECT n.nspname::text FROM pg_publication_namespace s \
+              JOIN publication p ON p.oid = s.pnpubid \
+              JOIN pg_namespace n ON n.oid = s.pnnspid) AS extra_schemas, \
+        EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = ANY($3) AND NOT EXISTS ( \
+                    SELECT 1 FROM pg_publication_rel r \
+                    JOIN publication p ON p.oid = r.prpubid \
+                    WHERE r.prrelid = c.oid)) AS removed, \
+        EXISTS (SELECT 1 FROM pg_publication_rel r \
+                JOIN publication p ON p.oid = r.prpubid \
+                WHERE r.prrelid = ANY($2) \
+                  AND (r.prqual IS NOT NULL OR r.prattrs IS NOT NULL)) AS narrowed";
 
 /// One entry of a publication table list. `ONLY`: without it the entry
 /// names the table's inheritance children too, which the publication was

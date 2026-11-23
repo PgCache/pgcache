@@ -15,6 +15,29 @@ use crate::query::{
     decorrelate::DecorrelateError, resolve::ResolveError, transform::AstTransformError,
 };
 
+/// A difference between origin's publication and the one pgcache maintains
+/// under which changes to cached tables were not streamed.
+#[cfg(feature = "proxy")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationLoss {
+    Missing,
+    Options,
+    TableRemoved,
+    TableNarrowed,
+}
+
+#[cfg(feature = "proxy")]
+impl std::fmt::Display for PublicationLoss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "it no longer exists",
+            Self::Options => "its publish options are not the defaults",
+            Self::TableRemoved => "a cached table was taken out of it",
+            Self::TableNarrowed => "a cached table was given a row filter or a column list",
+        })
+    }
+}
+
 /// Result type with location-tracking error reports.
 /// Use this for functions where you want automatic file:line capture on errors.
 pub type CacheResult<T> = Result<T, Report<CacheError>>;
@@ -149,6 +172,14 @@ error_set! {
         #[display("the schema-change event triggers on origin are {defect}; `pgcache --check` prints the SQL for an administrator to run")]
         SchemaSignal {
             defect: SignalDefect,
+        },
+        /// Someone else changed pgcache's publication so that changes were
+        /// not streamed. Found by the writer's poll; the cache is torn down
+        /// and rebuilt, which recreates the publication.
+        #[cfg(feature = "proxy")]
+        #[display("the publication on origin was changed outside pgcache: {loss}")]
+        PublicationAltered {
+            loss: PublicationLoss,
         },
         WriterFailure,
         TooManyModifiedRows,

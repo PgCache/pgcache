@@ -196,10 +196,17 @@ async fn test_failed_startup_leaves_a_slot_another_instance_holds() -> Result<()
         log.contains("held by another connection"),
         "the second instance saw the slot in use and left it\n{log}"
     );
-    assert_eq!(
-        origin_count(&ctx.origin, SLOTS_ACTIVE, SLOT).await?,
-        1,
-        "the running instance still holds its slot"
-    );
+    // The second instance shares the publication's name too and dropped it
+    // on its way out. If the first one's poll has noticed, it is rebuilding
+    // its cache and reattaches to the slot in a moment (PGC-672).
+    let mut active = 0;
+    for _ in 0..80 {
+        active = origin_count(&ctx.origin, SLOTS_ACTIVE, SLOT).await?;
+        if active == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(active, 1, "the running instance still holds its slot");
     Ok(())
 }

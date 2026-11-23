@@ -243,6 +243,13 @@ impl WriterLoop {
                             error_chain_format(e.current_context()),
                         );
                     })?;
+                    // Likewise: changes may have been kept off the stream.
+                    self.core.publication_poll().await.inspect_err(|e| {
+                        error!(
+                            "publication changed outside pgcache, resetting cache: {}",
+                            error_chain_format(e.current_context()),
+                        );
+                    })?;
                     LoopStep::Continue
                 }
                 () = interval_tick(&mut self.catchup_interval) => {
