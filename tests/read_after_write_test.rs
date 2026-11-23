@@ -8,8 +8,8 @@ use std::io::Error;
 use tokio_postgres::SimpleQueryMessage;
 
 use crate::util::{
-    TestContext, WireClient, assert_cache_hit, assert_cache_miss, assert_limit_order_decides,
-    assert_proxy_rows_match_origin, assert_row_at, metrics_delta,
+    MetricsSnapshot, TestContext, WireClient, assert_cache_hit, assert_cache_miss,
+    assert_limit_order_decides, assert_proxy_rows_match_origin, assert_row_at, metrics_delta,
 };
 
 mod util;
@@ -1709,5 +1709,132 @@ async fn test_unsupported_limit_read_records_no_write() -> Result<(), Error> {
 
     let delta = metrics_delta(&before, &ctx.metrics().await?);
     assert_eq!(delta.raw_writes_recorded, 0, "a read is not a write");
+    Ok(())
+}
+
+/// A column type, the value an INSERT writes to it and a read predicate on
+/// the column.
+type AssignedCase = (&'static str, &'static str, &'static str);
+
+/// For each case: a table `(id, c <type>)`, the read registered, then the
+/// value inserted under CDC lag and the read run again. Returns the read's
+/// row count and its metrics for each case.
+async fn assigned_cases_run(
+    ctx: &mut TestContext,
+    prefix: &str,
+    cases: &[AssignedCase],
+) -> Result<Vec<(usize, MetricsSnapshot)>, Error> {
+    let mut outcomes = Vec::new();
+    for (index, (column_type, value, read)) in cases.iter().enumerate() {
+        let table = format!("{prefix}_{index}");
+        ctx.query(
+            &format!("CREATE TABLE {table} (id int primary key, c {column_type})"),
+            &[],
+        )
+        .await?;
+        ctx.query(&format!("INSERT INTO {table} VALUES (1, NULL)"), &[])
+            .await?;
+        ctx.cdc_apply_settle().await?;
+        let sql = format!("SELECT id FROM {table} WHERE {read}");
+        register(ctx, &sql).await?;
+
+        ctx.simple_query(&format!("INSERT INTO {table} (id, c) VALUES (2, {value})"))
+            .await?;
+        let m = ctx.metrics().await?;
+        let rows = row_count(&ctx.simple_query(&sql).await?);
+        let delta = metrics_delta(&m, &ctx.metrics_after_outcomes(&m, 1).await?);
+        outcomes.push((rows, delta));
+        ctx.cdc_apply_settle().await?;
+    }
+    Ok(outcomes)
+}
+
+/// The cases whose read did not return the one inserted row.
+fn assigned_cases_missed(
+    cases: &[AssignedCase],
+    outcomes: &[(usize, MetricsSnapshot)],
+) -> Vec<String> {
+    cases
+        .iter()
+        .zip(outcomes)
+        .filter(|(_, (rows, _))| *rows != 1)
+        .map(|((column_type, value, read), _)| format!("{column_type}: {value} then {read}"))
+        .collect()
+}
+
+/// PGC-662: an inserted value is what the column stores, not what a
+/// comparison with the column would read. A `float4` column rounds a number
+/// to a single and an integer column rounds a decimal, so a read the stored
+/// value satisfies is forwarded and sees the row.
+#[tokio::test]
+async fn test_gate_forwards_read_matching_value_converted_on_insert() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&RAW_LAG).await?;
+    let cases: [AssignedCase; 5] = [
+        ("float4", "0.1", "c = '0.1'"),
+        ("float4", "0.1", "c > 0.1"),
+        ("float4", "16777217", "c = '16777216'"),
+        ("float4", "1.00000001", "c = 1"),
+        ("int", "2.5", "c = 3"),
+    ];
+    let outcomes = assigned_cases_run(&mut ctx, "converted", &cases).await?;
+    let missed = assigned_cases_missed(&cases, &outcomes);
+    assert!(
+        missed.is_empty(),
+        "served without the inserted row: {missed:#?}"
+    );
+    Ok(())
+}
+
+/// PGC-662: a column's declared scale, precision or length changes a value
+/// that exceeds it on insert (`numeric(10,2)` rounds, `timestamp(0)` rounds
+/// to the second, `varchar(3)` drops spaces beyond three characters), so a
+/// read the stored value satisfies is forwarded and sees the row.
+#[tokio::test]
+async fn test_gate_forwards_read_matching_value_limited_on_insert() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&RAW_LAG).await?;
+    let cases: [AssignedCase; 4] = [
+        ("numeric(10,2)", "1.005", "c = 1.01"),
+        (
+            "timestamp(0)",
+            "'2024-01-01 00:00:00.6'",
+            "c = '2024-01-01 00:00:01'",
+        ),
+        (
+            "timestamptz(0)",
+            "'2024-01-01 00:00:00.6+00'",
+            "c = '2024-01-01 00:00:01+00'",
+        ),
+        ("varchar(3)", "'ab   '", "c = 'ab '"),
+    ];
+    let outcomes = assigned_cases_run(&mut ctx, "limited", &cases).await?;
+    let missed = assigned_cases_missed(&cases, &outcomes);
+    assert!(
+        missed.is_empty(),
+        "served without the inserted row: {missed:#?}"
+    );
+    Ok(())
+}
+
+/// PGC-662: a value the column stores unchanged, or rounds to a value the
+/// read still excludes, is proven apart from the read, which is served from
+/// cache.
+#[tokio::test]
+async fn test_gate_serves_read_disjoint_from_value_stored_on_insert() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&RAW_LAG).await?;
+    let cases: [AssignedCase; 6] = [
+        ("float4", "0.25", "c = '0.5'"),
+        ("float4", "0.1", "c > 0.5"),
+        ("int", "3", "c = 5"),
+        ("numeric(10,2)", "19.99", "c = 5"),
+        ("timestamp(0)", "'2024-01-01 00:00:01'", "c = '2024-06-01'"),
+        ("varchar(3)", "'ab'", "c = 'xy'"),
+    ];
+    let outcomes = assigned_cases_run(&mut ctx, "stored", &cases).await?;
+    for ((column_type, value, read), (rows, delta)) in cases.iter().zip(&outcomes) {
+        let case = format!("{column_type}: {value} then {read}");
+        assert_eq!(*rows, 0, "{case}");
+        assert_eq!(delta.queries_cache_hit, 1, "{case}");
+        assert!(delta.raw_serve_disjoint_insert >= 1, "{case}");
+    }
     Ok(())
 }
