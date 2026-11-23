@@ -779,8 +779,9 @@ impl WriterCore {
     }
 
     /// The schema an unqualified table name resolves to under `search_path`:
-    /// the first schema on the path that holds a table of that name on origin,
-    /// memoized per (path, name) in `schema_resolutions`.
+    /// that of the first relation of that name on the path, which is the one
+    /// origin reads, when it is a table. Memoized per (path, name) in
+    /// `schema_resolutions`.
     #[instrument(skip_all)]
     pub(super) async fn schema_for_table_find(
         &mut self,
@@ -808,15 +809,15 @@ impl WriterCore {
         search_path: &[EcoString],
     ) -> CacheResult<EcoString> {
         let search_path: Vec<&str> = search_path.iter().map(EcoString::as_str).collect();
-        // The first table on the path, else the first other relation, so the
-        // one lookup tells a view from a name that resolves to nothing.
+        // No relkind filter: a view, an index or a composite type earlier on
+        // the path is what origin resolves the name to.
         let sql = r"
             SELECT n.nspname, c.relkind IN ('r', 'p')
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relname = $1
             AND n.nspname = any($2)
-            ORDER BY c.relkind IN ('r', 'p') DESC, array_position($2::text[], n.nspname::text)
+            ORDER BY array_position($2::text[], n.nspname::text)
             LIMIT 1;
         ";
 

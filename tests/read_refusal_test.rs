@@ -7,6 +7,8 @@
 use std::io::Error;
 use std::time::Duration;
 
+use tokio_postgres::Client;
+
 use crate::util::{MetricsSnapshot, TestContext, metrics_delta, query_warm, result_rows};
 
 mod util;
@@ -194,5 +196,52 @@ async fn test_bare_name_refusal_is_scoped_to_its_search_path() -> Result<(), Err
     );
 
     query_warm(&mut ctx, sql).await?;
+    Ok(())
+}
+
+async fn client_rows(client: &Client, sql: &str) -> Result<Vec<Vec<Option<String>>>, Error> {
+    Ok(result_rows(
+        &client.simple_query(sql).await.map_err(Error::other)?,
+    ))
+}
+
+fn doc_row(id: u32, body: &str) -> Vec<Vec<Option<String>>> {
+    vec![vec![Some(id.to_string()), Some(body.to_owned())]]
+}
+
+/// A bare name is the first relation of that name on the path, as origin
+/// reads it: a view in an earlier schema is refused, not passed over for the
+/// table of the same name behind it.
+#[tokio::test]
+async fn test_view_earlier_on_the_path_shadows_a_table() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE public.shadowed_docs (id int primary key, body text)",
+        "INSERT INTO public.shadowed_docs VALUES (1, 'a'), (2, 'b')",
+        "CREATE VIEW app.shadowed_docs AS SELECT id, 'view'::text AS body FROM public.shadowed_docs",
+    ] {
+        ctx.origin_query(sql, &[]).await?;
+    }
+    ctx.cdc_apply_settle().await?;
+
+    let app = ctx.proxy_client_connect().await?;
+    app.simple_query("SET search_path = app, public")
+        .await
+        .map_err(Error::other)?;
+    let before = ctx.metrics().await?;
+    for _ in 0..2 {
+        for id in [1, 2] {
+            let sql = format!("SELECT id, body FROM shadowed_docs WHERE id = {id}");
+            assert_eq!(client_rows(&app, &sql).await?, doc_row(id, "view"));
+        }
+        ctx.cache_settle().await?;
+    }
+    let after = ctx.metrics_after_outcomes(&before, 4).await?;
+    let delta = metrics_delta(&before, &after);
+    assert_eq!(delta.queries_cache_hit, 0, "the view forwards");
+    assert_eq!(delta.cache_writer_resolves, 1, "refused once as a view");
+
+    query_warm(&mut ctx, "SELECT id, body FROM shadowed_docs WHERE id = 1").await?;
     Ok(())
 }
