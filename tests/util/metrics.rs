@@ -138,6 +138,9 @@ pub(crate) struct MetricsSnapshot {
     /// Registrations that bound their query in the Register command instead
     /// of reusing the Resolve command's binding.
     pub cache_writer_register_binds: u64,
+    /// Resolve commands the writer has handled: one per read whose session
+    /// key has no alias and whose tables carry no remembered refusal.
+    pub cache_writer_resolves: u64,
 }
 
 /// Fetch metrics via HTTP from the Prometheus endpoint.
@@ -180,6 +183,7 @@ macro_rules! samples {
 const SAMPLES: &[Sample] = samples! {
     "pgcache_queries_total" => queries_total,
     "pgcache_cache_writer_register_bind_seconds_count" => cache_writer_register_binds,
+    "pgcache_cache_writer_command_handle_seconds_count{cmd=\"resolve\"}" => cache_writer_resolves,
     "pgcache_queries_cacheable" => queries_cacheable,
     "pgcache_queries_uncacheable" => queries_uncacheable,
     "pgcache_queries_unsupported" => queries_unsupported,

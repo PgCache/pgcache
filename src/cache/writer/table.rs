@@ -5,7 +5,7 @@ use ecow::EcoString;
 use postgres_protocol::escape;
 use rootcause::Report;
 use tokio_postgres::Row;
-use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::types::Type;
 use tracing::{debug, error, info, instrument, warn};
 
 use super::cache_index::index_sql_retarget;
@@ -102,7 +102,7 @@ impl WriterCore {
     #[instrument(skip_all)]
     pub(super) async fn cache_table_create(
         &self,
-        schema: Option<&str>,
+        schema: &str,
         table: &str,
     ) -> CacheResult<TableMetadata> {
         let table = self.query_table_metadata(schema, table).await?;
@@ -113,22 +113,32 @@ impl WriterCore {
     #[instrument(skip_all)]
     pub(super) async fn query_table_metadata(
         &self,
-        schema: Option<&str>,
+        schema: &str,
         table: &str,
     ) -> CacheResult<TableMetadata> {
         let rows = self.query_table_columns_get(schema, table).await?;
         let Some(first) = rows.first() else {
             return Err(CacheError::UnknownTable {
                 oid: None,
-                name: None,
+                name: Some(table.to_owned()),
             }
             .into());
         };
         let relation_oid: Oid = first.get("relation_oid");
-        let schema: &str = match schema {
-            Some(schema) => schema,
-            None => first.get("table_schema"),
-        };
+        let is_table: bool = first.try_get("is_table").map_into_report::<CacheError>()?;
+        if !is_table {
+            return Err(CacheError::RelationNotTable { name: table.into() }.into());
+        }
+        let has_primary_key: bool = first
+            .try_get("has_primary_key")
+            .map_into_report::<CacheError>()?;
+        if !has_primary_key {
+            return Err(CacheError::PrimaryKeyMissing {
+                schema: schema.into(),
+                name: table.into(),
+            }
+            .into());
+        }
         let row_security: bool = first.get("row_security");
         if self.inheritance_children_exist(relation_oid).await? {
             return Err(CacheError::InheritanceParent {
@@ -385,20 +395,11 @@ impl WriterCore {
     #[instrument(skip_all)]
     pub(super) async fn query_table_columns_get(
         &self,
-        schema: Option<&str>,
+        schema: &str,
         table: &str,
     ) -> CacheResult<Vec<Row>> {
-        let scope = match schema {
-            Some(_) => TABLE_COLUMNS_NAMED_SCHEMA,
-            None => TABLE_COLUMNS_SEARCH_PATH,
-        };
-        let sql = format!("{TABLE_COLUMNS_SELECT}{scope}{TABLE_COLUMNS_TAIL}");
-        let params: Vec<&(dyn ToSql + Sync)> = match &schema {
-            Some(schema) => vec![&table, schema],
-            None => vec![&table],
-        };
         self.db_origin
-            .query(&sql, &params)
+            .query(TABLE_COLUMNS_SQL, &[&table, &schema])
             .await
             .map_into_report::<CacheError>()
     }
@@ -807,32 +808,39 @@ impl WriterCore {
         search_path: &[EcoString],
     ) -> CacheResult<EcoString> {
         let search_path: Vec<&str> = search_path.iter().map(EcoString::as_str).collect();
+        // The first table on the path, else the first other relation, so the
+        // one lookup tells a view from a name that resolves to nothing.
         let sql = r"
-            SELECT n.nspname
+            SELECT n.nspname, c.relkind IN ('r', 'p')
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relname = $1
-            AND c.relkind IN ('r', 'p')
             AND n.nspname = any($2)
-            ORDER BY array_position($2::text[], n.nspname::text)
+            ORDER BY c.relkind IN ('r', 'p') DESC, array_position($2::text[], n.nspname::text)
             LIMIT 1;
         ";
 
-        let rows = self
+        let row = self
             .db_origin
-            .query(sql, &[&table_name, &search_path])
+            .query_opt(sql, &[&table_name, &search_path])
             .await
             .map_into_report::<CacheError>()?;
-
-        rows.first()
-            .map(|row| EcoString::from(row.get::<_, &str>(0)))
-            .ok_or_else(|| {
-                CacheError::UnknownTable {
-                    oid: None,
-                    name: Some(table_name.to_owned()),
-                }
-                .into()
-            })
+        let Some(row) = row else {
+            return Err(CacheError::UnknownTable {
+                oid: None,
+                name: Some(table_name.to_owned()),
+            }
+            .into());
+        };
+        let is_table: bool = row.try_get(1).map_into_report::<CacheError>()?;
+        if !is_table {
+            return Err(CacheError::RelationNotTable {
+                name: table_name.into(),
+            }
+            .into());
+        }
+        let schema: &str = row.try_get(0).map_into_report::<CacheError>()?;
+        Ok(EcoString::from(schema))
     }
 
     #[instrument(skip_all)]
@@ -1111,19 +1119,20 @@ enum ReplicaIdentity {
     Nothing,
 }
 
-/// The column projection every table-metadata read starts from; a scope
-/// clause and [`TABLE_COLUMNS_TAIL`] complete it.
-const TABLE_COLUMNS_SELECT: &str = r"
+/// The live columns of the relation named `$1` in schema `$2`. It answers
+/// for any relation of the name, `is_table` and `has_primary_key` telling a
+/// refusal's reason from a missing name without a second lookup.
+const TABLE_COLUMNS_SQL: &str = r"
     SELECT
         c.oid AS relation_oid,
-        n.nspname AS table_schema,
-        c.relname AS table_name,
         a.attname AS column_name,
         RANK() OVER (order by a.attnum) AS position,
         a.atttypid AS type_oid,
         pg_catalog.format_type(a.atttypid, a.atttypmod) as type_name,
         a.atttypmod AS type_modifier,
-        a.attnum = any(pgc.conkey) as is_primary_key,
+        coalesce(a.attnum = any(pgc.conkey), false) AS is_primary_key,
+        c.relkind IN ('r', 'p') AS is_table,
+        pgc.oid IS NOT NULL AS has_primary_key,
         c.relrowsecurity AS row_security,
         co.collprovider::text AS collation_provider,
         co.collcollate AS collation_collate,
@@ -1134,15 +1143,18 @@ const TABLE_COLUMNS_SELECT: &str = r"
     JOIN pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_attribute a ON a.attrelid = c.oid
     JOIN pg_type t ON t.oid = a.atttypid
-    JOIN pg_constraint pgc ON pgc.conrelid = c.oid
+    LEFT JOIN pg_constraint pgc ON pgc.conrelid = c.oid AND pgc.contype = 'p'
     LEFT JOIN pg_collation co ON co.oid = a.attcollation AND a.attcollation <> 100
     LEFT JOIN pg_namespace con ON con.oid = co.collnamespace
     WHERE c.relname = $1
-    AND ";
+    AND n.nspname = $2
+    AND a.attnum > 0
+    AND NOT a.attisdropped
+    ORDER BY a.attnum";
 
 /// Each live column's declared collation, for a relation named by oid. The
 /// join leaves the `pg_collation` columns NULL for the database default
-/// (oid 100) and for a type without a collation, as [`TABLE_COLUMNS_SELECT`]
+/// (oid 100) and for a type without a collation, as [`TABLE_COLUMNS_SQL`]
 /// does.
 const RELATION_COLLATIONS_SQL: &str = r"
     SELECT
@@ -1166,27 +1178,6 @@ const COLLATION_PRESENT_SQL: &str = r"
     AND co.collencoding IN (
         -1, (SELECT encoding FROM pg_database WHERE datname = current_database())
     )";
-
-/// The table in the schema given as `$2`.
-const TABLE_COLUMNS_NAMED_SCHEMA: &str = "n.nspname = $2";
-
-/// The first table of that name along the session's search path.
-const TABLE_COLUMNS_SEARCH_PATH: &str = r"c.oid = (
-        SELECT c2.oid
-        FROM pg_class c2
-        JOIN pg_namespace n2 ON n2.oid = c2.relnamespace
-        WHERE c2.relname = $1
-        AND c2.relkind IN ('r', 'p')
-        AND n2.nspname = any(current_schemas(false))
-        ORDER BY array_position(current_schemas(false), n2.nspname)
-        LIMIT 1
-    )";
-
-const TABLE_COLUMNS_TAIL: &str = r"
-    AND a.attnum > 0
-    AND pgc.contype = 'p'
-    AND NOT a.attisdropped
-    ORDER BY a.attnum";
 
 /// A direction through `pg_inherits`.
 #[derive(Clone, Copy)]

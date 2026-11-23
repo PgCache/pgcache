@@ -57,6 +57,8 @@ mod query_cache;
 #[cfg(feature = "proxy")]
 pub(crate) mod reference_settings;
 #[cfg(feature = "proxy")]
+pub(crate) mod refusals;
+#[cfg(feature = "proxy")]
 mod reg_bucket;
 #[cfg(feature = "proxy")]
 mod reg_gate;
@@ -246,6 +248,19 @@ error_set! {
         },
         UnknownSchema,
         NoPrimaryKey,
+        /// The table has no primary key, so its rows have no identity to
+        /// cache or apply changes under (PGC-135).
+        #[display("table {schema}.{name} has no primary key")]
+        PrimaryKeyMissing {
+            schema: EcoString,
+            name: EcoString,
+        },
+        /// The name is a view, a materialized view, a foreign table or
+        /// another relation that is not a table.
+        #[display("relation {name} is not a table")]
+        RelationNotTable {
+            name: EcoString,
+        },
         /// The table has inheritance children: their rows are part of a
         /// read of it but stream under their own identity, and may repeat
         /// its primary key.

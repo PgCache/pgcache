@@ -202,9 +202,10 @@ fn command_histogram(cmd: &QueryCommand) -> &'static Histogram {
 /// Most registration failures are routing decisions (the query isn't
 /// cacheable and is forwarded to origin), not faults — log at debug so
 /// swallowed-error scanners don't treat an expected forward as a fault. A
-/// table with no primary key surfaces as `UnknownTable` (PGC-135, the
-/// documented "forwarded silently" path); a table with inheritance children
-/// as `InheritanceParent`; a table the table filter refuses as
+/// name that resolves to no table surfaces as `UnknownTable`; a table with
+/// no primary key as `PrimaryKeyMissing` (PGC-135, the documented "forwarded
+/// silently" path); a view or the like as `RelationNotTable`; a table with
+/// inheritance children as `InheritanceParent`; a table the table filter refuses as
 /// `TableNotAllowed` or `TableExcluded`;
 /// a partition whose replica identity lacks the
 /// table's key as `PartitionIdentity`; a column collation the cache
@@ -222,6 +223,8 @@ fn register_failure_log(key: impl std::fmt::Display, error: &CacheError) {
         CacheError::DecorrelateError(_)
             | CacheError::ResolveError(_)
             | CacheError::UnknownTable { .. }
+            | CacheError::PrimaryKeyMissing { .. }
+            | CacheError::RelationNotTable { .. }
             | CacheError::InheritanceParent { .. }
             | CacheError::TableNotAllowed { .. }
             | CacheError::TableExcluded { .. }

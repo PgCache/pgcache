@@ -16,6 +16,7 @@ use super::join_subsumers::JoinSubsumers;
 use super::population_pool::PopulationPool;
 use super::pressure::CpuPressureCell;
 use super::privileges::PrivilegeVerdicts;
+use super::refusals::ReadRefusals;
 use super::reg_gate::RegGate;
 use super::serve_pool_state::ServePool;
 use super::update_query::UpdateQueries;
@@ -513,6 +514,11 @@ pub struct CacheStateView {
     /// Looked up by the writer on dispatch's request, read by the hit path,
     /// flushed by the writer on every schema-change signal.
     pub privileges: PrivilegeVerdicts,
+    /// The tables whose reads the writer refused for a reason no literal
+    /// changes (ADR-074). Recorded by the writer where it refuses, read by
+    /// dispatch on an alias miss, cleared by the writer's schema-change,
+    /// policy and role handlers.
+    pub refusals: ReadRefusals,
     /// Set by the memory monitor when used memory crosses the registration
     /// budget high-water mark. While set, dispatch forwards brand-new,
     /// in-flight Loading and invalidated queries to origin instead of
@@ -638,6 +644,7 @@ impl CacheStateView {
             rls_relations: ArcSwap::from_pointee(RlsRelations::default()),
             memo: ResultMemo::new(dynamic),
             privileges: PrivilegeVerdicts::default(),
+            refusals: ReadRefusals::default(),
             latency_template,
         })
     }

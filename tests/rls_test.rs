@@ -317,6 +317,22 @@ fn assert_sqlstate(
     assert_eq!(err.code(), Some(state), "{what}: {err}");
 }
 
+/// The metrics once the writer has counted a Resolve command since `before`:
+/// it counts one after sending the reply the read waits on.
+async fn resolve_wait(
+    ctx: &mut TestContext,
+    before: &MetricsSnapshot,
+) -> Result<MetricsSnapshot, Error> {
+    for _ in 0..40 {
+        let after = ctx.metrics().await?;
+        if metrics_delta(before, &after).cache_writer_resolves >= 1 {
+            return Ok(after);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(Error::other("the writer never counted the resolve"))
+}
+
 /// The writer's role poll has seen a role catalog change since `before`.
 async fn role_change_wait(ctx: &mut TestContext, before: &MetricsSnapshot) -> Result<(), Error> {
     for _ in 0..100 {
@@ -858,6 +874,7 @@ async fn test_role_list_policy_applies_through_membership() -> Result<(), Error>
     assert_eq!(served, rows(&origin_member, TENANT_READ).await?);
 
     let (outsider, origin_outsider) = sessions_as(&ctx, "outsider", Some("1")).await?;
+    let unrefused = ctx.metrics().await?;
     let result = rls_forward_assert(&mut ctx, &outsider, TENANT_READ, |d| {
         d.queries_rls_forward_default_deny
     })
@@ -866,6 +883,19 @@ async fn test_role_list_policy_applies_through_membership() -> Result<(), Error>
         result_rows(&result.map_err(Error::other)?),
         Vec::<Vec<Option<String>>>::new()
     );
+    // The refusal is remembered for the role (ADR-074): its next read
+    // forwards for the same reason without a writer resolve.
+    let refused = resolve_wait(&mut ctx, &unrefused).await?;
+    let result = rls_forward_assert(&mut ctx, &outsider, TENANT_READ, |d| {
+        d.queries_rls_forward_default_deny
+    })
+    .await?;
+    assert_eq!(
+        result_rows(&result.map_err(Error::other)?),
+        Vec::<Vec<Option<String>>>::new()
+    );
+    let delta = metrics_delta(&refused, &ctx.metrics().await?);
+    assert_eq!(delta.cache_writer_resolves, 0, "forwarded on the refusal");
 
     let before = ctx.metrics().await?;
     ctx.origin_query("GRANT tenant_readers TO outsider", &[])
@@ -925,6 +955,65 @@ async fn test_uninlinable_policy_forwards() -> Result<(), Error> {
             vec![row("1", "a")]
         );
     }
+    Ok(())
+}
+
+/// An uninlinable policy's refusal is remembered for the role it applies to
+/// (ADR-074): the role's later reads forward without a writer resolve,
+/// whatever their literals, each still counted in `rls_skipped`. A role the
+/// policies exempt is cached all the same, and replacing the policy with one
+/// that inlines forgets the refusal.
+#[tokio::test]
+async fn test_uninlinable_policy_refusal_is_remembered_for_the_role() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    for sql in [
+        "CREATE TABLE fickle_docs (id int primary key, body text)",
+        "INSERT INTO fickle_docs VALUES (1, 'a'), (2, 'b')",
+        "CREATE ROLE gambler LOGIN",
+        "GRANT SELECT ON fickle_docs TO gambler",
+        "ALTER TABLE fickle_docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY fickle ON fickle_docs FOR SELECT USING (random() < 2)",
+    ] {
+        ctx.origin_query(sql, &[]).await?;
+    }
+    ctx.cdc_apply_settle().await?;
+    let (gambler, _) = sessions_as(&ctx, "gambler", None).await?;
+    let all = "SELECT id, body FROM fickle_docs ORDER BY id";
+
+    let before = ctx.metrics().await?;
+    for (sql, expected) in [
+        (
+            "SELECT id, body FROM fickle_docs WHERE id = 1",
+            vec![row("1", "a")],
+        ),
+        (
+            "SELECT id, body FROM fickle_docs WHERE id = 2",
+            vec![row("2", "b")],
+        ),
+        (all, vec![row("1", "a"), row("2", "b")]),
+    ] {
+        let result = rls_forward_assert(&mut ctx, &gambler, sql, |d| d.queries_rls_skipped).await?;
+        assert_eq!(result_rows(&result.map_err(Error::other)?), expected);
+    }
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(
+        delta.cache_writer_resolves, 1,
+        "only the first read reaches the writer"
+    );
+
+    let superuser = ctx.proxy_client_connect().await?;
+    let served = register(&mut ctx, &superuser, all).await?;
+    assert_eq!(served, vec![row("1", "a"), row("2", "b")]);
+
+    for sql in [
+        "DROP POLICY fickle ON fickle_docs",
+        "CREATE POLICY fickle ON fickle_docs FOR SELECT USING (id < 2)",
+    ] {
+        ctx.origin_query(sql, &[]).await?;
+    }
+    ctx.cdc_apply_settle().await?;
+    let served = register(&mut ctx, &gambler, all).await?;
+    assert_eq!(served, vec![row("1", "a")]);
     Ok(())
 }
 

@@ -63,6 +63,7 @@ Conventions: files are `ADR-XXX-brief-title.md` with the next sequential number;
 - [ADR-060](ADR-060-limit-capped-population.md) — LIMIT-capped population: the cache holds a superset of a capped query's top N; root-only, ordered capped read; CDC keeps the superset
 - [ADR-061](ADR-061-hit-path-privilege-verdicts.md) — Hit-path privilege verdicts: per-(role, object) read privileges asked of origin by role name, cached in the state view, gated at the hit and the coalesce drain, flushed by every DDL signal *(amended: role changes observed by a catalog poll)*
 - [ADR-062](ADR-062-rls-policy-inlining.md) — Row-level security by policy inlining: the writer ANDs the role's applicable policies onto the bound query at resolution; the proxy keys the read on role, `row_security` and the custom settings the policies read *(amended by ADR-066: terms in a client's own query)*
+- [ADR-074](ADR-074-remembered-read-refusals.md) — Remembered read refusals: a table that cannot be cached, or a role's uninlinable policy on one, is stored under the name the read wrote, its search_path and the role; dispatch forwards on it without a writer resolve; only refusals are stored, and DDL, policy and role signals forget them *(extends ADR-006, ADR-062)*
 
 ## CDC & cache consistency
 - [ADR-018](ADR-018-dynamic-publication-management.md) — Dynamic publication management (filter CDC at source via ALTER PUBLICATION)

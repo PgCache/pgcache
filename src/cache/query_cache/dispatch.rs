@@ -23,6 +23,7 @@ use crate::cache::mv_shape::ShapeGate;
 use crate::cache::privileges::PrivilegeCheck;
 use crate::cache::query::{CacheableQuery, RowLimit};
 use crate::cache::reference_settings;
+use crate::cache::refusals::Refusal;
 use crate::cache::reg_bucket::RegRateBucket;
 use crate::cache::reply::ReplySender;
 use crate::cache::serve_decision::{DecisionInput, EntrySnapshot, ServeDecision, serve_decide};
@@ -418,12 +419,27 @@ impl CacheDispatch {
         }
     }
 
+    /// A refusal the writer remembered for a table this read names
+    /// (ADR-074): the read forwards without asking the writer again.
+    fn read_refusal(&self, msg: &QueryRequest) -> Option<Refusal> {
+        let role = msg
+            .keying
+            .rls
+            .as_ref()
+            .and_then(|rls| rls.current_user.as_deref());
+        self.state_view.refusals.find(
+            msg.query.tree().table_names(),
+            &msg.keying.search_path,
+            role,
+        )
+    }
+
     /// The identity of an admissible request, with the session key it was
     /// found under: through the alias map, or — once per (query, keying
     /// settings) pair — by asking the writer to resolve the query. `None`
-    /// forwards: a table the table filter refuses, a brand-new pair under
-    /// throttle (before resolving, as a brand-new entry would), or a query
-    /// that does not resolve.
+    /// forwards: a table the table filter refuses, a table the writer
+    /// refused before, a brand-new pair under throttle (before resolving,
+    /// as a brand-new entry would), or a query that does not resolve.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     async fn identity_resolve(
         &self,
@@ -453,6 +469,11 @@ impl CacheDispatch {
             .unwrap_or_else(|| msg.query.session_key(&msg.keying));
         if let Some(fingerprint) = self.fingerprint_for_key(session_key) {
             return Some((session_key, fingerprint));
+        }
+        if let Some(refusal) = self.read_refusal(msg) {
+            trace!("session key {session_key} names a refused table: {refusal:?}");
+            refusal.forward_count();
+            return None;
         }
         if self.state_view.throttled() {
             crate::metrics::handles()

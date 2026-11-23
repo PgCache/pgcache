@@ -653,6 +653,9 @@ impl WriterCdc {
         core: &mut WriterCore,
         change: SchemaChange,
     ) -> CacheResult<()> {
+        // Any DDL may give a refused table what it lacked, or make its name
+        // resolve to another relation.
+        core.state_view.refusals.schema_changed();
         // Any DDL may change who reads what: an owner or schema change as
         // much as a GRANT, and tags are not worth enumerating (PGC-463).
         if change.privileges_changed {

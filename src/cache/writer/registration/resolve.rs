@@ -19,6 +19,7 @@ use crate::cache::admission::{
 use crate::cache::messages::RegisterRequest;
 use crate::cache::mv::{query_has_join, query_has_window};
 use crate::cache::query::{CacheabilityError, CacheableQuery, query_tree_has_stable_call};
+use crate::cache::refusals::TableRefusal;
 use crate::cache::types::{AliasResolution, ReadFacts, SharedQueryShape, SharedResolvedQuery};
 use crate::cache::update_query::{UpdateQueries, UpdateQuery};
 use crate::cache::writer::core::WriterCore;
@@ -64,31 +65,70 @@ fn table_filter_refuse(core: &WriterCore, schema: &str, name: &str) -> CacheResu
     }
 }
 
-/// Ensure all tables referenced in the query exist in the cache.
-/// Resolves schemas and creates cache tables as needed; a table the table
-/// filter refuses fails the query before it gets one.
-async fn cache_tables_ensure(
+/// Ensure one table a tree names exists in the cache: its schema resolved
+/// on the path and its cache table created when new. A table the table
+/// filter refuses fails before it gets one.
+async fn cache_table_ensure(
+    core: &mut WriterCore,
+    schema: Option<&str>,
+    table_name: &str,
+    search_path: &Arc<[EcoString]>,
+) -> CacheResult<()> {
+    let schema = table_schema_resolve(core, schema, table_name, search_path).await?;
+    table_filter_refuse(core, &schema, table_name)?;
+    if !core
+        .cache
+        .tables
+        .contains_key2(&(schema.as_str(), table_name))
+    {
+        let table = core.cache_table_create(&schema, table_name).await?;
+        core.cache.tables.insert_overwrite(table.into());
+        core.write_targets_publish();
+    }
+    Ok(())
+}
+
+fn tree_table_names(tree: &QueryTree) -> Vec<(Option<EcoString>, EcoString)> {
+    tree.table_names()
+        .map(|(schema, name)| (schema.map(EcoString::from), EcoString::from(name)))
+        .collect()
+}
+
+/// Ensure the tables the read itself names exist in the cache. One that
+/// cannot be cached is remembered under the name the read wrote, so
+/// dispatch forwards the next read naming it without asking (ADR-074).
+async fn query_tables_ensure(
     core: &mut WriterCore,
     base_query: &QueryTree,
     search_path: &Arc<[EcoString]>,
 ) -> CacheResult<()> {
-    let tables: Vec<(Option<EcoString>, EcoString)> = base_query
-        .table_names()
-        .map(|(schema, name)| (schema.map(EcoString::from), EcoString::from(name)))
-        .collect();
-    for (schema, table_name) in &tables {
-        let table_name = table_name.as_str();
-        let schema = table_schema_resolve(core, schema.as_deref(), table_name, search_path).await?;
-        table_filter_refuse(core, &schema, table_name)?;
-        if !core
-            .cache
-            .tables
-            .contains_key2(&(schema.as_str(), table_name))
-        {
-            let table = core.cache_table_create(Some(&schema), table_name).await?;
-            core.cache.tables.insert_overwrite(table.into());
-            core.write_targets_publish();
+    for (schema, table_name) in &tree_table_names(base_query) {
+        let ensured = cache_table_ensure(core, schema.as_deref(), table_name, search_path).await;
+        if let Err(e) = ensured {
+            if let Some(refusal) = TableRefusal::of(e.current_context()) {
+                core.state_view.refusals.table_record(
+                    search_path,
+                    schema.as_deref(),
+                    table_name,
+                    refusal,
+                );
+            }
+            return Err(e);
         }
+    }
+    Ok(())
+}
+
+/// Ensure the tables an inlined policy reads exist in the cache. Nothing is
+/// remembered for one that cannot be: the read names the secured table, not
+/// these.
+async fn policy_tables_ensure(
+    core: &mut WriterCore,
+    inlined: &QueryTree,
+    search_path: &Arc<[EcoString]>,
+) -> CacheResult<()> {
+    for (schema, table_name) in &tree_table_names(inlined) {
+        cache_table_ensure(core, schema.as_deref(), table_name, search_path).await?;
     }
     Ok(())
 }
@@ -263,7 +303,7 @@ async fn query_bind_canonical(
         &substituted
     };
     let (base_query, user_max_limit) = base_query_prepare(query);
-    cache_tables_ensure(core, &base_query, &keying.search_path).await?;
+    query_tables_ensure(core, &base_query, &keying.search_path).await?;
     let path = search_path(keying);
     let mut resolution =
         query_resolve_canonical(base_query, &core.cache.tables, &path, &keying.literals)
@@ -273,7 +313,7 @@ async fn query_bind_canonical(
     // read's role (PGC-113); the inlined form is the one the query is
     // registered and keyed under, and it may name tables of its own.
     if let Some(inlined) = core.rls_inline(&resolution.bound, keying).await? {
-        cache_tables_ensure(core, &inlined.tree, &keying.search_path).await?;
+        policy_tables_ensure(core, &inlined.tree, &keying.search_path).await?;
         let path = search_path(keying);
         resolution =
             query_resolve_canonical(inlined.tree, &core.cache.tables, &path, &keying.literals)

@@ -19,6 +19,7 @@ use tracing::{debug, info, warn};
 
 use super::core::WriterCore;
 use crate::cache::query::CacheableQuery;
+use crate::cache::refusals::RlsRefusal;
 use crate::cache::types::{RlsPolicyTerms, RlsRelationTerms, RlsRelations};
 use crate::cache::{CacheError, CacheResult, MapIntoReport, Report, ReportExt};
 use crate::catalog::{Catalog, is_sql_form};
@@ -253,7 +254,7 @@ impl WriterCore {
         // An unsecured table's ALTER changes nothing an alias depends on.
         if was_secured || secured {
             self.rls_relations_publish();
-            self.rls_aliases_clear();
+            self.rls_outcomes_forget();
         }
         Ok(())
     }
@@ -280,7 +281,7 @@ impl WriterCore {
             }
         }
         self.rls_relations_publish();
-        self.rls_aliases_clear();
+        self.rls_outcomes_forget();
     }
 
     /// The relation a policy signal names, from origin's catalog: the one
@@ -304,11 +305,36 @@ impl WriterCore {
             .transpose()
     }
 
-    /// Forget every alias keyed with an RLS context (PGC-113): the next read
-    /// under each resolves again, onto the same fingerprint when nothing
-    /// changed for it.
-    pub(super) fn rls_aliases_clear(&self) {
+    /// Forget what resolving a read under an RLS context left behind: every
+    /// alias keyed with one (PGC-113) and every refusal recorded for a role
+    /// (ADR-074). The next read under each resolves again, onto the same
+    /// fingerprint or refusal when nothing changed for it.
+    pub(super) fn rls_outcomes_forget(&self) {
         self.state_view.aliases.retain(|_, alias| !alias.rls);
+        self.state_view.refusals.policies_changed();
+    }
+
+    /// Remember that `role`'s reads of the secured table at `reference` are
+    /// refused, under the name the read wrote it by.
+    fn rls_refusal_record(
+        &self,
+        bound: &ResolvedQuery,
+        reference: NodeId,
+        keying: &KeyingSettings,
+        role: &str,
+        refusal: RlsRefusal,
+    ) {
+        let NodeKind::Table { schema, name, .. } = &bound.tree().node(reference).kind else {
+            debug_assert!(false, "a secured reference is a table node");
+            return;
+        };
+        self.state_view.refusals.role_record(
+            &keying.search_path,
+            (!schema.is_empty()).then_some(schema.as_str()),
+            name,
+            role,
+            refusal,
+        );
     }
 
     fn rls_relations_publish(&self) {
@@ -463,7 +489,7 @@ impl WriterCore {
                 continue;
             }
             let metadata = self
-                .query_table_metadata(Some(table_schema), table_name)
+                .query_table_metadata(table_schema, table_name)
                 .await
                 .map_err(|e| EcoString::from(error_chain_format(e.current_context())))?;
             // Origin applies another secured table's own policies to the
@@ -663,6 +689,16 @@ impl WriterCore {
             return Ok(None);
         }
         if !self.rls.population_bypasses {
+            let role = keying
+                .rls
+                .as_ref()
+                .and_then(|rls| rls.current_user.as_ref());
+            if let Some(role) = role {
+                for (reference, _) in &secured {
+                    let refusal = RlsRefusal::RoleCannotBypass;
+                    self.rls_refusal_record(bound, *reference, keying, role, refusal);
+                }
+            }
             return Err(rls_refusal(CacheError::RlsRoleCannotBypass));
         }
         for (_, relation_oid) in &secured {
@@ -722,30 +758,41 @@ impl WriterCore {
                 if !applicable.iter().any(|applies| applies.name == policy.name) {
                     continue;
                 }
-                let parsed = policy.qual.as_ref().map_err(|reason| {
-                    rls_refusal(CacheError::RlsUninlinable {
-                        policy: policy.name.clone(),
-                        reason: reason.clone(),
-                    })
-                })?;
+                let parsed = match &policy.qual {
+                    Ok(parsed) => parsed,
+                    Err(reason) => {
+                        let refusal = RlsRefusal::Uninlinable;
+                        self.rls_refusal_record(bound, *reference, keying, role, refusal);
+                        return Err(rls_refusal(CacheError::RlsUninlinable {
+                            policy: policy.name.clone(),
+                            reason: reason.clone(),
+                        }));
+                    }
+                };
                 let Some(fold) = folds.policies.iter().find(|fold| fold.name == policy.name) else {
                     return Err(rls_refusal(CacheError::RlsNoContext));
                 };
                 let inlined = policy_inline(parsed, &fold.values, policy.permissive)
                     .map_err(|e| rls_refusal(fold_error(e)))?;
                 calls.extend(parsed.inlined_calls.iter().cloned());
-                CacheableQuery::cacheable(&inlined.tree, &**self.function_catalog.load()).map_err(
-                    |e| {
-                        rls_refusal(CacheError::RlsUninlinable {
-                            policy: policy.name.clone(),
-                            reason: EcoString::from(e.to_string()),
-                        })
-                    },
-                )?;
+                // The verdict is on the policy's functions and structure, the
+                // same whatever values the session folded in.
+                if let Err(e) =
+                    CacheableQuery::cacheable(&inlined.tree, &**self.function_catalog.load())
+                {
+                    let refusal = RlsRefusal::Uninlinable;
+                    self.rls_refusal_record(bound, *reference, keying, role, refusal);
+                    return Err(rls_refusal(CacheError::RlsUninlinable {
+                        policy: policy.name.clone(),
+                        reason: EcoString::from(e.to_string()),
+                    }));
+                }
                 policies.push(inlined);
             }
             let qualifier = reference_qualifier(bound.tree(), *reference);
             let Some(predicate) = ReferencePredicate::new(qualifier, policies) else {
+                let refusal = RlsRefusal::DefaultDeny;
+                self.rls_refusal_record(bound, *reference, keying, role, refusal);
                 return Err(rls_refusal(CacheError::RlsDefaultDeny));
             };
             predicates.insert(*reference, predicate);
