@@ -411,6 +411,58 @@ async fn test_rename_of_cached_table_survives_publication_drain() -> Result<(), 
     Ok(())
 }
 
+/// A table already in the publication when its first query registers
+/// (added by hand or by another tool) is cached like any other, alone and
+/// next to a table still to be published. The add pgcache issues itself
+/// used to fail on the member, at every registration that touched it
+/// (PGC-655).
+#[tokio::test]
+async fn test_table_already_in_publication_is_cached() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+
+    for table in ["published_a", "published_b", "unpublished_c"] {
+        ctx.query(
+            &format!("create table {table} (id integer primary key, val text)"),
+            &[],
+        )
+        .await?;
+        ctx.query(
+            &format!("insert into {table} (id, val) values (1, 'one')"),
+            &[],
+        )
+        .await?;
+    }
+    let publication: String = ctx
+        .origin
+        .query_one("select pubname from pg_publication", &[])
+        .await
+        .map_err(Error::other)?
+        .get(0);
+    ctx.origin
+        .batch_execute(&format!(
+            "alter publication {publication} add table published_a, published_b"
+        ))
+        .await
+        .map_err(Error::other)?;
+    ctx.cdc_apply_settle().await?;
+
+    assert_repopulated(
+        &mut ctx,
+        "select id, val from published_a where id = 1",
+        &["1"],
+    )
+    .await?;
+    assert_repopulated(
+        &mut ctx,
+        "select b.id, c.val from published_b b join unpublished_c c on c.id = b.id \
+         where b.id = 1",
+        &["1"],
+    )
+    .await?;
+
+    Ok(())
+}
+
 /// `ALTER SCHEMA ... RENAME` moves every table in it under a new name with
 /// no table object reported: the cached ones are evicted, a read under the
 /// old name fails as it does on origin, and one under the new name
