@@ -123,7 +123,7 @@ pub(crate) mod fault {
 
     fn budget_consume(budget: &AtomicU64) -> bool {
         budget
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n > 0).then(|| n - 1)
             })
             .is_ok()

@@ -77,7 +77,7 @@ impl ServePool {
         // Saturating: a stray extra loss signal must never wrap the gauge.
         let _ = self
             .live
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(n))
             });
     }

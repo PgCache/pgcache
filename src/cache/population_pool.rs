@@ -187,7 +187,7 @@ impl PopulationPool {
     pub fn pending_connect_done(&self) {
         let _ = self
             .pending_connects
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(1))
             });
     }
