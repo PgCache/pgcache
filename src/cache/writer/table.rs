@@ -781,7 +781,7 @@ impl WriterCore {
     /// The schema an unqualified table name resolves to under `search_path`:
     /// that of the first relation of that name on the path, which is the one
     /// origin reads, when it is a table. Memoized per (path, name) in
-    /// `schema_resolutions`.
+    /// `schema_resolutions` until origin's next DDL.
     #[instrument(skip_all)]
     pub(super) async fn schema_for_table_find(
         &mut self,

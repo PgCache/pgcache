@@ -366,6 +366,11 @@ error_set! {
         FunctionInlinedElsewhere {
             function: EcoString,
         },
+        /// The query binds to another fingerprint than the one its session
+        /// key's alias named: a schema change moved one of its names after
+        /// dispatch read the alias. The read forwards and resolves afresh.
+        #[display("the query no longer binds to the fingerprint its alias named")]
+        AliasStale,
     }
 
     QueryResolutionError := {

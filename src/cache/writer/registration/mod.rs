@@ -214,7 +214,8 @@ fn command_histogram(cmd: &QueryCommand) -> &'static Histogram {
 /// `ResolveError`; a correlated subquery that can't be decorrelated as a
 /// `DecorrelateError`; a table with row-level security enabled as
 /// an RLS refusal (PGC-113); a call of a function the cache PG lacks as a
-/// function refusal (PGC-578). A forwarded query still returns the correct result; a
+/// function refusal (PGC-578); a registration whose alias a schema change
+/// outdated as `AliasStale`. A forwarded query still returns the correct result; a
 /// wrong cached result is caught by the result-diff path, and "should have
 /// cached" by routing assertions — neither relies on this error log.
 fn register_failure_log(key: impl std::fmt::Display, error: &CacheError) {
@@ -243,6 +244,7 @@ fn register_failure_log(key: impl std::fmt::Display, error: &CacheError) {
             | CacheError::FunctionNotImmutable { .. }
             | CacheError::CanonicalUncacheable { .. }
             | CacheError::SessionTermValues { .. }
+            | CacheError::AliasStale
     ) {
         debug!(
             "query {key} forwarded (not cacheable): {}",

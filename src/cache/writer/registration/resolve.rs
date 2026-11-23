@@ -492,13 +492,12 @@ impl WriterRegistration {
                 }
             }
         };
-        // The identity dispatch resolved this pair to must be the one this
-        // resolution produces.
-        debug_assert_eq!(
-            bound.fingerprint(),
-            request.fingerprint,
-            "registration resolved to a different fingerprint than the alias"
-        );
+        // A schema change since dispatch read the alias can bind a name to
+        // another relation: registering that under the alias's fingerprint
+        // would key one query's rows by another's identity.
+        if bound.fingerprint() != request.fingerprint {
+            return Err(CacheError::AliasStale.into());
+        }
         let bound = query_pushdown(bound);
 
         bound

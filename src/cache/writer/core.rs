@@ -247,6 +247,7 @@ pub(super) struct WriterCore {
     /// (path, name) pair so later registrations under the same path skip the
     /// catalog round trip. Never consults cache tables: a cache table in a
     /// later schema says nothing about an earlier schema on the path.
+    /// Cleared on every DDL signal, which may move a name to another schema.
     pub(super) schema_resolutions: HashMap<Arc<[EcoString]>, HashMap<EcoString, EcoString>>,
     /// Count of alias sweeps so far; stamps each alias at insertion so a sweep
     /// can tell an alias inserted since the previous sweep from a stale one.
@@ -853,8 +854,8 @@ impl WriterCore {
 impl WriterCore {
     /// A function was created, replaced, altered or dropped on origin: read
     /// the catalog afresh and publish it, and forget what the cache database
-    /// was found to hold and which fingerprint each session key resolved to,
-    /// since both were decided against the old catalog (PGC-578).
+    /// was found to hold, which was decided against the old catalog
+    /// (PGC-578). The DDL signal that leads here has cleared the aliases.
     pub(super) async fn function_catalog_reload(&mut self) -> CacheResult<()> {
         let fresh = FunctionCatalog::load(&self.db_origin)
             .await
@@ -886,7 +887,6 @@ impl WriterCore {
             self.function_catalog.store(Arc::new(fresh));
         }
         self.function_presence.clear();
-        self.state_view.aliases.clear();
         if changed {
             self.rls_policies_reparse().await;
         }

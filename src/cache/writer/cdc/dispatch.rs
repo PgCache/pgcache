@@ -654,8 +654,10 @@ impl WriterCdc {
         change: SchemaChange,
     ) -> CacheResult<()> {
         // Any DDL may give a refused table what it lacked, or make its name
-        // resolve to another relation.
+        // resolve to another relation: every session key resolves afresh.
         core.state_view.refusals.schema_changed();
+        core.schema_resolutions.clear();
+        core.state_view.aliases.clear();
         // Any DDL may change who reads what: an owner or schema change as
         // much as a GRANT, and tags are not worth enumerating (PGC-463).
         if change.privileges_changed {
@@ -771,8 +773,8 @@ impl WriterCdc {
         // A function's body or definition changed (PGC-578): the entries
         // computed by the old one go, then the catalog is read afresh so
         // the next registration and the proxy judge by the new one. A
-        // created function has an oid no entry recorded; the reload's alias
-        // clear covers it, since every session then resolves afresh and one
+        // created function has an oid no entry recorded; the alias clear
+        // above covers it, since every session then resolves afresh and one
         // whose path now reaches it is refused at resolution. A relocation
         // names no function; the reload finds the identities that changed.
         if !change.functions_changed.is_empty() || change.functions_relocated {

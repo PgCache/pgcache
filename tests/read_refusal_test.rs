@@ -245,3 +245,96 @@ async fn test_view_earlier_on_the_path_shadows_a_table() -> Result<(), Error> {
     query_warm(&mut ctx, "SELECT id, body FROM shadowed_docs WHERE id = 1").await?;
     Ok(())
 }
+
+/// A view created earlier on the path takes the name over from a table
+/// already cached under it: the DDL forgets which schema the name resolved
+/// to and which query each read resolved to, so the read cached before it
+/// and a read not seen before both answer from the view.
+#[tokio::test]
+async fn test_view_created_earlier_on_the_path_takes_the_name_over() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE public.taken_docs (id int primary key, body text)",
+        "INSERT INTO public.taken_docs VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+    ] {
+        ctx.origin_query(sql, &[]).await?;
+    }
+    ctx.cdc_apply_settle().await?;
+
+    let app = ctx.proxy_client_connect().await?;
+    app.simple_query("SET search_path = app, public")
+        .await
+        .map_err(Error::other)?;
+    let first = "SELECT id, body FROM taken_docs WHERE id = 1";
+    let before = ctx.metrics().await?;
+    assert_eq!(client_rows(&app, first).await?, doc_row(1, "a"));
+    ctx.cache_settle().await?;
+    assert_eq!(client_rows(&app, first).await?, doc_row(1, "a"));
+    let warmed = ctx.metrics_after_outcomes(&before, 2).await?;
+    assert_eq!(
+        metrics_delta(&before, &warmed).queries_cache_hit,
+        1,
+        "the table is cached under the bare name"
+    );
+
+    ctx.origin_query(
+        "CREATE VIEW app.taken_docs AS SELECT id, 'view'::text AS body FROM public.taken_docs",
+        &[],
+    )
+    .await?;
+    ctx.cdc_apply_settle().await?;
+
+    assert_eq!(client_rows(&app, first).await?, doc_row(1, "view"));
+    ctx.cache_settle().await?;
+    let second = "SELECT id, body FROM taken_docs WHERE id = 2";
+    assert_eq!(client_rows(&app, second).await?, doc_row(2, "view"));
+    assert_eq!(client_rows(&app, first).await?, doc_row(1, "view"));
+    let after = ctx.metrics_after_outcomes(&warmed, 3).await?;
+    let delta = metrics_delta(&warmed, &after);
+    assert_eq!(delta.queries_cache_hit, 0, "the view forwards");
+    assert_eq!(delta.cache_writer_resolves, 1, "refused once as a view");
+    Ok(())
+}
+
+/// Dropping the table a bare name resolved to moves the name to the table
+/// of that name later on the path.
+#[tokio::test]
+async fn test_dropped_table_gives_the_name_to_the_table_behind_it() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    for sql in [
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.moved_docs (id int primary key, body text)",
+        "INSERT INTO app.moved_docs VALUES (1, 'app')",
+        "CREATE TABLE public.moved_docs (id int primary key, body text)",
+        "INSERT INTO public.moved_docs VALUES (1, 'public')",
+    ] {
+        ctx.origin_query(sql, &[]).await?;
+    }
+    ctx.cdc_apply_settle().await?;
+
+    let app = ctx.proxy_client_connect().await?;
+    app.simple_query("SET search_path = app, public")
+        .await
+        .map_err(Error::other)?;
+    let sql = "SELECT id, body FROM moved_docs WHERE id = 1";
+    let before = ctx.metrics().await?;
+    assert_eq!(client_rows(&app, sql).await?, doc_row(1, "app"));
+    ctx.cache_settle().await?;
+    assert_eq!(client_rows(&app, sql).await?, doc_row(1, "app"));
+    let warmed = ctx.metrics_after_outcomes(&before, 2).await?;
+    assert_eq!(metrics_delta(&before, &warmed).queries_cache_hit, 1);
+
+    ctx.origin_query("DROP TABLE app.moved_docs", &[]).await?;
+    ctx.cdc_apply_settle().await?;
+    assert_eq!(client_rows(&app, sql).await?, doc_row(1, "public"));
+    ctx.cache_settle().await?;
+    assert_eq!(client_rows(&app, sql).await?, doc_row(1, "public"));
+    let after = ctx.metrics_after_outcomes(&warmed, 2).await?;
+    assert_eq!(
+        metrics_delta(&warmed, &after).queries_cache_hit,
+        1,
+        "the table behind is cached under the bare name"
+    );
+    Ok(())
+}
