@@ -6,6 +6,7 @@ mod placeholder;
 mod replace;
 mod row_count;
 mod text;
+mod text_array;
 #[cfg(feature = "proxy")]
 mod write_parameterize;
 

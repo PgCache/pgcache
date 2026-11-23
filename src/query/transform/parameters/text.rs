@@ -4,51 +4,39 @@
 //! cast here, around the client's text: the declared type is part of the
 //! query (PGC-660).
 
-use postgres_types::Type as PgType;
+use postgres_types::{Kind, Type as PgType};
 use rootcause::Report;
 
 use super::binary::{cast_literal, float4_literal, float8_literal};
+use super::text_array::text_array_to_literal;
 use crate::oid::TypeOid;
 use crate::query::ast::LiteralValue;
 use crate::query::cast::bool_literal_parse;
 use crate::query::transform::{AstTransformError, AstTransformResult};
 
-pub(super) fn text_parameter_to_literal(
-    bytes: &[u8],
-    oid: TypeOid,
-) -> AstTransformResult<LiteralValue> {
-    let s = std::str::from_utf8(bytes).map_err(|_| Report::from(AstTransformError::InvalidUtf8))?;
+/// How the text of a declared scalar type becomes a literal.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum TextForm {
+    Bool,
+    Integer,
+    Float4,
+    Float8,
+    /// The client's text under a cast to the type.
+    Cast,
+    /// An untyped string, as from the binary decoder: it takes its type from
+    /// what it meets.
+    Untyped,
+}
 
-    let pg_type = oid.pg_type();
-
-    match pg_type {
-        Some(PgType::BOOL) => bool_literal_parse(s)
-            .map(LiteralValue::Boolean)
-            .ok_or_else(|| {
-                Report::from(AstTransformError::InvalidParameterValue {
-                    message: format!("invalid boolean '{s}'"),
-                })
-            }),
-        Some(PgType::INT2 | PgType::INT4 | PgType::INT8) => {
-            let value = s.parse::<i64>().map_err(|e| {
-                Report::from(AstTransformError::InvalidParameterValue {
-                    message: format!("invalid integer '{s}': {e}"),
-                })
-            })?;
-            Ok(LiteralValue::Integer(value))
-        }
-        Some(PgType::FLOAT4) => {
-            let value = s.parse::<f32>().map_err(|e| float_invalid(s, e))?;
-            float_range_check(s, f64::from(value))?;
-            Ok(float4_literal(value))
-        }
-        Some(PgType::FLOAT8) => {
-            let value = s.parse::<f64>().map_err(|e| float_invalid(s, e))?;
-            float_range_check(s, value)?;
-            Ok(float8_literal(value))
-        }
-        Some(
-            ty @ (PgType::NUMERIC
+impl TextForm {
+    /// `None` for a type neither decoder has a form for.
+    pub(super) fn of_type(ty: &PgType) -> Option<Self> {
+        Some(match *ty {
+            PgType::BOOL => Self::Bool,
+            PgType::INT2 | PgType::INT4 | PgType::INT8 => Self::Integer,
+            PgType::FLOAT4 => Self::Float4,
+            PgType::FLOAT8 => Self::Float8,
+            PgType::NUMERIC
             | PgType::DATE
             | PgType::TIME
             | PgType::TIMETZ
@@ -61,13 +49,66 @@ pub(super) fn text_parameter_to_literal(
             | PgType::INET
             | PgType::CIDR
             | PgType::MACADDR
-            | PgType::MACADDR8),
-        ) => Ok(cast_literal(s, &ty)),
-        // The text family, `uuid` and anything undeclared are untyped
-        // strings, as from the binary decoder: they take their type from
-        // what they meet.
-        _ => Ok(LiteralValue::String(s.into())),
+            | PgType::MACADDR8 => Self::Cast,
+            PgType::TEXT
+            | PgType::VARCHAR
+            | PgType::BPCHAR
+            | PgType::NAME
+            | PgType::CHAR
+            | PgType::UNKNOWN
+            | PgType::UUID => Self::Untyped,
+            _ => return None,
+        })
     }
+
+    pub(super) fn literal(self, s: &str, ty: &PgType) -> AstTransformResult<LiteralValue> {
+        match self {
+            Self::Bool => bool_literal_parse(s)
+                .map(LiteralValue::Boolean)
+                .ok_or_else(|| {
+                    Report::from(AstTransformError::InvalidParameterValue {
+                        message: format!("invalid boolean '{s}'"),
+                    })
+                }),
+            Self::Integer => {
+                let value = s.parse::<i64>().map_err(|e| {
+                    Report::from(AstTransformError::InvalidParameterValue {
+                        message: format!("invalid integer '{s}': {e}"),
+                    })
+                })?;
+                Ok(LiteralValue::Integer(value))
+            }
+            Self::Float4 => {
+                let value = s.parse::<f32>().map_err(|e| float_invalid(s, e))?;
+                float_range_check(s, f64::from(value))?;
+                Ok(float4_literal(value))
+            }
+            Self::Float8 => {
+                let value = s.parse::<f64>().map_err(|e| float_invalid(s, e))?;
+                float_range_check(s, value)?;
+                Ok(float8_literal(value))
+            }
+            Self::Cast => Ok(cast_literal(s, ty)),
+            Self::Untyped => Ok(LiteralValue::String(s.into())),
+        }
+    }
+}
+
+pub(super) fn text_parameter_to_literal(
+    bytes: &[u8],
+    oid: TypeOid,
+) -> AstTransformResult<LiteralValue> {
+    let s = std::str::from_utf8(bytes).map_err(|_| Report::from(AstTransformError::InvalidUtf8))?;
+
+    // Anything undeclared, or of a type with no form, is an untyped string.
+    let untyped = || Ok(LiteralValue::String(s.into()));
+    let Some(ty) = oid.pg_type() else {
+        return untyped();
+    };
+    if let Kind::Array(element) = ty.kind() {
+        return text_array_to_literal(s, element);
+    }
+    TextForm::of_type(&ty).map_or_else(untyped, |form| form.literal(s, &ty))
 }
 
 fn float_invalid(text: &str, error: impl std::fmt::Display) -> Report<AstTransformError> {

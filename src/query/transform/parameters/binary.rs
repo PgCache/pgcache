@@ -377,9 +377,20 @@ fn binary_array_to_literal(bytes: &[u8], oid: TypeOid) -> AstTransformResult<Lit
         elements.push(lit);
     }
 
-    let mut cast = EcoString::from(element_type.name());
+    Ok(LiteralValue::Array(elements, array_cast(&element_type)))
+}
+
+/// The cast an array literal of `element` carries: `int4[]`. `char` and
+/// `bit` are quoted: bare, they name `character(1)` and `bit(1)`.
+pub(super) fn array_cast(element: &PgType) -> EcoString {
+    let name = match *element {
+        PgType::CHAR => "\"char\"",
+        PgType::BIT => "\"bit\"",
+        _ => element.name(),
+    };
+    let mut cast = EcoString::from(name);
     cast.push_str("[]");
-    Ok(LiteralValue::Array(elements, cast))
+    cast
 }
 
 #[cfg(test)]
