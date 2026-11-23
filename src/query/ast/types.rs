@@ -25,7 +25,9 @@ pub enum LiteralValue {
     /// `1.50` is not `1.5` to the type and scale of an expression (PGC-185).
     /// Comparisons read its value through `Decimal`.
     Numeric(EcoString),
-    /// A `float4`/`float8` value: a bound parameter's, or an index key.
+    /// A double: the constraint index's key for a number. No query literal
+    /// is one: a decimal is `Numeric`, and a float parameter is a string
+    /// cast to its float type (PGC-654).
     Float(NotNan<f64>),
     Boolean(bool),
     Null,

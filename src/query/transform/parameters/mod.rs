@@ -33,9 +33,9 @@ fn parameter_to_literal(param: &QueryParameter) -> AstTransformResult<LiteralVal
 }
 
 /// Whether a literal becomes a bound parameter. Only the scalar forms whose
-/// bind type PG can infer from context are parameterized, and a decimal, whose
-/// placeholder carries its type (`$N::numeric`). Everything else stays inline
-/// in the shape SQL:
+/// bind type PG can infer from context are parameterized, and those whose
+/// placeholder carries its type ([`literal_placeholder_cast`]). Everything
+/// else stays inline in the shape SQL:
 /// - `StringWithCast`/`Array` carry an explicit `::cast` that disambiguates their
 ///   type; binding them as text would drop the cast and rely on context inference,
 ///   which is not always sound (e.g. `'2024-01-01'::date`, `'{1,2}'::int4[]`).
@@ -52,11 +52,34 @@ pub(crate) fn literal_is_parameterizable(literal: &LiteralValue) -> bool {
         | LiteralValue::Numeric(_)
         | LiteralValue::Float(_)
         | LiteralValue::Boolean(_) => true,
-        LiteralValue::StringWithCast(_, _)
-        | LiteralValue::Array(_, _)
+        LiteralValue::StringWithCast(_, _) => literal_placeholder_cast(literal).is_some(),
+        LiteralValue::Array(_, _)
         | LiteralValue::Null
         | LiteralValue::NullWithCast(_)
         | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_) => false,
+    }
+}
+
+/// The type a literal's placeholder is declared with in shape SQL
+/// (`$N::numeric`). An untyped placeholder takes its type from what it meets;
+/// these literals have one of their own, whatever they meet: a decimal is
+/// `numeric` (`int_col = 2.0`), a float parameter the float type it was
+/// bound as (PGC-654).
+pub(crate) fn literal_placeholder_cast(literal: &LiteralValue) -> Option<&str> {
+    match literal {
+        LiteralValue::Numeric(_) => Some("numeric"),
+        LiteralValue::StringWithCast(_, cast) => {
+            matches!(cast.as_str(), "float4" | "float8").then_some(cast.as_str())
+        }
+        LiteralValue::String(_)
+        | LiteralValue::Integer(_)
+        | LiteralValue::Float(_)
+        | LiteralValue::Boolean(_)
+        | LiteralValue::Array(_, _)
+        | LiteralValue::Null
+        | LiteralValue::NullWithCast(_)
+        | LiteralValue::Parameter(_)
+        | LiteralValue::SessionTerm(_) => None,
     }
 }

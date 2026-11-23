@@ -27,7 +27,7 @@ use crate::query::ast::rope::{
 };
 use crate::query::ast::{Clause, Deparse, LiteralValue, NodeId, separated_deparse};
 use crate::query::shape::{QueryShape, ShapeKey};
-use crate::query::transform::literal_is_parameterizable;
+use crate::query::transform::{literal_is_parameterizable, literal_placeholder_cast};
 
 /// Keeps a bound fingerprint from colliding with a resolved fingerprint (3)
 /// or a session key (2) hashed from the same text.
@@ -313,10 +313,9 @@ impl Bound<'_> {
         if let Some(literals) = self.mode.parameter_slot(literal) {
             literals.push(literal.clone());
             let _ = write!(buf, "${}", literals.len());
-            // An untyped placeholder takes its type from context; a decimal
-            // literal is `numeric` whatever it meets (`int_col = 2.0`).
-            if matches!(literal, LiteralValue::Numeric(_)) {
-                buf.push_str("::numeric");
+            if let Some(cast) = literal_placeholder_cast(literal) {
+                buf.push_str("::");
+                buf.push_str(cast);
             }
         } else {
             literal.deparse(buf);
@@ -833,14 +832,20 @@ impl OutputWanted<'_> {
 #[cfg(test)]
 mod tests {
 
+    use bytes::Bytes;
+    use postgres_types::Type;
+
     use super::*;
+    use crate::cache::QueryParameters;
     use crate::catalog::Catalog;
-    use crate::query::ast::query_tree_session_key;
+    use crate::oid::TypeOid;
     use crate::query::ast::rope::{NodeKind, View};
+    use crate::query::ast::{query_tree_parse, query_tree_session_key};
     use crate::query::literal_settings::LiteralSettings;
     use crate::query::resolve::tests::{
         BINDING_CORPUS, RENDER_CORPUS, binding_catalog, catalog_with_columns,
     };
+    use crate::query::transform::query_tree_parameters_replace;
 
     fn corpus() -> impl Iterator<Item = &'static str> {
         BINDING_CORPUS.iter().chain(RENDER_CORPUS).copied()
@@ -1326,6 +1331,40 @@ mod tests {
         assert_eq!(shape.key, other.key);
         let integer = bound("SELECT id FROM users WHERE id = 2", &catalog).shape();
         assert_ne!(shape.key, integer.key);
+    }
+
+    /// A float parameter's placeholder is declared with the float type it
+    /// was bound as, and its values share a shape (PGC-654). Any other cast
+    /// literal stays inline.
+    #[test]
+    fn test_shape_binds_a_float_parameter_as_its_type() {
+        let catalog = binding_catalog();
+        let shape_of = |text: &'static [u8], ty: Type| {
+            let params = QueryParameters {
+                values: vec![Some(Bytes::from_static(text))],
+                formats: vec![0],
+                oids: vec![TypeOid::from_type(&ty)],
+            };
+            let tree = query_tree_parse("SELECT id FROM users WHERE id = $1").expect("parse");
+            let tree = query_tree_parameters_replace(&tree, &params).expect("bind");
+            ResolvedQuery::resolve(tree, &catalog, &["public"])
+                .expect("resolve")
+                .shape()
+        };
+        let shape = shape_of(b"0.5", Type::FLOAT8);
+        assert!(shape.sql.contains("id = $1::float8"), "{}", shape.sql);
+        assert_eq!(
+            shape.literals,
+            vec![LiteralValue::StringWithCast("0.5".into(), "float8".into())]
+        );
+        assert_eq!(shape.key, shape_of(b"2", Type::FLOAT8).key);
+        let single = shape_of(b"0.5", Type::FLOAT4);
+        assert!(single.sql.contains("id = $1::float4"), "{}", single.sql);
+        assert_ne!(shape.key, single.key);
+        assert!(!literal_is_parameterizable(&LiteralValue::StringWithCast(
+            "2024-01-01".into(),
+            "date".into()
+        )));
     }
 
     #[test]

@@ -41,7 +41,8 @@ pub use function_inline::{
 };
 pub use literal_canon::{LiteralCanonOutcome, query_literals_canonicalise};
 pub(crate) use parameters::{
-    bigint_text_parse, literal_is_parameterizable, placeholder_row_count_literal,
+    bigint_text_parse, literal_is_parameterizable, literal_placeholder_cast,
+    placeholder_row_count_literal,
 };
 #[cfg(feature = "proxy")]
 pub(crate) use parameters::{

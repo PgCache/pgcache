@@ -9,19 +9,15 @@
 //!
 //! Fold rules:
 //! - `Integer op Integer`: checked arithmetic; overflow → leave unfolded.
-//! - `Float op Float` / mixed `Integer`+`Float`: promote to f64; `NaN` → leave
-//!   unfolded.
 //! - Division or modulo by zero: leave unfolded (origin raises the error).
-//! - Any non-numeric operand (string, bool, null, parameter, array): not
-//!   folded.
-
-use ordered_float::NotNan;
+//! - Any other operand (decimal, float parameter, string, bool, null,
+//!   parameter, array): not folded.
 
 use crate::query::ast::{ArithmeticOp, LiteralValue};
 
 /// Evaluate `left op right` when both sides are foldable numeric literals.
-/// Returns `None` for non-numeric operands, overflow, divide/mod by zero,
-/// or NaN — leaving the arithmetic node untouched.
+/// Returns `None` for non-integer operands, overflow and divide/mod by
+/// zero — leaving the arithmetic node untouched.
 pub(crate) fn literal_arithmetic_fold(
     left: &LiteralValue,
     op: ArithmeticOp,
@@ -31,21 +27,8 @@ pub(crate) fn literal_arithmetic_fold(
         (LiteralValue::Integer(a), LiteralValue::Integer(b)) => {
             integer_op(*a, op, *b).map(LiteralValue::Integer)
         }
-        (LiteralValue::Float(a), LiteralValue::Float(b)) => {
-            float_op(a.into_inner(), op, b.into_inner())
-        }
-        // Mixed integer/float promotes to float, matching postgres's
-        // implicit cast. The cast can lose precision for i64 values whose
-        // magnitude exceeds 2^53, but that's the same precision the origin
-        // would compute with.
-        #[allow(clippy::cast_precision_loss)]
-        (LiteralValue::Integer(a), LiteralValue::Float(b)) => {
-            float_op(*a as f64, op, b.into_inner())
-        }
-        #[allow(clippy::cast_precision_loss)]
-        (LiteralValue::Float(a), LiteralValue::Integer(b)) => {
-            float_op(a.into_inner(), op, *b as f64)
-        }
+        // A decimal or a float parameter carries a type and scale that are
+        // origin's to compute with.
         _ => None,
     }
 }
@@ -61,17 +44,6 @@ fn integer_op(a: i64, op: ArithmeticOp, b: i64) -> Option<i64> {
         ArithmeticOp::Divide => a.checked_div(b),
         ArithmeticOp::Modulo => a.checked_rem(b),
     }
-}
-
-fn float_op(a: f64, op: ArithmeticOp, b: f64) -> Option<LiteralValue> {
-    let result = match op {
-        ArithmeticOp::Add => a + b,
-        ArithmeticOp::Subtract => a - b,
-        ArithmeticOp::Multiply => a * b,
-        ArithmeticOp::Divide => a / b,
-        ArithmeticOp::Modulo => a % b,
-    };
-    NotNan::new(result).ok().map(LiteralValue::Float)
 }
 
 #[cfg(test)]

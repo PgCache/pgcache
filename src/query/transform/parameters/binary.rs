@@ -3,9 +3,8 @@
 //! `StringWithCast` carrying canonical PG text) so the deparsed SQL
 //! re-binds safely without round-tripping through PG's text input parser.
 
-use ecow::EcoString;
+use ecow::{EcoString, eco_format};
 use fallible_iterator::FallibleIterator;
-use ordered_float::NotNan;
 use postgres_protocol::types as pg_types;
 use postgres_types::{Kind, Type as PgType};
 use rootcause::Report;
@@ -71,10 +70,28 @@ fn cast_literal(text: impl Into<EcoString>, ty: &PgType) -> LiteralValue {
     LiteralValue::StringWithCast(text.into(), ty.name().into())
 }
 
-fn float_literal(value: f64) -> AstTransformResult<LiteralValue> {
-    NotNan::new(value)
-        .map(LiteralValue::Float)
-        .map_err(|_| invalid_value("NaN is not a valid float value"))
+/// A `float4` parameter as text carrying its type, so the rendered query
+/// compares and computes in the type the client bound (PGC-654).
+pub(super) fn float4_literal(value: f32) -> LiteralValue {
+    let text = float_special_text(f64::from(value)).unwrap_or_else(|| eco_format!("{value}"));
+    cast_literal(text, &PgType::FLOAT4)
+}
+
+/// A `float8` parameter as text carrying its type.
+pub(super) fn float8_literal(value: f64) -> LiteralValue {
+    let text = float_special_text(value).unwrap_or_else(|| eco_format!("{value}"));
+    cast_literal(text, &PgType::FLOAT8)
+}
+
+/// `NaN` and the infinities as origin spells them; Rust prints `inf`.
+fn float_special_text(value: f64) -> Option<EcoString> {
+    if value.is_nan() {
+        Some("NaN".into())
+    } else if value.is_infinite() {
+        Some(if value > 0.0 { "Infinity" } else { "-Infinity" }.into())
+    } else {
+        None
+    }
 }
 
 pub(super) fn binary_parameter_to_literal(
@@ -148,11 +165,11 @@ fn number_decode(bytes: &[u8], ty: &PgType) -> FamilyDecode {
             .map(LiteralValue::Integer)
             .map_err(|e| invalid_param("int8", e)),
         PgType::FLOAT4 => pg_types::float4_from_sql(bytes)
-            .map_err(|e| invalid_param("float4", e))
-            .and_then(|value| float_literal(f64::from(value))),
+            .map(float4_literal)
+            .map_err(|e| invalid_param("float4", e)),
         PgType::FLOAT8 => pg_types::float8_from_sql(bytes)
-            .map_err(|e| invalid_param("float8", e))
-            .and_then(float_literal),
+            .map(float8_literal)
+            .map_err(|e| invalid_param("float8", e)),
         PgType::NUMERIC => numeric_decode(bytes),
         _ => return None,
     };
@@ -431,13 +448,6 @@ mod tests {
         assert_binary_decodes(bytes, ty, LiteralValue::StringWithCast(text.into(), cast));
     }
 
-    fn binary_float(bytes: &[u8], ty: PgType) -> f64 {
-        match binary_decode(bytes, ty) {
-            LiteralValue::Float(f) => f.into_inner(),
-            other => panic!("expected Float literal, got {other:?}"),
-        }
-    }
-
     /// Substitute one binary parameter into `sql` and deparse it; the result
     /// must never carry a raw NUL from the wire bytes.
     fn binary_query_render(sql: &str, bytes: &[u8], ty: PgType) -> String {
@@ -612,18 +622,30 @@ mod tests {
         );
     }
 
+    /// A float parameter is text carrying its type, spelled at its own
+    /// width: a `float4` `0.1` is `0.1`, not the double it widens to.
     #[test]
-    fn test_binary_parameter_float4() {
-        let value: f32 = 2.73;
-        let bytes = value.to_be_bytes();
-        assert!((binary_float(&bytes, PgType::FLOAT4) - 2.73).abs() < 0.001);
-    }
-
-    #[test]
-    fn test_binary_parameter_float8() {
-        let value: f64 = 2.73821;
-        let bytes = value.to_be_bytes();
-        assert!((binary_float(&bytes, PgType::FLOAT8) - 2.73821).abs() < 0.00001);
+    fn test_binary_parameter_float_keeps_its_type() {
+        assert_binary_cast(&2.73_f32.to_be_bytes(), PgType::FLOAT4, "2.73");
+        assert_binary_cast(&0.1_f32.to_be_bytes(), PgType::FLOAT4, "0.1");
+        assert_binary_cast(&2.73821_f64.to_be_bytes(), PgType::FLOAT8, "2.73821");
+        assert_binary_cast(&2.0_f64.to_be_bytes(), PgType::FLOAT8, "2");
+        assert_binary_cast(&(-0.0_f64).to_be_bytes(), PgType::FLOAT8, "-0");
+        assert_binary_cast(&f64::NAN.to_be_bytes(), PgType::FLOAT8, "NaN");
+        assert_binary_cast(&f64::INFINITY.to_be_bytes(), PgType::FLOAT8, "Infinity");
+        assert_binary_cast(
+            &f32::NEG_INFINITY.to_be_bytes(),
+            PgType::FLOAT4,
+            "-Infinity",
+        );
+        assert_eq!(
+            binary_query_render(
+                "SELECT id FROM t WHERE amount = $1",
+                &0.1_f64.to_be_bytes(),
+                PgType::FLOAT8
+            ),
+            "SELECT id FROM t WHERE amount = '0.1'::float8"
+        );
     }
 
     #[test]

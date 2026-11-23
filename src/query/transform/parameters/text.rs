@@ -1,10 +1,10 @@
 //! Text-format parameter decoding (Bind format=0). Wire bytes are valid
 //! UTF-8 by protocol guarantee; the OID picks the typed `LiteralValue`.
 
-use ordered_float::NotNan;
 use postgres_types::Type as PgType;
 use rootcause::Report;
 
+use super::binary::{float4_literal, float8_literal};
 use crate::oid::TypeOid;
 use crate::query::ast::LiteralValue;
 use crate::query::transform::{AstTransformError, AstTransformResult};
@@ -30,23 +30,41 @@ pub(super) fn text_parameter_to_literal(
             })?;
             Ok(LiteralValue::Integer(value))
         }
-        Some(PgType::FLOAT4 | PgType::FLOAT8) => {
-            let value = s.parse::<f64>().map_err(|e| {
-                Report::from(AstTransformError::InvalidParameterValue {
-                    message: format!("invalid float '{s}': {e}"),
-                })
-            })?;
-            let value = NotNan::new(value).map_err(|_| {
-                Report::from(AstTransformError::InvalidParameterValue {
-                    message: format!("NaN is not a valid float value: {s}"),
-                })
-            })?;
-            Ok(LiteralValue::Float(value))
+        Some(PgType::FLOAT4) => {
+            let value = s.parse::<f32>().map_err(|e| float_invalid(s, e))?;
+            float_range_check(s, f64::from(value))?;
+            Ok(float4_literal(value))
+        }
+        Some(PgType::FLOAT8) => {
+            let value = s.parse::<f64>().map_err(|e| float_invalid(s, e))?;
+            float_range_check(s, value)?;
+            Ok(float8_literal(value))
         }
         // String-like and pass-through types (UUID, temporal, numeric)
         // round-trip as the original text.
         _ => Ok(LiteralValue::String(s.into())),
     }
+}
+
+fn float_invalid(text: &str, error: impl std::fmt::Display) -> Report<AstTransformError> {
+    Report::from(AstTransformError::InvalidParameterValue {
+        message: format!("invalid float '{text}': {error}"),
+    })
+}
+
+/// Origin rejects float text its type cannot hold, where the parse here
+/// rounds to an infinity the text does not name or to zero from nonzero
+/// digits.
+fn float_range_check(text: &str, value: f64) -> AstTransformResult<()> {
+    let unsigned = text.trim_start_matches(['+', '-']);
+    let named_infinity =
+        unsigned.eq_ignore_ascii_case("inf") || unsigned.eq_ignore_ascii_case("infinity");
+    let mantissa = unsigned.split(['e', 'E']).next().unwrap_or(unsigned);
+    let nonzero_digits = mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'));
+    if (value.is_infinite() && !named_infinity) || (value == 0.0 && nonzero_digits) {
+        return Err(float_invalid(text, "out of range for the type"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -117,7 +135,55 @@ mod tests {
         query_parameters_replace_in_place(&mut node, &params).expect("to replace parameters");
 
         let buf = node.sql();
-        assert_eq!(buf, "SELECT id FROM users WHERE score > 3.14");
+        assert_eq!(buf, "SELECT id FROM users WHERE score > '3.14'::float8");
+    }
+
+    /// A text float parameter is read at its declared width and spelled
+    /// canonically; one its type cannot hold is invalid, as at origin.
+    #[test]
+    fn test_text_parameter_float_keeps_its_type() {
+        let literal = |text: &'static [u8], ty: PgType| {
+            parameter_to_literal(&QueryParameter {
+                value: Some(Bytes::from_static(text)),
+                format: 0,
+                oid: TypeOid::from_type(&ty),
+            })
+            .map_err(|e| e.into_current_context())
+        };
+        let cast = |text: &str, ty: &str| {
+            crate::query::ast::LiteralValue::StringWithCast(text.into(), ty.into())
+        };
+        #[rustfmt::skip]
+        let cases = [
+            (&b"0.10"[..],     PgType::FLOAT4, cast("0.1", "float4")),
+            (&b"2.0"[..],      PgType::FLOAT8, cast("2", "float8")),
+            (&b"1e3"[..],      PgType::FLOAT8, cast("1000", "float8")),
+            (&b"NaN"[..],      PgType::FLOAT8, cast("NaN", "float8")),
+            (&b"-infinity"[..], PgType::FLOAT4, cast("-Infinity", "float4")),
+        ];
+        for (text, ty, expected) in cases {
+            assert_eq!(
+                literal(text, ty).ok(),
+                Some(expected),
+                "{:?}",
+                std::str::from_utf8(text)
+            );
+        }
+        for (text, ty) in [
+            (&b"1e39"[..], PgType::FLOAT4),
+            (&b"1e400"[..], PgType::FLOAT8),
+            (&b"1e-400"[..], PgType::FLOAT8),
+            (&b"abc"[..], PgType::FLOAT8),
+        ] {
+            assert!(
+                matches!(
+                    literal(text, ty),
+                    Err(AstTransformError::InvalidParameterValue { .. })
+                ),
+                "{:?}",
+                std::str::from_utf8(text)
+            );
+        }
     }
 
     #[test]
