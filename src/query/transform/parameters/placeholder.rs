@@ -32,16 +32,18 @@ pub(crate) fn literal_is_parameterizable(literal: &LiteralValue) -> bool {
 /// these literals have one of their own at origin, whatever they meet: an
 /// integer is `int4` or `int8` by its size (`float4_col = 16777217` compares
 /// as doubles, `int2_col < 100000` is no `int2`; PGC-658), a decimal is
-/// `numeric` (`int_col = 2.0`), and a typed string the type it is cast to
-/// (`'2024-01-01'::date`, a float or `numeric` parameter; PGC-654, PGC-660).
+/// `numeric` (`int_col = 2.0`), a boolean is `bool` (`true::text` is
+/// `'true'`, not the bound text `t`; PGC-663), and a typed string the type it
+/// is cast to (`'2024-01-01'::date`, a float or `numeric` parameter; PGC-654,
+/// PGC-660).
 pub(crate) fn literal_placeholder_cast(literal: &LiteralValue) -> Option<&str> {
     match literal {
         LiteralValue::Integer(value) => Some(integer_literal_type(*value)),
         LiteralValue::Numeric(_) => Some("numeric"),
+        LiteralValue::Boolean(_) => Some("bool"),
         LiteralValue::StringWithCast(_, cast) => Some(cast.as_str()),
         LiteralValue::String(_)
         | LiteralValue::Float(_)
-        | LiteralValue::Boolean(_)
         | LiteralValue::Array(_, _)
         | LiteralValue::Null
         | LiteralValue::NullWithCast(_)
