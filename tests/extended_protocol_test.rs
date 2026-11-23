@@ -1,6 +1,6 @@
 use std::io::Error;
 
-use crate::util::{TestContext, WireClient, assert_cache_hit, assert_cache_miss};
+use crate::util::{TestContext, WireClient, assert_cache_hit, assert_cache_miss, metrics_delta};
 
 mod util;
 
@@ -383,6 +383,88 @@ async fn test_text_parameter_keeps_declared_type() -> Result<(), Error> {
             continue;
         }
         let _ = assert_cache_hit(&mut ctx, m).await?;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// A text-format array parameter keeps the array type the client declares
+/// for it in the cached query, as a binary one does (PGC-665). Left untyped,
+/// the array takes the column's type: a `float8[]` or `numeric[]` element
+/// then meets a `float4` column as a `float4`, which the stored `0.1` equals,
+/// a `numeric[]` element is read as an integer, and an array that meets no
+/// column has no type at all.
+#[tokio::test]
+async fn test_text_array_parameter_keeps_declared_type() -> Result<(), Error> {
+    const CHAR_ARRAY: u32 = 1002;
+    const INT4_ARRAY: u32 = 1007;
+    const TEXT_ARRAY: u32 = 1009;
+    const FLOAT4_ARRAY: u32 = 1021;
+    const FLOAT8_ARRAY: u32 = 1022;
+    const NUMERIC_ARRAY: u32 = 1231;
+
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table text_array_items \
+         (id integer primary key, ratio float4, name text, kind \"char\")",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "insert into text_array_items values \
+         (1, 0.1, 'a', 'r'), (2, 0.5, 'b c', 'v'), (3, 0.25, 'NULL', 'r')",
+        &[],
+    )
+    .await?;
+
+    let by_ratio = "select id from text_array_items where ratio = any($1) order by id";
+    let by_id = "select id from text_array_items where id = any($1) order by id";
+    let cases: [(&str, u32, &str, &[&str]); 10] = [
+        (by_ratio, FLOAT8_ARRAY, "{0.1,0.5}", &["2"]),
+        (by_ratio, NUMERIC_ARRAY, "{0.1,0.5}", &["2"]),
+        (by_ratio, FLOAT4_ARRAY, "{0.1,0.5}", &["1", "2"]),
+        (by_id, NUMERIC_ARRAY, "{1.0,2.5}", &["1"]),
+        (by_id, INT4_ARRAY, "{1, NULL}", &["1"]),
+        (by_id, INT4_ARRAY, "[0:1]={1,3}", &["1", "3"]),
+        (by_id, INT4_ARRAY, "{{1,2},{2,2}}", &["1", "2"]),
+        (
+            "select id from text_array_items where name = any($1) order by id",
+            TEXT_ARRAY,
+            "{a,\"b c\",\"NULL\"}",
+            &["1", "2", "3"],
+        ),
+        (
+            "select id from text_array_items where kind = any($1) order by id",
+            CHAR_ARRAY,
+            "{r}",
+            &["1", "3"],
+        ),
+        (
+            "select array_length($1, 1)::text from text_array_items where id = 1",
+            INT4_ARRAY,
+            "{1,2}",
+            &["2"],
+        ),
+    ];
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    let mut wrong = Vec::new();
+    for (sql, oid, value, expected) in cases {
+        // The first run populates, or is answered from an earlier case's rows.
+        client.extended_query_text(sql, &[(oid, value)]).await?;
+        ctx.cache_settle().await?;
+
+        let m = ctx.metrics().await?;
+        let served = client
+            .extended_query_text(sql, &[(oid, value)])
+            .await?
+            .first_column_values();
+        let delta = metrics_delta(&m, &ctx.metrics_after_outcomes(&m, 1).await?);
+        if served != non_null_values(expected) || delta.queries_cache_hit != 1 {
+            wrong.push(format!(
+                "{sql} with {value:?} as {oid}: served {served:?} (cache hits {}), expected {expected:?}",
+                delta.queries_cache_hit
+            ));
+        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
