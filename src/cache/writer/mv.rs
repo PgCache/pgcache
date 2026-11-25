@@ -345,6 +345,12 @@ impl WriterCore {
     /// invalidation loops, which hold an immutable borrow of `core`, can call
     /// it inline.
     pub(super) fn mv_dirty_mark(&self, fingerprint: Fingerprint) {
+        // Only the writer makes an MV dirtiable (dispatch flips Pending to
+        // Scheduled and nothing else), so one that reads as not dirtiable
+        // needs neither the shard's write lock nor the clock.
+        if !self.mv_dirty_eval_required(fingerprint) {
+            return;
+        }
         if let Some(mut view) = self.state_view.cached_queries.get_mut(&fingerprint) {
             view.mv.dirty_apply(Instant::now());
         }
