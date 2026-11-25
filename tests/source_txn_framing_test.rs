@@ -649,7 +649,8 @@ async fn test_fat_frame_batched_membership_maintains_joins() -> Result<(), Error
 /// for the relation's non-Fresh PgEval queries — the per-row path's
 /// `if !matched` short-circuit, preserved through the batched segment eval
 /// (PGC-241). Regression test for the pgbench mixed-workload slowdown where
-/// the unconditional batch evaluated every PgEval query per write event.
+/// the unconditional batch evaluated every PgEval query per write event. The
+/// batch evaluates only the row's eval-index candidates.
 #[tokio::test]
 async fn test_local_match_short_circuits_batched_pg_eval() -> Result<(), Error> {
     let mut ctx = TestContext::setup().await?;
@@ -671,16 +672,20 @@ async fn test_local_match_short_circuits_batched_pg_eval() -> Result<(), Error> 
     // LocalEval over sc_main (single table, simple predicate)…
     ctx.simple_query("select id, data from sc_main where grp = 1")
         .await?;
-    // …and a PgEval join over the same relation (non-Fresh: no MV at this size).
+    // …a PgEval join any sc_main row can belong to (non-Fresh: no MV at this
+    // size)…
+    ctx.simple_query("select m.id, o.id from sc_main m join sc_other o on o.ref = m.grp")
+        .await?;
+    // …and one only a grp = 3 row can.
     ctx.simple_query(
-        "select m.id, o.id from sc_main m join sc_other o on o.ref = m.grp where m.grp = 1",
+        "select m.id, o.id from sc_main m join sc_other o on o.ref = m.grp where m.grp = 3",
     )
     .await?;
     ctx.cache_settle().await?;
 
     // A data-only update to a row the LocalEval query matches (grp=1): the
-    // local match decides the upsert, so the join's membership must not be
-    // evaluated at all — zero PgEval statements.
+    // local match decides the upsert, so no join's membership is evaluated
+    // at all — zero PgEval statements.
     let before = ctx.metrics().await?;
     ctx.origin_query("update sc_main set data = data + 1 where id = 1", &[])
         .await?;
@@ -693,15 +698,17 @@ async fn test_local_match_short_circuits_batched_pg_eval() -> Result<(), Error> 
     );
 
     // Control: a row no LocalEval query matches (grp=2 is outside the local
-    // query's predicate) must evaluate the rest set — at least one statement.
+    // query's predicate) evaluates the rest queries it is an eval-index
+    // candidate of: the unfiltered join, not the one its grp rules out.
     let before = ctx.metrics().await?;
     ctx.origin_query("update sc_main set data = data + 1 where id = 2", &[])
         .await?;
     ctx.cdc_apply_settle().await?;
     let after = ctx.metrics().await?;
-    assert!(
-        after.cache_cdc_pg_eval_hits > before.cache_cdc_pg_eval_hits,
-        "unmatched row still evaluates the rest set"
+    assert_eq!(
+        after.cache_cdc_pg_eval_hits - before.cache_cdc_pg_eval_hits,
+        1,
+        "unmatched row evaluates only the rest queries it could belong to"
     );
 
     Ok(())

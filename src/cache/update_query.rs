@@ -252,6 +252,13 @@ impl UpdateQuery {
         // expression/cast equi-joins land here rather than the join-column clause.
         || (matches!(self.source, UpdateQuerySource::FromClause) && !self.is_single_table)
     }
+
+    /// Whether the segment's membership batch evaluates this query: its
+    /// membership is the cache PG's to decide, and many rows can share one
+    /// statement (PGC-241).
+    pub fn pg_batched(&self) -> bool {
+        self.eval_strategy == UpdateEvalStrategy::PgEval && self.pg_batchable
+    }
 }
 
 /// Whether a CDC row change can alter a candidate query's result
@@ -333,6 +340,11 @@ pub struct UpdateQueries {
     /// silently desync (a missed increment risks stale reads, a missed
     /// decrement disables the PGC-227 skip).
     change_dependent_count: usize,
+    /// Count of update queries with [`UpdateQuery::pg_batched`], so a
+    /// relation with none skips the segment's membership batch without
+    /// walking its queries. Debug-asserted against a recompute like
+    /// `change_dependent_count`; a desync only costs the skip or a probe.
+    pg_batched_count: usize,
 }
 
 impl UpdateQueries {
@@ -348,6 +360,7 @@ impl UpdateQueries {
             limit_order_columns: HashMap::new(),
             epoch: 0,
             change_dependent_count: 0,
+            pg_batched_count: 0,
         }
     }
 
@@ -507,6 +520,18 @@ impl UpdateQueries {
         self.change_dependent_count > 0
     }
 
+    /// Whether the segment's membership batch has any update query to
+    /// evaluate on this relation.
+    pub fn batches_pg_eval(&self) -> bool {
+        debug_assert_eq!(
+            self.pg_batched_count,
+            self.iter().filter(|q| q.pg_batched()).count(),
+            "pg_batched_count desynced from queries — insert/remove must go \
+             through fingerprint_insert/fingerprint_remove"
+        );
+        self.pg_batched_count > 0
+    }
+
     /// Whether the row-change booleans of a CDC UPDATE have a consumer on
     /// this relation. The invalidation check needs them only when
     /// [`Self::needs_change_eval`]; the memo and MV relevance test
@@ -545,6 +570,9 @@ impl UpdateQueries {
             self.eval_index
                 .insert(update_query.key(), &update_query.predicates.ranges);
             self.change_dependent_account(update_query.change_dependent, true);
+            if update_query.pg_batched() {
+                self.pg_batched_count += 1;
+            }
         }
         if entries.iter().all(|entry| !entry.has_limit) {
             for entry in entries.iter().filter(|entry| entry.predicates.exact) {
@@ -567,6 +595,9 @@ impl UpdateQueries {
             self.subsumption.remove(entry.key());
             self.eval_index.remove(entry.key());
             self.change_dependent_account(entry.change_dependent, false);
+            if entry.pg_batched() {
+                self.pg_batched_count = self.pg_batched_count.saturating_sub(1);
+            }
         }
         self.carveout_account(fingerprint, &entries, false);
         true
