@@ -122,6 +122,16 @@ impl ColumnMask {
         }
     }
 
+    /// Every column any table can have: what a column set falls back to when
+    /// its table is unknown, so a check on it errs toward a change mattering.
+    pub fn every() -> Self {
+        // PostgreSQL's MaxHeapAttributeNumber.
+        const COLUMNS_MAX: usize = 1600;
+        Self {
+            words: smallvec![u64::MAX; COLUMNS_MAX.div_ceil(Self::WORD_BITS)],
+        }
+    }
+
     /// Every column of `table`.
     pub fn all(table: &TableMetadata) -> Self {
         let mut mask = Self::with_len(table.columns.len());
@@ -166,6 +176,33 @@ impl ColumnMask {
         self.words.iter().enumerate().all(|(i, word)| {
             let in_other = other.words.get(i).copied().unwrap_or(0);
             word & !in_other == 0
+        })
+    }
+
+    /// Whether a column is in both `self` and `other`.
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.words
+            .iter()
+            .zip(&other.words)
+            .any(|(word, in_other)| word & in_other != 0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.iter().all(|word| *word == 0)
+    }
+
+    pub fn remove(&mut self, index: usize) {
+        if let Some(bits) = self.words.get_mut(index / Self::WORD_BITS) {
+            *bits &= !(1 << (index % Self::WORD_BITS));
+        }
+    }
+
+    /// The column indexes in the set, ascending.
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(i, word)| {
+            (0..Self::WORD_BITS)
+                .filter(move |bit| word & (1 << bit) != 0)
+                .map(move |bit| i * Self::WORD_BITS + bit)
         })
     }
 }
@@ -619,6 +656,40 @@ pub fn cache_type_name_resolve(data_type: &Type) -> Result<String, CacheError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_column_mask_set_operations() {
+        let mask = |indexes: &[usize]| {
+            let mut mask = ColumnMask::with_len(3);
+            for &index in indexes {
+                mask.set(index);
+            }
+            mask
+        };
+        assert!(mask(&[]).is_empty());
+        assert!(!mask(&[2]).is_empty());
+        assert!(mask(&[0, 2]).intersects(&mask(&[2])));
+        assert!(!mask(&[0, 2]).intersects(&mask(&[1])));
+        assert!(!mask(&[]).intersects(&mask(&[0, 1, 2])));
+        assert_eq!(mask(&[2, 0]).iter().collect::<Vec<_>>(), [0, 2]);
+
+        let mut removed = mask(&[0, 2]);
+        removed.remove(0);
+        removed.remove(70);
+        assert_eq!(removed, mask(&[2]));
+
+        // A wider mask on either side: only shared words can intersect.
+        let mut wide = ColumnMask::with_len(3);
+        wide.set(130);
+        assert!(!wide.intersects(&mask(&[0, 1, 2])));
+        assert!(!mask(&[0, 1, 2]).intersects(&wide));
+
+        // Every column holds any index, so nothing proves it untouched.
+        let every = ColumnMask::every();
+        assert!(every.contains(0) && every.contains(1599));
+        assert!(every.intersects(&mask(&[1])));
+        assert!(!every.is_subset_of(&mask(&[0, 1, 2])));
+    }
 
     #[test]
     fn test_column_position_bounds() {

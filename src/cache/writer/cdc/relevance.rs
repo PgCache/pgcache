@@ -24,8 +24,8 @@ pub(super) fn update_unchanged_columns(
     if pk_changed {
         return None;
     }
-    let mut unchanged = ColumnMask::with_len(table.columns.len());
     if table.replica_identity_full && !update.key_data.is_empty() {
+        let mut unchanged = ColumnMask::with_len(table.columns.len());
         for column in &table.columns {
             let index = column.index();
             if update.key_data.get(index) == update.new_row_data.get(index) {
@@ -34,15 +34,7 @@ pub(super) fn update_unchanged_columns(
         }
         return Some(unchanged);
     }
-    let changes = row_changes?;
-    for (name, change) in changes {
-        if !change.changed
-            && let Some(column) = table.columns.get(name)
-        {
-            unchanged.set(column.index());
-        }
-    }
-    Some(unchanged)
+    row_changes.map(|changes| changes.unchanged().clone())
 }
 
 #[cfg(test)]
@@ -50,7 +42,6 @@ mod tests {
     use postgres_types::Type;
 
     use super::*;
-    use crate::cache::update_query::ColumnChange;
     use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition, TypeModifier};
     use crate::oid::TypeOid;
     use crate::pg::protocol::ByteString;
@@ -75,19 +66,13 @@ mod tests {
         values.iter().map(|v| Some(ByteString::from(*v))).collect()
     }
 
-    fn changes(entries: &[(&str, bool)]) -> RowChanges {
-        entries
-            .iter()
-            .map(|(name, changed)| {
-                (
-                    (*name).into(),
-                    ColumnChange {
-                        changed: *changed,
-                        ..ColumnChange::default()
-                    },
-                )
-            })
-            .collect()
+    /// Flags by column index, as the fold delivers them.
+    fn changes(entries: &[(usize, bool)]) -> RowChanges {
+        let mut changes = RowChanges::with_len(3);
+        for (index, changed) in entries {
+            changes.changed_set(*index, *changed);
+        }
+        changes
     }
 
     /// A PK change proves nothing, whatever the booleans say.
@@ -96,7 +81,7 @@ mod tests {
         let table = table_with_columns(&["id", "a", "b"]);
         let new = row(&["2", "x", "y"]);
         let update = RelationUpdate::new(table.relation_oid, &[], &new);
-        let booleans = changes(&[("id", false), ("a", false), ("b", false)]);
+        let booleans = changes(&[(0, false), (1, false), (2, false)]);
         assert!(update_unchanged_columns(&table, update, true, Some(&booleans)).is_none());
     }
 
@@ -107,7 +92,7 @@ mod tests {
         let table = table_with_columns(&["id", "a", "b"]);
         let new = row(&["1", "x", "y"]);
         let update = RelationUpdate::new(table.relation_oid, &[], &new);
-        let booleans = changes(&[("id", false), ("a", true)]);
+        let booleans = changes(&[(0, false), (1, true)]);
         let unchanged = update_unchanged_columns(&table, update, false, Some(&booleans))
             .expect("booleans present");
         assert!(unchanged.contains(0));

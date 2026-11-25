@@ -9,7 +9,7 @@ use super::{SQL_BUFFER_CAPACITY, WriterCdc};
 use crate::cache::update_query::{RowChanges, UpdateQueries};
 use crate::cache::writer::core::WriterCore;
 use crate::cache::{CacheError, CacheResult, MapIntoReport};
-use crate::catalog::TableMetadata;
+use crate::catalog::{ColumnMetadata, TableMetadata};
 use crate::oid::Oid;
 use crate::pg::protocol::ByteString;
 use crate::query::evaluate::bool_wire_text_parse;
@@ -85,28 +85,43 @@ impl RowChangeProjection<'_> {
     }
 }
 
-/// Fold one row-change result column into the per-column map: plain names
+/// Fold one row-change result column into the row's changes: plain names
 /// carry the `IS DISTINCT FROM` changed flag, prefixed aliases carry the
 /// ordering projections. `None` (SQL NULL) leaves ordering unknown and, for
 /// the changed flag, defensively counts as unchanged — matching the historic
-/// text parse. `strip_prefixes` is false when the builder suppressed every
-/// prefixed projection (`table_has_reserved_columns`): every result column is
-/// then a real column, including `__pgc_`-named ones.
+/// text parse. A name that is no column of the table delivers nothing.
+/// `strip_prefixes` is false when the builder suppressed every prefixed
+/// projection (`table_has_reserved_columns`): every result column is then a
+/// real column, including `__pgc_`-named ones.
 pub(super) fn row_change_column_fold(
     changes: &mut RowChanges,
+    table_metadata: &TableMetadata,
     name: &str,
     value: Option<bool>,
     strip_prefixes: bool,
 ) {
-    if strip_prefixes && let Some(col) = name.strip_prefix(OLD_LESS_THAN_ALIAS_PREFIX) {
-        changes
-            .entry(EcoString::from(col))
-            .or_default()
-            .old_less_than_new = value;
-    } else if strip_prefixes && let Some(col) = name.strip_prefix(OLD_IS_NULL_ALIAS_PREFIX) {
-        changes.entry(EcoString::from(col)).or_default().old_is_null = value == Some(true);
-    } else {
-        changes.entry(EcoString::from(name)).or_default().changed = value == Some(true);
+    let index = |column: &str| {
+        table_metadata
+            .columns
+            .get(column)
+            .map(ColumnMetadata::index)
+    };
+    let less_than = name
+        .strip_prefix(OLD_LESS_THAN_ALIAS_PREFIX)
+        .filter(|_| strip_prefixes);
+    let is_null = name
+        .strip_prefix(OLD_IS_NULL_ALIAS_PREFIX)
+        .filter(|_| strip_prefixes);
+    if let Some(column) = less_than {
+        if let Some(index) = index(column) {
+            changes.old_less_than_new_set(index, value);
+        }
+    } else if let Some(column) = is_null {
+        if let Some(index) = index(column) {
+            changes.old_is_null_set(index, value == Some(true));
+        }
+    } else if let Some(index) = index(name) {
+        changes.changed_set(index, value == Some(true));
     }
 }
 
@@ -176,11 +191,16 @@ fn pk_where_append(
     has_pk
 }
 
-fn row_changes_from_row(row: &SimpleQueryRow, strip_prefixes: bool) -> RowChanges {
-    let mut changes = RowChanges::with_capacity(row.len());
+fn row_changes_from_row(
+    row: &SimpleQueryRow,
+    table_metadata: &TableMetadata,
+    strip_prefixes: bool,
+) -> RowChanges {
+    let mut changes = RowChanges::with_len(table_metadata.columns.len());
     for (idx, col) in row.columns().iter().enumerate() {
         row_change_column_fold(
             &mut changes,
+            table_metadata,
             col.name(),
             row.get(idx).and_then(bool_wire_text_parse),
             strip_prefixes,
@@ -233,10 +253,77 @@ impl WriterCdc {
 
         Ok(msgs.iter().find_map(|msg| {
             if let SimpleQueryMessage::Row(row) = msg {
-                Some(row_changes_from_row(row, !reserved_columns))
+                Some(row_changes_from_row(row, table_metadata, !reserved_columns))
             } else {
                 None
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use postgres_types::Type;
+
+    use super::*;
+    use crate::catalog::{ColumnCollation, ColumnPosition, TypeModifier};
+    use crate::oid::TypeOid;
+
+    /// `t(<names>)`, the first column its key.
+    fn table_with_columns(names: &[&str]) -> TableMetadata {
+        let columns = names.iter().enumerate().map(|(i, name)| ColumnMetadata {
+            name: (*name).into(),
+            position: ColumnPosition::from_raw(i16::try_from(i).expect("few columns") + 1),
+            type_oid: TypeOid::from_raw(Type::TEXT.oid()),
+            data_type: Type::TEXT,
+            type_name: "text".into(),
+            cache_type_name: "text".into(),
+            type_modifier: TypeModifier::NONE,
+            is_primary_key: i == 0,
+            collation: ColumnCollation::BYTES,
+        });
+        TableMetadata::for_test("t", 1001, columns)
+    }
+
+    /// The fold places each result column by the table column it names: a
+    /// plain name carries the changed flag (NULL counting as unchanged), a
+    /// prefixed alias the ordering of its column, and a name that is no
+    /// column delivers nothing.
+    #[test]
+    fn test_fold_places_result_columns_by_table_column() {
+        let table = table_with_columns(&["id", "rank", "note"]);
+        let mut changes = RowChanges::with_len(table.columns.len());
+        for (name, value) in [
+            ("id", Some(false)),
+            ("rank", Some(true)),
+            ("__pgc_lt_rank", Some(true)),
+            ("__pgc_nl_rank", Some(false)),
+            ("note", None),
+            ("dropped", Some(true)),
+        ] {
+            row_change_column_fold(&mut changes, &table, name, value, true);
+        }
+
+        let rank = changes.column(1).expect("rank delivered");
+        assert!(rank.changed);
+        assert_eq!(rank.old_less_than_new, Some(true));
+        assert!(!rank.old_is_null);
+        assert!(!changes.column(0).expect("id delivered").changed);
+        assert!(
+            !changes.column(2).expect("note delivered").changed,
+            "a NULL flag counts as unchanged"
+        );
+        assert_eq!(changes.unchanged().iter().collect::<Vec<_>>(), [0, 2]);
+    }
+
+    /// With the prefixed projections suppressed, a `__pgc_`-named result
+    /// column is the real column of that name.
+    #[test]
+    fn test_fold_reads_a_reserved_name_as_its_own_column_without_prefixes() {
+        let table = table_with_columns(&["id", "__pgc_lt_id"]);
+        let mut changes = RowChanges::with_len(table.columns.len());
+        row_change_column_fold(&mut changes, &table, "__pgc_lt_id", Some(true), false);
+        assert!(changes.column(1).expect("delivered").changed);
+        assert!(changes.column(0).is_none());
     }
 }

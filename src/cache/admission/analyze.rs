@@ -299,6 +299,23 @@ impl AdmissionContext<'_> {
         ColumnMask::columns_named(table, names.iter().map(EcoString::as_str))
     }
 
+    /// The named columns as a mask over the relation's table. Every column
+    /// when the table or a name is unknown, so the per-row checks that read
+    /// the mask err toward a change mattering.
+    fn columns_mask<'n>(
+        &self,
+        relation_oid: Oid,
+        names: impl IntoIterator<Item = &'n EcoString>,
+    ) -> ColumnMask {
+        match self.tables.get1(&relation_oid) {
+            Some(table) => {
+                ColumnMask::columns_named(table, names.into_iter().map(EcoString::as_str))
+                    .unwrap_or_else(|| ColumnMask::all(table))
+            }
+            None => ColumnMask::every(),
+        }
+    }
+
     fn table_admission_build(&self, bound_update: TableUpdateQuery<'_>) -> TableAdmission {
         let table_node = bound_update.table;
         let source = bound_update.source;
@@ -308,6 +325,7 @@ impl AdmissionContext<'_> {
         let eval_strategy = update_eval_strategy_classify(branch, source);
         let is_single_table = branch.is_single_table();
         let has_limit = self.query.has_limit;
+        let link_columns = self.columns_mask(relation_oid, &bound_update.predicates.link_columns);
         let mut update_query = UpdateQuery {
             fingerprint: self.query.fingerprint,
             ordinal: 0,
@@ -318,11 +336,14 @@ impl AdmissionContext<'_> {
             predicates: bound_update.predicates,
             has_limit,
             eval_strategy,
-            limit_window_columns: self.limit_window_columns(table_name),
+            limit_window_columns: self
+                .columns_mask(relation_oid, &self.limit_window_columns(table_name)),
             order_by_keys: self.order_by_keys(table_name, is_single_table, source),
             change_dependent: false,
             pg_batchable: self.pg_batchable(branch, eval_strategy),
-            predicate_columns: predicate_columns_collect(branch, table_name),
+            predicate_columns: self
+                .columns_mask(relation_oid, &predicate_columns_collect(branch, table_name)),
+            link_columns,
             read_columns: self.read_columns(relation_oid),
             is_single_table,
             compiled_where: self.compiled_where(branch, table_name, eval_strategy),
@@ -657,6 +678,45 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    /// A full admission carries each reference's link columns as a mask over
+    /// its table, for the per-row check of whether an UPDATE changed one.
+    #[test]
+    fn test_update_query_link_columns_mask_follows_the_table() {
+        let tables = catalog();
+        let sql = "SELECT * FROM a JOIN b ON b.id = a.x";
+        let bound =
+            Arc::new(ResolvedQuery::parse_resolve(sql, &tables, &["public"]).expect("resolve"));
+        let analysis = query_admission_analyze(
+            AdmissionQuery {
+                bound: &bound,
+                decorrelated: None,
+                fingerprint: Fingerprint::from_raw(1),
+                has_limit: false,
+                join_region: None,
+            },
+            &HashSet::new(),
+            &tables,
+            AdmissionDepth::Full,
+        )
+        .expect("analyze");
+        let mut links: Vec<(String, Vec<usize>)> = analysis
+            .tables
+            .iter()
+            .map(|admission| {
+                (
+                    admission.table_name.to_string(),
+                    admission.update_query.link_columns.iter().collect(),
+                )
+            })
+            .collect();
+        links.sort();
+        assert_eq!(
+            links,
+            [("a".to_owned(), vec![1]), ("b".to_owned(), vec![0])],
+            "a links on x, b on id"
+        );
     }
 
     /// Each update query's table with its link columns.

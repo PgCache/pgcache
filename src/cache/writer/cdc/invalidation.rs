@@ -224,15 +224,6 @@ fn from_clause_uncached_invalidates(
     !update_query.is_single_table && row_relevant(update_query, table_metadata, event)
 }
 
-fn columns_changed<'a>(
-    columns: impl IntoIterator<Item = &'a EcoString>,
-    row_changes: &RowChanges,
-) -> bool {
-    columns
-        .into_iter()
-        .any(|c| row_changes.get(c.as_str()).is_some_and(|cc| cc.changed))
-}
-
 /// Whether a query must be invalidated when the row exists in cache.
 fn row_cached_invalidates(
     update_query: &UpdateQuery,
@@ -268,7 +259,7 @@ fn limit_window_move_invalidates(
 ) -> bool {
     let windowed =
         update_query.has_limit && matches!(update_query.source, UpdateQuerySource::FromClause);
-    if !windowed || !columns_changed(&update_query.limit_window_columns, row_changes) {
+    if !windowed || !row_changes.any_changed(&update_query.limit_window_columns) {
         return false;
     }
     // PGC-336: the row can only affect this query's window if it is (or was)
@@ -276,7 +267,7 @@ fn limit_window_move_invalidates(
     // can't see the pre-image cheaply, so stay conservative; otherwise the
     // predicate truth is stable and a row that fails it can neither be in nor
     // enter the window.
-    if columns_changed(&update_query.predicate_columns, row_changes) {
+    if row_changes.any_changed(&update_query.predicate_columns) {
         return true;
     }
     // PGC-334: a promotion can only push already-cached rows down — the
@@ -287,18 +278,18 @@ fn limit_window_move_invalidates(
         && !window_move_is_promotion(update_query, table_metadata, row_data, row_changes)
 }
 
+/// A link column the lookup delivered no flag for counts as changed (→
+/// invalidate): the safe direction, since assuming unchanged could skip a
+/// required invalidation and serve stale data.
 fn link_columns_changed(update_query: &UpdateQuery, row_changes: &RowChanges) -> bool {
-    update_query.predicates.link_columns.iter().any(|column| {
-        // Missing column would mean the query links on a column that wasn't
-        // projected — a builder invariant violation. Default to changed
-        // (→ invalidate): the safe direction, since assuming unchanged could
-        // skip a required invalidation and serve stale data.
-        debug_assert!(
-            row_changes.contains_key(column.as_str()),
-            "link column {column} missing from row_changes projection"
-        );
-        row_changes.get(column.as_str()).is_none_or(|cc| cc.changed)
-    })
+    debug_assert!(
+        update_query
+            .link_columns
+            .iter()
+            .all(|index| row_changes.column(index).is_some()),
+        "link column missing from the row_changes projection"
+    );
+    !row_changes.all_unchanged(&update_query.link_columns)
 }
 
 /// Whether a query must be invalidated on the toast-fallback path without
@@ -316,11 +307,13 @@ pub(super) fn toast_fallback_structural_invalidate(
 ) -> bool {
     // Constraint/predicate evaluation reads an elided column → nothing
     // below (nor the caller's membership eval) can be trusted.
-    if update_query
-        .predicate_columns
-        .iter()
-        .any(|c| toasted_columns.contains(c))
-    {
+    // A toasted name the table doesn't know can't be ruled out either.
+    if toasted_columns.iter().any(|name| {
+        table_metadata
+            .columns
+            .get(name)
+            .is_none_or(|column| update_query.predicate_columns.contains(column.index()))
+    }) {
         return true;
     }
     match update_query.source {

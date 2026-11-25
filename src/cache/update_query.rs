@@ -1,10 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(feature = "proxy")]
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use ecow::EcoString;
 use iddqd::{IdHashItem, id_upcast};
 use rootcause::Report;
+#[cfg(feature = "proxy")]
+use smallvec::SmallVec;
 
 use crate::cache::{CacheError, CacheResult};
 use crate::catalog::ColumnMask;
@@ -69,22 +73,117 @@ pub struct OrderByKey {
     pub nulls_first: bool,
 }
 
-/// Per-column result of the CDC row-change lookup. `changed` mirrors the
-/// original `IS DISTINCT FROM` projection; the ordering fields are populated
-/// only for columns in the relation's `limit_order_columns` union and feed the
+/// One column's result of the CDC row-change lookup. `changed` mirrors the
+/// `IS DISTINCT FROM` projection; the ordering fields are populated only for
+/// columns in the relation's `limit_order_columns` union and feed the
 /// window-direction check (PGC-334). `old_less_than_new` is `None` when either side
 /// is NULL (or the projection wasn't emitted) — consumers treat that as
 /// unknown and stay conservative.
+#[cfg(feature = "proxy")]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct ColumnChange {
-    pub changed: bool,
-    pub old_less_than_new: Option<bool>,
-    pub old_is_null: bool,
+pub(super) struct ColumnChange {
+    pub(super) changed: bool,
+    pub(super) old_less_than_new: Option<bool>,
+    pub(super) old_is_null: bool,
 }
 
-/// Column → change info for one CDC UPDATE row, from `query_row_changes` or
-/// the batched segment eval.
-pub(super) type RowChanges = HashMap<EcoString, ColumnChange>;
+/// What one CDC UPDATE did to its row's columns, by column index
+/// (`ColumnMetadata::index`), from `query_row_changes` or the batched segment
+/// eval. A column the lookup delivered a flag for is in exactly one of
+/// `changed` and `unchanged`; one it did not deliver is in neither, so each
+/// check reads the mask that errs its own way.
+#[cfg(feature = "proxy")]
+#[derive(Debug, Clone, Default)]
+pub(super) struct RowChanges {
+    changed: ColumnMask,
+    unchanged: ColumnMask,
+    /// Old-versus-new ordering, for the limit-order columns only.
+    order: SmallVec<[(usize, ColumnOrder); 2]>,
+}
+
+#[cfg(feature = "proxy")]
+#[derive(Debug, Clone, Copy, Default)]
+struct ColumnOrder {
+    old_less_than_new: Option<bool>,
+    old_is_null: bool,
+}
+
+#[cfg(feature = "proxy")]
+impl RowChanges {
+    /// No flags yet, sized for a table of `columns` columns.
+    pub(super) fn with_len(columns: usize) -> Self {
+        Self {
+            changed: ColumnMask::with_len(columns),
+            unchanged: ColumnMask::with_len(columns),
+            order: SmallVec::new(),
+        }
+    }
+
+    /// Record the flag the lookup delivered for column `index`.
+    pub(super) fn changed_set(&mut self, index: usize, changed: bool) {
+        if changed {
+            self.changed.set(index);
+            self.unchanged.remove(index);
+        } else {
+            self.unchanged.set(index);
+            self.changed.remove(index);
+        }
+    }
+
+    pub(super) fn old_less_than_new_set(&mut self, index: usize, less_than: Option<bool>) {
+        self.order_update(index, |order| order.old_less_than_new = less_than);
+    }
+
+    pub(super) fn old_is_null_set(&mut self, index: usize, is_null: bool) {
+        self.order_update(index, |order| order.old_is_null = is_null);
+    }
+
+    fn order_update(&mut self, index: usize, update: impl FnOnce(&mut ColumnOrder)) {
+        match self.order.iter_mut().find(|(column, _)| *column == index) {
+            Some((_, order)) => update(order),
+            None => {
+                let mut order = ColumnOrder::default();
+                update(&mut order);
+                self.order.push((index, order));
+            }
+        }
+    }
+
+    /// Whether a delivered flag says one of `columns` changed.
+    pub(super) fn any_changed(&self, columns: &ColumnMask) -> bool {
+        columns.intersects(&self.changed)
+    }
+
+    /// Whether every one of `columns` was delivered as unchanged.
+    pub(super) fn all_unchanged(&self, columns: &ColumnMask) -> bool {
+        columns.is_subset_of(&self.unchanged)
+    }
+
+    /// The columns delivered as unchanged.
+    pub(super) fn unchanged(&self) -> &ColumnMask {
+        &self.unchanged
+    }
+
+    /// Column `index`'s change, or `None` when the lookup delivered no flag
+    /// for it.
+    pub(super) fn column(&self, index: usize) -> Option<ColumnChange> {
+        let changed = self.changed.contains(index);
+        if !changed && !self.unchanged.contains(index) {
+            return None;
+        }
+        let order = self
+            .order
+            .iter()
+            .find(|(column, _)| *column == index)
+            .map(|(_, order)| *order)
+            .unwrap_or_default();
+        Some(ColumnChange {
+            changed,
+            old_less_than_new: order.old_less_than_new,
+            old_is_null: order.old_is_null,
+        })
+    }
+}
 
 /// Whether an update query was derived from a direct table or a subquery table
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -160,7 +259,7 @@ pub struct UpdateQuery {
     /// Columns from ORDER BY / WHERE / HAVING that define the LIMIT window.
     /// Populated only when `has_limit`; consumed by row_cached_invalidation_check
     /// to detect updates that may demote a cached row out of the window (PGC-94).
-    pub limit_window_columns: HashSet<EcoString>,
+    pub limit_window_columns: ColumnMask,
     /// The full ORDER BY key spec when every key is a plain local column and
     /// the shape is a single-table FromClause SELECT without GROUP BY / HAVING
     /// / DISTINCT. Lets the window check tell promotions (row can only rise —
@@ -185,7 +284,10 @@ pub struct UpdateQuery {
     /// unchanged-toast UPDATE that elides one of these and can't be repaired
     /// makes every eval verdict for this query untrustworthy, forcing
     /// invalidation (PGC-264).
-    pub predicate_columns: HashSet<EcoString>,
+    pub predicate_columns: ColumnMask,
+    /// `predicates.link_columns` as a mask over the relation's table, for the
+    /// per-row check of whether an UPDATE changed one.
+    pub link_columns: ColumnMask,
     /// This relation's columns the query reads anywhere: select list,
     /// predicates, ON, GROUP BY, ORDER BY, subqueries, stars expanded. An
     /// UPDATE that keeps its PK and changes none of them leaves the query's
@@ -320,10 +422,12 @@ pub struct UpdateQueries {
     /// A fingerprint is in a set when any of its update queries qualifies.
     pub always_check: FingerprintSet,
     pub has_limit_from: FingerprintSet,
-    /// Refcounted union of `predicate_columns` over `has_limit_from`. Lets the
-    /// UPDATE narrowing decide in O(changed cols) whether a change could move a
-    /// row out of some limit window (then it expands to `has_limit_from`).
-    limit_predicate_columns: HashMap<EcoString, usize>,
+    /// Union of `predicate_columns` over `has_limit_from`, refcounted per
+    /// column index in `limit_predicate_counts`. Lets the UPDATE narrowing
+    /// decide in one mask test whether a change could move a row out of some
+    /// limit window (then it expands to `has_limit_from`).
+    limit_predicate_columns: ColumnMask,
+    limit_predicate_counts: Vec<usize>,
     /// Refcounted union of `order_by_keys` columns over `has_limit_from`. The
     /// row-change SQL projects old-vs-new ordering for exactly these columns
     /// (PGC-334); columns of queries with `order_by_keys == None` are excluded
@@ -356,7 +460,8 @@ impl UpdateQueries {
             eval_index: ConstraintIndex::new(),
             always_check: FingerprintSet::default(),
             has_limit_from: FingerprintSet::default(),
-            limit_predicate_columns: HashMap::new(),
+            limit_predicate_columns: ColumnMask::default(),
+            limit_predicate_counts: Vec::new(),
             limit_order_columns: HashMap::new(),
             epoch: 0,
             change_dependent_count: 0,
@@ -447,11 +552,7 @@ impl UpdateQueries {
                 if added {
                     self.has_limit_from.insert(fp);
                 }
-                Self::column_refcounts_account(
-                    &mut self.limit_predicate_columns,
-                    q.predicate_columns.iter(),
-                    added,
-                );
+                self.limit_predicate_account(&q.predicate_columns, added);
                 Self::column_refcounts_account(
                     &mut self.limit_order_columns,
                     q.order_by_keys.iter().flatten().map(|k| &k.column),
@@ -462,6 +563,28 @@ impl UpdateQueries {
         if !added {
             self.always_check.remove(&fp);
             self.has_limit_from.remove(&fp);
+        }
+    }
+
+    /// Count (`added`) or uncount a limit query's predicate columns, keeping
+    /// `limit_predicate_columns` the set of columns with a count.
+    fn limit_predicate_account(&mut self, columns: &ColumnMask, added: bool) {
+        for index in columns.iter() {
+            if self.limit_predicate_counts.len() <= index {
+                self.limit_predicate_counts.resize(index + 1, 0);
+            }
+            let Some(count) = self.limit_predicate_counts.get_mut(index) else {
+                continue;
+            };
+            if added {
+                *count += 1;
+                self.limit_predicate_columns.set(index);
+            } else {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.limit_predicate_columns.remove(index);
+                }
+            }
         }
     }
 
@@ -501,10 +624,9 @@ impl UpdateQueries {
     /// Whether any column the UPDATE changed is a predicate column of some
     /// `has_limit` FromClause query — i.e. the change could push a row out of a
     /// limit window, so the invalidation pass must expand to `has_limit_from`.
-    pub fn limit_predicate_changed(&self, row_changes: &RowChanges) -> bool {
-        row_changes
-            .iter()
-            .any(|(c, cc)| cc.changed && self.limit_predicate_columns.contains_key(c))
+    #[cfg(feature = "proxy")]
+    pub(super) fn limit_predicate_changed(&self, row_changes: &RowChanges) -> bool {
+        row_changes.any_changed(&self.limit_predicate_columns)
     }
 
     /// Whether any query over this relation needs `query_row_changes` to decide
@@ -766,6 +888,75 @@ mod tests {
             .iter()
             .any(|key| key.fingerprint == FINGERPRINT)
             || subsumer_for(queries, "x")
+    }
+
+    fn mask(indexes: &[usize]) -> ColumnMask {
+        let mut mask = ColumnMask::with_len(2);
+        for &index in indexes {
+            mask.set(index);
+        }
+        mask
+    }
+
+    /// A column the lookup delivered no flag for is neither changed nor
+    /// unchanged, so a check for a change skips it and a check that nothing
+    /// changed fails on it; the ordering projections ride with the flag.
+    #[test]
+    fn test_row_changes_keep_an_undelivered_column_out_of_both_sets() {
+        let mut changes = RowChanges::with_len(3);
+        changes.changed_set(0, false);
+        changes.changed_set(1, true);
+        changes.old_less_than_new_set(1, Some(true));
+        changes.old_is_null_set(2, true);
+
+        assert!(changes.any_changed(&mask(&[0, 1])));
+        assert!(!changes.any_changed(&mask(&[0])));
+        assert!(!changes.any_changed(&mask(&[2])), "no flag delivered");
+        assert!(changes.all_unchanged(&mask(&[0])));
+        assert!(changes.all_unchanged(&mask(&[])));
+        assert!(!changes.all_unchanged(&mask(&[0, 1])));
+        assert!(!changes.all_unchanged(&mask(&[2])), "no flag delivered");
+        assert_eq!(changes.unchanged(), &mask(&[0]));
+
+        let changed = changes.column(1).expect("flag delivered");
+        assert!(changed.changed);
+        assert_eq!(changed.old_less_than_new, Some(true));
+        assert!(!changed.old_is_null);
+        let unchanged = changes.column(0).expect("flag delivered");
+        assert!(!unchanged.changed);
+        assert_eq!(unchanged.old_less_than_new, None);
+        assert!(changes.column(2).is_none(), "ordering without a flag");
+
+        // A later flag for the same column replaces the earlier one.
+        changes.changed_set(1, false);
+        assert!(!changes.any_changed(&mask(&[1])));
+        assert!(changes.all_unchanged(&mask(&[0, 1])));
+    }
+
+    /// A limit query's window and predicate columns are masks over its
+    /// table, and the relation's union of limit predicate columns follows
+    /// the queries registered on it.
+    #[test]
+    fn test_limit_predicate_columns_follow_registered_limit_queries() {
+        let sql = "SELECT id FROM items WHERE kind = 'x' ORDER BY id";
+        let update_query = registrations(sql, true).pop().expect("one update query");
+        assert_eq!(update_query.predicate_columns, mask(&[1]));
+        assert_eq!(update_query.limit_window_columns, mask(&[0, 1]));
+        assert!(update_query.link_columns.is_empty());
+
+        let changes = |index: usize| {
+            let mut changes = RowChanges::with_len(2);
+            changes.changed_set(index, true);
+            changes.changed_set(1 - index, false);
+            changes
+        };
+        let mut queries = registered(sql, true);
+        assert!(queries.limit_predicate_changed(&changes(1)));
+        assert!(!queries.limit_predicate_changed(&changes(0)));
+        assert!(!registered(sql, false).limit_predicate_changed(&changes(1)));
+
+        queries.fingerprint_remove(FINGERPRINT);
+        assert!(!queries.limit_predicate_changed(&changes(1)));
     }
 
     /// A fingerprint is touched by an in-place UPDATE when a column its

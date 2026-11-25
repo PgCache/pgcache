@@ -247,7 +247,7 @@ fn lookup_result_apply(
     lookup_row: &LookupRow<'_>,
     row: &impl LookupCells,
 ) {
-    let mut changes = RowChanges::with_capacity(row.cell_count().saturating_sub(1));
+    let mut changes = RowChanges::with_len(table_metadata.columns.len());
     let mut old_values: Vec<(usize, Option<ByteString>)> = Vec::new();
     for idx in 1..row.cell_count() {
         let Some(name) = row.column_name(idx) else {
@@ -259,7 +259,9 @@ fn lookup_result_apply(
             }
             Some(_) => {}
             // Reserved-prefix relations never enter the batch.
-            None => row_change_column_fold(&mut changes, name, row.flag(idx), true),
+            None => {
+                row_change_column_fold(&mut changes, table_metadata, name, row.flag(idx), true);
+            }
         }
     }
     if lookup_row.wants_changes {

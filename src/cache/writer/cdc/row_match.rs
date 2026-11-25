@@ -1,5 +1,7 @@
+use smallvec::SmallVec;
+
 use crate::cache::update_query::{ColumnChange, OrderByKey, RowChanges, UpdateQuery};
-use crate::catalog::TableMetadata;
+use crate::catalog::{ColumnMetadata, TableMetadata};
 use crate::pg::protocol::ByteString;
 use crate::query::ast::BinaryOp;
 use crate::query::cast::{cast_coerced_matches, cast_target_compare, cast_target_rejects_text};
@@ -164,21 +166,27 @@ pub(super) fn window_move_is_promotion(
     let Some(keys) = &update_query.order_by_keys else {
         return false;
     };
-    if !window_changes_are_order_keys(update_query, keys, row_changes) {
+    let Some(key_indexes) = keys
+        .iter()
+        .map(|key| table_metadata.columns.get(key.column.as_str()))
+        .map(|column| column.map(ColumnMetadata::index))
+        .collect::<Option<SmallVec<[usize; 4]>>>()
+    else {
+        return false;
+    };
+    if !window_changes_are_order_keys(update_query, &key_indexes, row_changes) {
         return false;
     }
-    for key in keys.iter() {
-        let Some(change) = row_changes.get(&key.column) else {
+    for (key, &index) in keys.iter().zip(&key_indexes) {
+        let Some(change) = row_changes.column(index) else {
             return false;
         };
         if !change.changed {
             continue;
         }
-        return table_metadata
-            .columns
-            .get(key.column.as_str())
-            .and_then(|meta| row_data.get(meta.index()))
-            .is_some_and(|new_value| sort_key_move_is_forward(key, change, new_value.is_none()));
+        return row_data
+            .get(index)
+            .is_some_and(|new_value| sort_key_move_is_forward(key, &change, new_value.is_none()));
     }
     // `window_changed` held but no key registered a change — punt.
     false
@@ -189,12 +197,14 @@ pub(super) fn window_move_is_promotion(
 /// direction-analyzable.
 fn window_changes_are_order_keys(
     update_query: &UpdateQuery,
-    keys: &[OrderByKey],
+    key_indexes: &[usize],
     row_changes: &RowChanges,
 ) -> bool {
-    update_query.limit_window_columns.iter().all(|column| {
-        !row_changes.get(column).is_some_and(|cc| cc.changed)
-            || keys.iter().any(|k| k.column == *column)
+    update_query.limit_window_columns.iter().all(|index| {
+        !row_changes
+            .column(index)
+            .is_some_and(|change| change.changed)
+            || key_indexes.contains(&index)
     })
 }
 
