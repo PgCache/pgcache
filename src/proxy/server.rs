@@ -18,7 +18,7 @@ use crate::admin::admin_server_spawn;
 use crate::profiling::{runtime_build, runtime_shared_build};
 use crate::result::{MapIntoReport, ReportExt, error_chain_format};
 use crate::{
-    cache::query::CacheableQuery,
+    cache::query::{CacheableQuery, SubstitutedQuery},
     cache::{
         CacheDispatchHandle, CacheDispatchUpdater, PinnedQuery, cache_generation_start,
         cache_supervise,
@@ -126,10 +126,17 @@ fn pinned_queries_validate(
                     return None;
                 }
             };
+            let cacheable_query = match SubstitutedQuery::unparameterized(Arc::new(cacheable_query))
+            {
+                Ok(query) => query,
+                Err(e) => {
+                    let reason = e.current_context();
+                    tracing::warn!("pinned query holds a placeholder, skipping: {sql} ({reason})");
+                    return None;
+                }
+            };
             info!("pinned query validated: {sql}");
-            Some(PinnedQuery {
-                cacheable_query: Arc::new(cacheable_query),
-            })
+            Some(PinnedQuery { cacheable_query })
         })
         .collect()
 }
@@ -552,6 +559,20 @@ mod tests {
         assert_ne!(
             result[0].cacheable_query.tree(),
             result[1].cacheable_query.tree()
+        );
+    }
+
+    #[test]
+    fn test_pinned_queries_validate_placeholder_skipped() {
+        let settings = test_settings(Some(vec![
+            "SELECT * FROM users WHERE id = $1".to_owned(),
+            "SELECT * FROM orders".to_owned(),
+        ]));
+        let result = pinned_queries_validate(&settings, &FunctionCatalog::default());
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].cacheable_query.tree().sql(),
+            "SELECT * FROM orders"
         );
     }
 

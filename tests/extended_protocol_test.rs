@@ -543,3 +543,36 @@ async fn test_typed_text_parameters_share_a_served_shape() -> Result<(), Error> 
     }
     Ok(())
 }
+
+/// A read whose placeholder no value binds is origin's to refuse, under
+/// either protocol: the writer is never asked to resolve it, so it registers
+/// and populates nothing for it.
+#[tokio::test]
+async fn test_unbound_placeholder_read_never_reaches_the_writer() -> Result<(), Error> {
+    const INT4: u32 = 23;
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "create table unbound_items (id integer primary key, data text)",
+        &[],
+    )
+    .await?;
+    let sql = "select id, data from unbound_items where id = $1";
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+
+    let before = ctx.metrics().await?;
+    let simple = client.query(sql).await?;
+    assert_eq!(simple.error_sqlstate().as_deref(), Some("42P02"));
+    let extended = client.extended_query_text(sql, &[]).await?;
+    assert_eq!(extended.error_sqlstate().as_deref(), Some("08P01"));
+    ctx.cache_settle().await?;
+    let after = ctx.metrics().await?;
+    assert_eq!(metrics_delta(&before, &after).cache_writer_resolves, 0);
+
+    // The same text with its value bound is cached as usual.
+    client.extended_query_text(sql, &[(INT4, "1")]).await?;
+    ctx.cache_settle().await?;
+    let m = ctx.metrics().await?;
+    client.extended_query_text(sql, &[(INT4, "1")]).await?;
+    let _ = assert_cache_hit(&mut ctx, m).await?;
+    Ok(())
+}

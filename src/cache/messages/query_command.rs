@@ -13,7 +13,7 @@ use crate::cache::serve_decision::AdmitAction;
 use crate::cache::types::{SharedQueryShape, SharedResolvedQuery};
 use crate::cache::{
     CacheError, CacheMessage, Report,
-    query::{CacheableQuery, RequestQuery, RowLimit},
+    query::{RequestQuery, RowLimit, SubstitutedQuery},
     query_cache::QueryType,
 };
 use crate::oid::Oid;
@@ -95,7 +95,7 @@ fn query_data(
 /// the alias, and replies with the canonical fingerprint.
 pub struct ResolveRequest {
     pub session_key: SessionKey,
-    pub cacheable_query: Arc<CacheableQuery>,
+    pub cacheable_query: SubstitutedQuery,
     /// The session's search_path and literal settings: bare names resolve
     /// on the path, date-time literals canonicalise under the settings.
     pub keying: Arc<KeyingSettings>,
@@ -117,7 +117,7 @@ pub struct RegisterRequest {
     /// The key the request resolved under: its alias holds the binding the
     /// Resolve command made.
     pub session_key: SessionKey,
-    pub cacheable_query: Arc<CacheableQuery>,
+    pub cacheable_query: SubstitutedQuery,
     pub keying: Arc<KeyingSettings>,
     pub started_at: Instant,
     /// Writer sends subsumption result back so the dispatch can route the held request.

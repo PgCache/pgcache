@@ -61,7 +61,7 @@ impl CacheDispatch {
                 }
             }
             let fingerprint = match self
-                .session_key_resolve(session_key, Arc::clone(&pq.cacheable_query), &keying)
+                .session_key_resolve(session_key, pq.cacheable_query.clone(), &keying)
                 .await
             {
                 Some(fingerprint) => fingerprint,
@@ -92,7 +92,7 @@ impl CacheDispatch {
             self.register_send(RegisterRequest {
                 fingerprint,
                 session_key,
-                cacheable_query: Arc::clone(&pq.cacheable_query),
+                cacheable_query: pq.cacheable_query.clone(),
                 keying: Arc::clone(&keying),
                 started_at: Instant::now(),
                 subsumption_tx,
@@ -122,7 +122,7 @@ impl CacheDispatch {
         admit_action: AdmitAction,
     ) -> CacheResult<()> {
         let Ok(cacheable_query) = msg.query.substituted() else {
-            debug!("register {fingerprint}: bind values do not substitute; forwarding");
+            debug!("register {fingerprint}: a placeholder no value binds; forwarding");
             self.metrics_miss_record(fingerprint);
             return msg.forward();
         };

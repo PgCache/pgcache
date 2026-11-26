@@ -18,7 +18,9 @@ use crate::cache::admission::{
 };
 use crate::cache::messages::RegisterRequest;
 use crate::cache::mv::{query_has_join, query_has_window};
-use crate::cache::query::{CacheabilityError, CacheableQuery, query_tree_has_stable_call};
+use crate::cache::query::{
+    CacheabilityError, CacheableQuery, SubstitutedQuery, query_tree_has_stable_call,
+};
 use crate::cache::refusals::TableRefusal;
 use crate::cache::types::{AliasResolution, ReadFacts, SharedQueryShape, SharedResolvedQuery};
 use crate::cache::update_query::{UpdateQueries, UpdateQuery};
@@ -280,9 +282,10 @@ fn function_refusal(error: CacheError) -> Report<CacheError> {
 /// the one registration asserts on both come from here.
 async fn query_bind_canonical(
     core: &mut WriterCore,
-    query: &CacheableQuery,
+    query: &SubstitutedQuery,
     keying: &KeyingSettings,
 ) -> CacheResult<CanonicalBinding> {
+    let query = query.cacheable();
     // The session terms the proxy folded take their literals first (PGC-580),
     // so the canonical form holds the values the read was keyed on.
     let substituted;
@@ -354,7 +357,7 @@ async fn query_bind_canonical(
 /// binding that produced it for the registration to reuse.
 pub(super) async fn query_fingerprint_resolve(
     core: &mut WriterCore,
-    query: &CacheableQuery,
+    query: &SubstitutedQuery,
     keying: &KeyingSettings,
 ) -> CacheResult<(Fingerprint, AliasResolution)> {
     let CanonicalBinding {

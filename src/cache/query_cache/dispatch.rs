@@ -21,7 +21,7 @@ use crate::cache::messages::{
 use crate::cache::mv::MvMeta;
 use crate::cache::mv_shape::ShapeGate;
 use crate::cache::privileges::PrivilegeCheck;
-use crate::cache::query::{CacheableQuery, RowLimit};
+use crate::cache::query::{RowLimit, SubstitutedQuery};
 use crate::cache::reference_settings;
 use crate::cache::refusals::Refusal;
 use crate::cache::reg_bucket::RegRateBucket;
@@ -174,7 +174,7 @@ impl CacheDispatch {
     pub(super) async fn session_key_resolve(
         &self,
         session_key: SessionKey,
-        cacheable_query: Arc<CacheableQuery>,
+        cacheable_query: SubstitutedQuery,
         keying: &Arc<KeyingSettings>,
     ) -> Option<Fingerprint> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -483,7 +483,7 @@ impl CacheDispatch {
             return None;
         }
         let Ok(cacheable_query) = msg.query.substituted() else {
-            debug!("session key {session_key} has bind values that do not substitute; forwarding");
+            debug!("session key {session_key} has a placeholder no value binds; forwarding");
             return None;
         };
         let fingerprint = self

@@ -26,7 +26,7 @@ use super::{
     OriginReadHalf, OriginWriteHalf, QueryTelemetry, RawDecision, RawForwardCause,
     RawForwardReason, TransactionForwardReason, WriteLog, forward_cause, origin_connect,
 };
-use crate::cache::query::CacheableQuery;
+use crate::cache::query::SubstitutedQuery;
 use crate::catalog::SharedFunctionCatalog;
 #[cfg(feature = "fault-injection")]
 use crate::pg::protocol::encode::notice_response_encode;
@@ -328,7 +328,7 @@ async fn handle_connection(
                         // gate's fingerprint matches the post-bind form the
                         // cache is registered under.
                         let bound = concerned.then(|| read_query_bound(&msg)).flatten();
-                        let read_query = bound.as_ref().map_or(cq.tree(), CacheableQuery::tree);
+                        let read_query = bound.as_ref().map_or(cq.tree(), SubstitutedQuery::tree);
                         let read = concerned
                             .then(|| {
                                 let key = session_key.unwrap_or_else(|| {
@@ -557,14 +557,14 @@ pub async fn connection_task(
 /// there is nothing to substitute (simple protocol / no parameters) or the
 /// substitution fails — the caller then reasons about the placeholder form,
 /// which yields no ranges and forwards conservatively.
-fn read_query_bound(msg: &CacheMessage) -> Option<CacheableQuery> {
+fn read_query_bound(msg: &CacheMessage) -> Option<SubstitutedQuery> {
     let CacheMessage::QueryParameterized(_, cq, parameters, _) = msg else {
         return None;
     };
     if parameters.is_empty() {
         return None;
     }
-    cq.cacheable().parameters_replace(parameters).ok()
+    SubstitutedQuery::bind(cq.cacheable(), parameters).ok()
 }
 
 /// Test-only forward tag (`PGCACHE_FAULT_FORWARD_NOTICE`): a cacheable read

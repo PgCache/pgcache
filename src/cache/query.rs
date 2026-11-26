@@ -19,6 +19,7 @@ mod cacheability;
 mod digested;
 mod limit;
 mod request;
+mod substituted;
 
 use cacheability::{query_cacheable, references_system_catalog};
 #[cfg(feature = "proxy")]
@@ -30,6 +31,7 @@ pub(crate) use cacheability::{
 pub use digested::DigestedQuery;
 pub use limit::{RowLimit, limit_is_sufficient, limit_rows_needed};
 pub use request::RequestQuery;
+pub use substituted::SubstitutedQuery;
 
 // Each variant names the item that triggered it: pgcache-fit's per-statement
 // detail and the proxy's passthrough log both print it (never the SQL body).
@@ -94,8 +96,9 @@ error_set! {
 
 /// A query that passed the cacheability check, held as the rope (ADR-057).
 /// The field is private so `try_new` (and the invariant-preserving
-/// `parameters_replace`) are the only ways to construct one — a
-/// `CacheableQuery` in hand is proof of validation.
+/// `parameters_replace`, which [`SubstitutedQuery::bind`] alone calls) are
+/// the only ways to construct one — a `CacheableQuery` in hand is proof of
+/// validation.
 #[derive(Debug, Clone)]
 pub struct CacheableQuery {
     tree: QueryTree,
@@ -187,7 +190,7 @@ impl CacheableQuery {
     /// constant-folds, so the result inherits this query's validation. The
     /// fragments follow their nodes to the substituted tree: none holds a
     /// parameter, so each lands in one place.
-    pub fn parameters_replace(
+    fn parameters_replace(
         &self,
         parameters: &QueryParameters,
     ) -> AstTransformResult<CacheableQuery> {

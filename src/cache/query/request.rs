@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::cache::query::{CacheableQuery, DigestedQuery, QueryParameters, RowLimit};
+use crate::cache::query::{DigestedQuery, QueryParameters, RowLimit, SubstitutedQuery};
 use crate::query::SessionKey;
 use crate::query::ast::rope::QueryTree;
 use crate::query::keying_settings::KeyingSettings;
@@ -56,15 +56,13 @@ impl RequestQuery {
     }
 
     /// The query with its bind values in place: what the writer resolves
-    /// and registers.
-    pub fn substituted(&self) -> AstTransformResult<Arc<CacheableQuery>> {
+    /// and registers. An error when a placeholder has no value, which is
+    /// every placeholder of a read that binds none.
+    pub fn substituted(&self) -> AstTransformResult<SubstitutedQuery> {
+        let cacheable = self.cacheable.cacheable();
         match &self.parameters {
-            None => Ok(Arc::clone(self.cacheable.cacheable())),
-            Some(parameters) => self
-                .cacheable
-                .cacheable()
-                .parameters_replace(parameters)
-                .map(Arc::new),
+            None => SubstitutedQuery::unparameterized(Arc::clone(cacheable)),
+            Some(parameters) => SubstitutedQuery::bind(cacheable, parameters),
         }
     }
 }
@@ -75,6 +73,7 @@ mod tests {
     use postgres_types::Type as PgType;
 
     use super::*;
+    use crate::cache::query::CacheableQuery;
     use crate::catalog::FunctionCatalog;
     use crate::oid::TypeOid;
     use crate::query::ast::{SessionDigest, query_tree_parse};
@@ -182,7 +181,18 @@ mod tests {
         let query = cacheable("SELECT id FROM users WHERE id = 1");
         let request = RequestQuery::new(query.clone(), empty_params());
         let substituted = request.substituted().expect("substitute");
-        assert!(Arc::ptr_eq(&substituted, query.cacheable()));
+        assert!(Arc::ptr_eq(substituted.cacheable(), query.cacheable()));
+    }
+
+    #[test]
+    fn test_substituted_refuses_a_placeholder_when_nothing_binds() {
+        let query = cacheable("SELECT id FROM users WHERE id = $1");
+        assert!(
+            RequestQuery::new(query.clone(), empty_params())
+                .substituted()
+                .is_err()
+        );
+        assert!(RequestQuery::unparameterized(query).substituted().is_err());
     }
 
     #[test]

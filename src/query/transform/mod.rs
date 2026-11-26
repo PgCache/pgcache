@@ -10,6 +10,7 @@ mod term_eval;
 mod term_fold;
 mod values;
 
+use ecow::EcoString;
 use error_set::error_set;
 use rootcause::Report;
 
@@ -20,6 +21,8 @@ error_set! {
         MissingTable,
         #[display("Parameter index {index} out of bounds (have {count} parameters)")]
         ParameterOutOfBounds { index: usize, count: usize },
+        #[display("Parameter {placeholder} has no bind value")]
+        ParameterUnbound { placeholder: EcoString },
         #[display("Invalid parameter placeholder: {placeholder}")]
         InvalidParameterPlaceholder { placeholder: String },
         #[display("Invalid UTF-8 in parameter value")]

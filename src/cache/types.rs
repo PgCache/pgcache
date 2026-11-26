@@ -26,7 +26,7 @@ use crate::query::ast::rope::QueryTree;
 use crate::query::transform::{query_tree_setting_names, query_tree_term_fragments};
 use crate::query::update::ReadRelations;
 use crate::{
-    cache::{CacheError, CacheResult, memo::ResultMemo, mv::MvMeta, query::CacheableQuery},
+    cache::{CacheError, CacheResult, memo::ResultMemo, mv::MvMeta, query::SubstitutedQuery},
     catalog::{Catalog, RelationName, TableMetadata},
     query::{
         Fingerprint, FingerprintDashMap, QueryShape, SessionKeyDashMap,
@@ -737,5 +737,5 @@ pub struct CachedQueryView {
 
 /// A pre-validated pinned query, ready for registration.
 pub struct PinnedQuery {
-    pub cacheable_query: Arc<CacheableQuery>,
+    pub cacheable_query: SubstitutedQuery,
 }
