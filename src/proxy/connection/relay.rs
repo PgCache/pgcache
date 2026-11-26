@@ -37,6 +37,7 @@ use crate::proxy::client_stream::{ClientSocket, ClientStream, OwnedClientReadHal
 use crate::proxy::query::{Action, ForwardReason, handle_query};
 use crate::proxy::session_settings::SessionSettings;
 use crate::proxy::{ConnectionError, ConnectionResult, ProxyMode, ProxyStatus};
+use crate::query::ast::SessionDigest;
 use crate::query::guc::Guc;
 use crate::query::transform::SessionTermError;
 use crate::query::write::StatementEffects;
@@ -275,14 +276,14 @@ async fn handle_connection(
                 // parameterized read is keyed on its placeholders and values,
                 // never on a substituted tree.
                 let session_key = match &msg {
-                    CacheMessage::Query(_, cq) => Some(keying.session_key(cq.tree())),
+                    CacheMessage::Query(_, cq) => Some(keying.session_key(cq.session_digest())),
                     CacheMessage::QueryParameterized(_, cq, parameters, _)
                         if parameters.is_empty() =>
                     {
-                        Some(keying.session_key(cq.tree()))
+                        Some(keying.session_key(cq.session_digest()))
                     }
                     CacheMessage::QueryParameterized(_, cq, parameters, _) => {
-                        Some(keying.session_key_with_parameters(cq.tree(), parameters))
+                        Some(keying.session_key_with_parameters(cq.session_digest(), parameters))
                     }
                     CacheMessage::Explain(..) => None,
                 };
@@ -330,8 +331,9 @@ async fn handle_connection(
                         let read_query = bound.as_ref().map_or(cq.tree(), CacheableQuery::tree);
                         let read = concerned
                             .then(|| {
-                                let key =
-                                    session_key.unwrap_or_else(|| keying.session_key(read_query));
+                                let key = session_key.unwrap_or_else(|| {
+                                    keying.session_key(SessionDigest::of(read_query))
+                                });
                                 state.dispatch_handle.cached_query_read_facts(key)
                             })
                             .flatten();
@@ -562,7 +564,7 @@ fn read_query_bound(msg: &CacheMessage) -> Option<CacheableQuery> {
     if parameters.is_empty() {
         return None;
     }
-    cq.parameters_replace(parameters).ok()
+    cq.cacheable().parameters_replace(parameters).ok()
 }
 
 /// Test-only forward tag (`PGCACHE_FAULT_FORWARD_NOTICE`): a cacheable read

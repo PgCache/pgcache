@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::cache::query::{CacheableQuery, QueryParameters, RowLimit};
+use crate::cache::query::{CacheableQuery, DigestedQuery, QueryParameters, RowLimit};
 use crate::query::SessionKey;
 use crate::query::ast::rope::QueryTree;
 use crate::query::keying_settings::KeyingSettings;
@@ -13,13 +13,13 @@ use crate::query::transform::AstTransformResult;
 
 #[derive(Debug)]
 pub struct RequestQuery {
-    cacheable: Arc<CacheableQuery>,
+    cacheable: DigestedQuery,
     /// `None` when the query has no values to substitute.
     parameters: Option<QueryParameters>,
 }
 
 impl RequestQuery {
-    pub fn new(cacheable: Arc<CacheableQuery>, parameters: QueryParameters) -> Self {
+    pub fn new(cacheable: DigestedQuery, parameters: QueryParameters) -> Self {
         let parameters = (!parameters.is_empty()).then_some(parameters);
         Self {
             cacheable,
@@ -27,7 +27,7 @@ impl RequestQuery {
         }
     }
 
-    pub fn unparameterized(cacheable: Arc<CacheableQuery>) -> Self {
+    pub fn unparameterized(cacheable: DigestedQuery) -> Self {
         Self {
             cacheable,
             parameters: None,
@@ -43,9 +43,10 @@ impl RequestQuery {
     /// The proxy's key for this read under `keying`; the one the alias map
     /// is filled under, so it must match what the connection computed.
     pub fn session_key(&self, keying: &KeyingSettings) -> SessionKey {
+        let digest = self.cacheable.session_digest();
         match &self.parameters {
-            None => keying.session_key(self.tree()),
-            Some(parameters) => keying.session_key_with_parameters(self.tree(), parameters),
+            None => keying.session_key(digest),
+            Some(parameters) => keying.session_key_with_parameters(digest, parameters),
         }
     }
 
@@ -58,8 +59,12 @@ impl RequestQuery {
     /// and registers.
     pub fn substituted(&self) -> AstTransformResult<Arc<CacheableQuery>> {
         match &self.parameters {
-            None => Ok(Arc::clone(&self.cacheable)),
-            Some(parameters) => self.cacheable.parameters_replace(parameters).map(Arc::new),
+            None => Ok(Arc::clone(self.cacheable.cacheable())),
+            Some(parameters) => self
+                .cacheable
+                .cacheable()
+                .parameters_replace(parameters)
+                .map(Arc::new),
         }
     }
 }
@@ -72,11 +77,11 @@ mod tests {
     use super::*;
     use crate::catalog::FunctionCatalog;
     use crate::oid::TypeOid;
-    use crate::query::ast::query_tree_parse;
+    use crate::query::ast::{SessionDigest, query_tree_parse};
 
-    fn cacheable(sql: &str) -> Arc<CacheableQuery> {
+    fn cacheable(sql: &str) -> DigestedQuery {
         let tree = query_tree_parse(sql).expect("parse query");
-        Arc::new(
+        DigestedQuery::new(
             CacheableQuery::try_new(tree, &FunctionCatalog::default()).expect("cacheable query"),
         )
     }
@@ -175,9 +180,9 @@ mod tests {
     #[test]
     fn test_substituted_shares_the_query_when_nothing_binds() {
         let query = cacheable("SELECT id FROM users WHERE id = 1");
-        let request = RequestQuery::new(Arc::clone(&query), empty_params());
+        let request = RequestQuery::new(query.clone(), empty_params());
         let substituted = request.substituted().expect("substitute");
-        assert!(Arc::ptr_eq(&substituted, &query));
+        assert!(Arc::ptr_eq(&substituted, query.cacheable()));
     }
 
     #[test]
@@ -197,14 +202,18 @@ mod tests {
     fn test_session_key_is_the_connection_key() {
         let keying = KeyingSettings::default();
         let query = cacheable("SELECT id FROM users WHERE id = $1");
-        let bound = RequestQuery::new(Arc::clone(&query), int_params(&[b"1"]));
-        let other = RequestQuery::new(Arc::clone(&query), int_params(&[b"2"]));
+        let bound = RequestQuery::new(query.clone(), int_params(&[b"1"]));
+        let other = RequestQuery::new(query.clone(), int_params(&[b"2"]));
         assert_eq!(
             bound.session_key(&keying),
-            keying.session_key_with_parameters(query.tree(), &int_params(&[b"1"]))
+            keying
+                .session_key_with_parameters(SessionDigest::of(query.tree()), &int_params(&[b"1"]))
         );
         assert_ne!(bound.session_key(&keying), other.session_key(&keying));
-        let plain = RequestQuery::new(Arc::clone(&query), empty_params());
-        assert_eq!(plain.session_key(&keying), keying.session_key(query.tree()));
+        let plain = RequestQuery::new(query.clone(), empty_params());
+        assert_eq!(
+            plain.session_key(&keying),
+            keying.session_key(SessionDigest::of(query.tree()))
+        );
     }
 }

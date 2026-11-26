@@ -5,8 +5,8 @@ use smallvec::SmallVec;
 use tokio_util::bytes::{Bytes, BytesMut};
 
 use super::output_settings::OutputSettings;
-use super::query::CacheableQuery;
 use super::query::QueryParameters;
+use super::query::{CacheableQuery, DigestedQuery};
 use super::reply::ReplySender;
 use super::types::ServingAt;
 use crate::pg::protocol::backend::TransactionStatus;
@@ -96,13 +96,8 @@ pub struct PipelineContext {
 /// Message types for communication between proxy and cache
 #[derive(Debug)]
 pub enum CacheMessage {
-    Query(BytesMut, Arc<CacheableQuery>),
-    QueryParameterized(
-        BytesMut,
-        Arc<CacheableQuery>,
-        QueryParameters,
-        ResultFormats,
-    ),
+    Query(BytesMut, DigestedQuery),
+    QueryParameterized(BytesMut, DigestedQuery, QueryParameters, ResultFormats),
     /// `SELECT pgcache_explain(...)` — normally intercepted by the dispatch, but
     /// the second field carries the original simple-query bytes so a fallback
     /// path (cache unavailable) can still forward it to origin (which reports
@@ -124,7 +119,7 @@ impl CacheMessage {
     pub fn cacheable_query(&self) -> Option<&CacheableQuery> {
         match self {
             CacheMessage::Query(_, query) | CacheMessage::QueryParameterized(_, query, _, _) => {
-                Some(query)
+                Some(query.cacheable())
             }
             CacheMessage::Explain(..) => None,
         }

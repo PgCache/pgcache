@@ -16,8 +16,7 @@ use ecow::EcoString;
 use crate::cache::QueryParameters;
 use crate::oid::Oid;
 use crate::query::SessionKey;
-use crate::query::ast::rope::QueryTree;
-use crate::query::ast::{query_tree_session_key, query_tree_session_key_with_binds};
+use crate::query::ast::SessionDigest;
 use crate::query::literal_settings::LiteralSettings;
 use crate::query::transform::FoldedTerm;
 
@@ -69,13 +68,10 @@ pub struct KeyingSettings {
 }
 
 impl KeyingSettings {
-    /// The proxy-side key of `query` under these settings.
-    pub fn session_key(&self, query: &QueryTree) -> SessionKey {
-        self.rls_fold(query_tree_session_key(
-            query,
-            &self.search_path,
-            &self.literals,
-        ))
+    /// The proxy-side key of the query `digest` was taken from under these
+    /// settings.
+    pub fn session_key(&self, digest: SessionDigest) -> SessionKey {
+        self.rls_fold(digest.session_key(&self.search_path, &self.literals))
     }
 
     /// `key` with the RLS context and the folded term values folded in,
@@ -91,14 +87,13 @@ impl KeyingSettings {
         SessionKey::from_raw(hasher.finish())
     }
 
-    /// The key of a parameterized `query` with `parameters` still to bind.
+    /// The key of a parameterized query with `parameters` still to bind.
     pub fn session_key_with_parameters(
         &self,
-        query: &QueryTree,
+        digest: SessionDigest,
         parameters: &QueryParameters,
     ) -> SessionKey {
-        self.rls_fold(query_tree_session_key_with_binds(
-            query,
+        self.rls_fold(digest.session_key_with_binds(
             &(&parameters.values, &parameters.formats, &parameters.oids),
             &self.search_path,
             &self.literals,
@@ -109,7 +104,7 @@ impl KeyingSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::ast::{LiteralValue, query_tree_parse};
+    use crate::query::ast::{LiteralValue, SessionDigest, query_tree_parse};
     use crate::query::transform::SessionTermError;
 
     fn keying(rls: Option<RlsKeying>) -> KeyingSettings {
@@ -129,6 +124,7 @@ mod tests {
             "SELECT id FROM docs WHERE tenant = current_setting('app.tenant')::int",
         )
         .expect("parse");
+        let digest = SessionDigest::of(&tree);
         let with = |values: Vec<FoldedTerm>| KeyingSettings {
             term_values: values,
             ..keying(None)
@@ -136,17 +132,17 @@ mod tests {
         let tenant = |value: &str| {
             FoldedTerm::Value(LiteralValue::StringWithCast(value.into(), "int4".into()))
         };
-        let key = with(vec![tenant("7")]).session_key(&tree);
-        assert_eq!(key, with(vec![tenant("7")]).session_key(&tree));
-        assert_ne!(key, with(vec![tenant("8")]).session_key(&tree));
+        let key = with(vec![tenant("7")]).session_key(digest);
+        assert_eq!(key, with(vec![tenant("7")]).session_key(digest));
+        assert_ne!(key, with(vec![tenant("8")]).session_key(digest));
         assert_ne!(
             key,
             with(vec![FoldedTerm::Terms(vec![LiteralValue::String(
                 "7".into()
             )])])
-            .session_key(&tree)
+            .session_key(digest)
         );
-        assert_ne!(key, keying(None).session_key(&tree));
+        assert_ne!(key, keying(None).session_key(digest));
     }
 
     fn rls(user: &str, tenant: FoldedTerm, row_security: Option<bool>) -> RlsKeying {
@@ -169,13 +165,14 @@ mod tests {
     #[test]
     fn test_rls_fold_keys_the_session_key() {
         let tree = query_tree_parse("SELECT id FROM docs").expect("parse");
+        let digest = SessionDigest::of(&tree);
         let known = |value: &str| FoldedTerm::Value(LiteralValue::String(value.into()));
-        let plain = keying(None).session_key(&tree);
-        let alice_7 = keying(Some(rls("alice", known("7"), Some(true)))).session_key(&tree);
+        let plain = keying(None).session_key(digest);
+        let alice_7 = keying(Some(rls("alice", known("7"), Some(true)))).session_key(digest);
         assert_ne!(plain, alice_7);
         assert_eq!(
             alice_7,
-            keying(Some(rls("alice", known("7"), Some(true)))).session_key(&tree)
+            keying(Some(rls("alice", known("7"), Some(true)))).session_key(digest)
         );
         let mut republished = rls("alice", known("7"), Some(true));
         republished.relations[0].version = 2;
@@ -193,7 +190,7 @@ mod tests {
             rls("alice", known("7"), Some(false)),
             republished,
         ] {
-            assert_ne!(alice_7, keying(Some(other)).session_key(&tree));
+            assert_ne!(alice_7, keying(Some(other)).session_key(digest));
         }
     }
 }

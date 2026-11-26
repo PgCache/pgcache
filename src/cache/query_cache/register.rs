@@ -19,6 +19,7 @@ use crate::cache::types::{CachedQueryState, CachedQueryView, PinnedQuery, QueryM
 use crate::cache::{CacheError, CacheResult};
 use crate::query::Fingerprint;
 use crate::query::SessionKey;
+use crate::query::ast::SessionDigest;
 use crate::query::keying_settings::KeyingSettings;
 use crate::settings::TableVerdict;
 use crate::timing::duration_to_ns_u64;
@@ -42,7 +43,7 @@ impl CacheDispatch {
             term_values: Vec::new(),
         });
         for pq in pinned {
-            let session_key = keying.session_key(pq.cacheable_query.tree());
+            let session_key = keying.session_key(SessionDigest::of(pq.cacheable_query.tree()));
             // Dispatch would forward every read of it: do not populate it.
             let tables = pq.cacheable_query.tree().table_names();
             let verdict = self.dynamic.load().table_filter.references_verdict(tables);

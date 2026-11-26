@@ -15,7 +15,7 @@ use crate::cache::reply::ReplySender;
 use crate::cache::types::{CachedQueryState, CachedQueryView};
 use crate::pg::protocol::backend::TransactionStatus;
 use crate::proxy::{ClientSocket, ExplainSpec, ExplainTarget};
-use crate::query::ast::query_tree_convert_raw;
+use crate::query::ast::{SessionDigest, query_tree_convert_raw};
 use crate::query::keying_settings::KeyingSettings;
 use crate::query::{Fingerprint, SessionKey};
 use crate::timing::QueryTiming;
@@ -149,5 +149,5 @@ fn explain_sql_key(sql: &str, keying: &KeyingSettings) -> Option<SessionKey> {
     })
     .ok()
     .and_then(Result::ok)
-    .map(|tree| keying.session_key(&tree))
+    .map(|tree| keying.session_key(SessionDigest::of(&tree)))
 }

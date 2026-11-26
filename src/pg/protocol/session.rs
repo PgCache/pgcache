@@ -5,13 +5,11 @@
 //! stateless wire parsers in [`extended`](super::extended), which only decode a
 //! frame into a DTO.
 
-use std::sync::Arc;
-
 use ecow::EcoString;
 use tokio_util::bytes::Bytes;
 
 use super::ByteString;
-use crate::cache::query::CacheableQuery;
+use crate::cache::query::DigestedQuery;
 use crate::oid::TypeOid;
 use crate::query::write::StatementEffects;
 
@@ -19,7 +17,7 @@ use crate::query::write::StatementEffects;
 #[derive(Debug, Clone)]
 pub(crate) enum StatementType {
     /// SELECT statement that can be cached
-    Cacheable(Arc<CacheableQuery>),
+    Cacheable(DigestedQuery),
     /// Non-SELECT statement (INSERT, UPDATE, DELETE, DDL, etc.)
     NonSelect,
     /// SELECT statement that cannot be cached (complex features)

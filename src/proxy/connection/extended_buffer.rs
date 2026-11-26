@@ -3,7 +3,6 @@
 //! for what it forwards.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 
 use ecow::EcoString;
 use smallvec::SmallVec;
@@ -11,7 +10,7 @@ use tokio_util::bytes::{Bytes, BytesMut};
 use tracing::{debug, trace};
 
 use crate::cache::messages::{MessageSlices, PipelineContext, PipelineDescribe};
-use crate::cache::query::CacheableQuery;
+use crate::cache::query::DigestedQuery;
 use crate::cache::{CacheMessage, QueryParameters};
 use crate::pg::protocol::extended::parse_parameter_description;
 use crate::pg::protocol::session::{PreparedStatement, ResultFormats};
@@ -36,7 +35,7 @@ pub(super) fn buffer_effects(buffer: &ExtendedBuffer) -> SmallVec<[StatementEffe
 /// Bind/Parse by Sync time. Snapshotting per entry keeps each execute's own
 /// parameters and query.
 pub(super) struct CacheCandidate {
-    pub(super) cacheable_query: Arc<CacheableQuery>,
+    pub(super) cacheable_query: DigestedQuery,
     pub(super) parameters: QueryParameters,
     pub(super) result_formats: ResultFormats,
     /// ParameterDescription bytes, present only for a Describe('S') entry.

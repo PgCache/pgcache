@@ -351,7 +351,7 @@ impl ConnectionState {
         }
 
         let cacheable_query = match &stmt.sql_type {
-            StatementType::Cacheable(query) => Arc::clone(query),
+            StatementType::Cacheable(query) => query.clone(),
             StatementType::NonSelect
             | StatementType::UncacheableSelect
             | StatementType::ParseError => return None,

@@ -8,7 +8,8 @@ use super::cacheability_memo::{CacheabilityCache, SqlTextHash};
 use super::explain::{ExplainSpec, explain_spec_extract};
 use crate::{
     cache::query::{
-        CacheableQuery, query_tree_has_user_function, query_tree_has_volatile_function_except,
+        CacheableQuery, DigestedQuery, query_tree_has_user_function,
+        query_tree_has_volatile_function_except,
     },
     catalog::{FunctionCatalog, schema_is_builtin},
     query::ast::rope::{Function, NodeKind, QueryTree, View},
@@ -133,7 +134,7 @@ pub(super) enum Action {
     /// A forwarded statement, with everything it does to the connection's
     /// tracked state (write log, isolation, block boundary).
     Forward(ForwardReason, StatementEffects),
-    CacheCheck(Arc<CacheableQuery>),
+    CacheCheck(DigestedQuery),
     /// `SELECT pgcache_explain(...)` — route to the cache to explain a cached
     /// query's cache-side plan rather than forward to origin (PGC-345).
     Explain(Arc<ExplainSpec>),
@@ -245,7 +246,7 @@ pub(super) fn analyze(
                 Action::Explain(Arc::new(spec))
             } else {
                 match CacheableQuery::classify(&query, function_catalog.as_ref()) {
-                    Ok(cacheable_query) => Action::CacheCheck(Arc::new(cacheable_query)),
+                    Ok(cacheable_query) => Action::CacheCheck(DigestedQuery::new(cacheable_query)),
                     Err(cacheability_error) => {
                         debug!(%cacheability_error, "uncacheable SELECT");
                         // A volatile (or unknown) function anywhere in the query
@@ -385,7 +386,7 @@ mod tests {
             panic!("expected a cacheable verdict for a plain SELECT");
         };
         assert!(
-            Arc::ptr_eq(&a, &b),
+            Arc::ptr_eq(a.cacheable(), b.cacheable()),
             "both connections must share one interned payload"
         );
     }

@@ -16,6 +16,7 @@ use crate::query::transform::{
 };
 
 mod cacheability;
+mod digested;
 mod limit;
 mod request;
 
@@ -26,6 +27,7 @@ pub(crate) use cacheability::{
     query_tree_has_volatile_function_except,
 };
 
+pub use digested::DigestedQuery;
 pub use limit::{RowLimit, limit_is_sufficient, limit_rows_needed};
 pub use request::RequestQuery;
 
