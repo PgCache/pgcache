@@ -33,7 +33,7 @@ mod value_key;
 use index::{Membership, SubsumptionClass};
 
 #[cfg(feature = "proxy")]
-pub(crate) use point::{ColumnForms, row_value_forms};
+pub(crate) use point::{ColumnForms, ProbeRow, row_value_forms};
 
 /// `HashMap` keyed by an id type with the passthrough identity hasher.
 type IdMap<K, V> = HashMap<K, V, BuildIdHasher<K>>;

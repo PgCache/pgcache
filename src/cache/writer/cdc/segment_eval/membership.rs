@@ -20,7 +20,7 @@ use crate::cache::{CacheError, CacheResult, MapIntoReport};
 use crate::catalog::TableMetadata;
 use crate::oid::Oid;
 use crate::pg::protocol::ByteString;
-use crate::query::constraint_index::row_value_forms;
+use crate::query::constraint_index::{ProbeRow, row_value_forms};
 use crate::query::transform::{membership_batch_into, membership_unnest_into};
 use crate::query::{Fingerprint, FingerprintMap, FingerprintSet};
 use crate::result::error_chain_format;
@@ -157,7 +157,7 @@ fn batch_candidates_collect<'a>(
     let mut local: Vec<Fingerprint> = Vec::new();
     for (_, row) in rows {
         update_queries.eval_candidates_into(
-            |column| row_value_forms(table_metadata, row, column),
+            |column| row_value_forms(table_metadata, ProbeRow::Complete(row), column),
             candidates,
         );
         let mut has_rest = false;

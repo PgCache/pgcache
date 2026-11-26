@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use super::value_key::ValueKey;
 use super::{ConstraintIndex, IdSet};
-use crate::catalog::TableMetadata;
+use crate::catalog::{ColumnMetadata, TableMetadata};
 use crate::id_hash::IdHashable;
 use crate::pg::protocol::ByteString;
 use crate::query::ast::LiteralValue;
@@ -38,6 +38,45 @@ type ClassForms = SmallVec<[ColumnForms; 2]>;
 /// Per-class collection of `ColumnKeys`, same shape and rationale as `ClassForms`.
 type ClassKeys = SmallVec<[ColumnKeys; 2]>;
 
+/// A row image to probe with, and what an empty slot of it means. An image
+/// that knows a column is NULL probes only the entries a NULL can satisfy;
+/// one that does not know the column probes every entry constraining it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ProbeRow<'a> {
+    /// Every column carries its value: an empty slot is SQL NULL.
+    Complete(&'a [Option<ByteString>]),
+    /// Values at the `known` positions only, an empty slot there SQL NULL.
+    Partial {
+        row: &'a [Option<ByteString>],
+        known: &'a [usize],
+    },
+    /// Only the primary key is the image's own: whatever else the slice
+    /// holds belongs to another version of the row.
+    KeyOnly(&'a [Option<ByteString>]),
+}
+
+/// What a row image holds for one column.
+enum ProbeValue<'a> {
+    Value(&'a str),
+    Null,
+    Unknown,
+}
+
+impl<'a> ProbeRow<'a> {
+    fn value(self, meta: &ColumnMetadata) -> ProbeValue<'a> {
+        let (row, known, null_known) = match self {
+            Self::Complete(row) => (row, true, true),
+            Self::Partial { row, known } => (row, known.contains(&meta.index()), true),
+            Self::KeyOnly(row) => (row, meta.is_primary_key, false),
+        };
+        match row.get(meta.index()) {
+            Some(Some(bytes)) if known => ProbeValue::Value(bytes.as_str()),
+            Some(None) if known && null_known => ProbeValue::Null,
+            Some(_) | None => ProbeValue::Unknown,
+        }
+    }
+}
+
 /// Coerce a CDC row's value for `column` into the point-probe forms: every
 /// keyable interpretation of the wire text, as `Equal` ranges. A present
 /// value always yields its lexical `String` form, plus a `Float` form when it
@@ -48,22 +87,26 @@ type ClassKeys = SmallVec<[ColumnKeys; 2]>;
 /// strips to `Comparison(val, Eq, String("42"))`), and a `String` row form
 /// finds it while the `Float` form finds the ordinary `val = 42` entry.
 ///
-/// An absent column, SQL NULL, or unchanged-TOAST yields `[Unknown]` — a
-/// wildcard that matches every entry constraining the column (conservative,
-/// never under-returns). The forms mirror the row-text comparator's row
-/// interpretation, so the precise check downstream agrees.
+/// A known SQL NULL yields `[Null]`: no comparison holds on it, so it
+/// reaches only the entries no comparison placed (`IS NULL`, a cast, an
+/// unkeyable literal). A column the image does not know, or the table does
+/// not have, yields `[Unknown]` — a wildcard that matches every entry
+/// constraining the column (conservative, never under-returns). The forms
+/// mirror the row-text comparator's row interpretation, so the precise check
+/// downstream agrees.
 pub(crate) fn row_value_forms(
     table_metadata: &TableMetadata,
-    row_data: &[Option<ByteString>],
+    row: ProbeRow<'_>,
     column: &str,
 ) -> ColumnForms {
     let Some(meta) = table_metadata.columns.get(column) else {
         return [Some(ColumnRange::Unknown), None, None];
     };
-    let Some(Some(bytes)) = row_data.get(meta.index()) else {
-        return [Some(ColumnRange::Unknown), None, None];
+    let text = match row.value(meta) {
+        ProbeValue::Value(text) => text,
+        ProbeValue::Null => return [Some(ColumnRange::Null), None, None],
+        ProbeValue::Unknown => return [Some(ColumnRange::Unknown), None, None],
     };
-    let text = bytes.as_str();
     let kind = ValueKind::of_type(&meta.data_type);
     // One slot per reinterpretation. A fourth would not fit `[_; 3]` — a
     // deliberate compile-time gate on growing the inline capacity.
@@ -190,11 +233,18 @@ impl<K: IdHashable + Copy> ConstraintIndex<K> {
                 .map(|c| col_forms_fn(c.as_str()))
                 .collect();
             // Equality-pure entries (in `class.equality`) are reachable only
-            // through this bucket. Per column, collect the `ValueKey`s of its
-            // `Equal` forms; an empty set (Unknown / non-keyable) is a wildcard
-            // for that position. All columns keyed → probe the small cartesian
-            // product of joint tuples; any wildcard → scan the bucket, matching
+            // through this bucket, and none of them holds on a NULL column.
+            // Per column, collect the `ValueKey`s of its `Equal` forms; an
+            // empty set (Unknown / non-keyable) is a wildcard for that
+            // position. All columns keyed → probe the small cartesian product
+            // of joint tuples; any wildcard → scan the bucket, matching
             // non-wildcard positions against their key sets.
+            let null_column = col_forms.iter().any(|forms| {
+                forms
+                    .iter()
+                    .flatten()
+                    .any(|r| matches!(r, ColumnRange::Null))
+            });
             let key_sets: ClassKeys = col_forms
                 .iter()
                 .map(|forms| {
@@ -211,7 +261,9 @@ impl<K: IdHashable + Copy> ConstraintIndex<K> {
                     })
                 })
                 .collect();
-            if key_sets.iter().all(|ks| ks.iter().any(Option::is_some)) {
+            if null_column {
+                // No equality entry: only the complex ones below.
+            } else if key_sets.iter().all(|ks| ks.iter().any(Option::is_some)) {
                 value_key_tuples(&key_sets, |tuple| {
                     if let Some(fps) = class.equality.get(tuple) {
                         candidates.extend(fps.iter().copied().map(&project));

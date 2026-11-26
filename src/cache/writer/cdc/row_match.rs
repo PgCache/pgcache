@@ -271,8 +271,11 @@ mod tests {
     use super::*;
     use crate::catalog::{ColumnCollation, ColumnMetadata, ColumnPosition, TypeModifier};
     use crate::oid::TypeOid;
+    use crate::query::Fingerprint;
     use crate::query::ast::LiteralValue;
     use crate::query::cast::CastTarget;
+    use crate::query::constraint_index::{ConstraintIndex, ProbeRow, row_value_forms};
+    use crate::query::constraints::TableRanges;
 
     // Row layout: [id INT4 (PK), name TEXT, created_at TIMESTAMP].
     fn fixture_table() -> TableMetadata {
@@ -534,5 +537,101 @@ mod tests {
         // `name::int4 > 100` matches when name="500".
         let constraint = name_int4(BinaryOp::GreaterThan, 100);
         assert!(constraint_matches(constraint, &row(Some("500"), None)));
+    }
+
+    /// The eval index offers a row to every query whose filters it meets,
+    /// with NULL columns probed as NULL rather than as unknown (ADR-037): a
+    /// query the probe dropped would never be maintained for the row.
+    #[test]
+    fn test_index_probe_offers_every_query_the_row_matches() {
+        let table = fixture_table();
+        let name = |op: BinaryOp, value: &str| {
+            constraint(
+                "name",
+                ColumnConstraintKind::Comparison {
+                    op,
+                    value: LiteralValue::String(value.into()).into(),
+                },
+            )
+        };
+        let name_null = |test: NullTest| constraint("name", ColumnConstraintKind::NullTest(test));
+        let created_null =
+            |test: NullTest| constraint("created_at", ColumnConstraintKind::NullTest(test));
+        let created_after = constraint(
+            "created_at",
+            ColumnConstraintKind::Comparison {
+                op: BinaryOp::GreaterThan,
+                value: LiteralValue::String("2023-06-01 00:00:00".into()).into(),
+            },
+        );
+        let name_in = constraint(
+            "name",
+            ColumnConstraintKind::AnyOf(vec![
+                LiteralValue::String("alice".into()).into(),
+                LiteralValue::String("bob".into()).into(),
+            ]),
+        );
+        let filter_sets: Vec<Vec<TableConstraint>> = vec![
+            vec![],
+            vec![name(BinaryOp::Equal, "alice")],
+            vec![name(BinaryOp::NotEqual, "alice")],
+            vec![name(BinaryOp::GreaterThan, "a")],
+            vec![name(BinaryOp::LessThanOrEqual, "zzz")],
+            vec![name_in.clone()],
+            vec![name_null(NullTest::IsNull)],
+            vec![name_null(NullTest::IsNotNull)],
+            vec![name_int4(BinaryOp::Equal, 42)],
+            vec![created_after.clone()],
+            vec![created_null(NullTest::IsNull)],
+            vec![id_equals(1)],
+            vec![id_equals(1), name(BinaryOp::Equal, "alice")],
+            vec![id_equals(1), name_null(NullTest::IsNull)],
+            vec![id_equals(1), name_null(NullTest::IsNotNull)],
+            vec![id_equals(2), name_null(NullTest::IsNull)],
+            vec![name(BinaryOp::Equal, "alice"), created_after.clone()],
+            vec![
+                name(BinaryOp::Equal, "alice"),
+                created_null(NullTest::IsNull),
+            ],
+            vec![name_null(NullTest::IsNull), created_null(NullTest::IsNull)],
+            vec![name_null(NullTest::IsNull), created_after],
+            vec![name_in, created_null(NullTest::IsNotNull)],
+        ];
+        let fingerprint = |position: usize| Fingerprint::from_raw(position as u64 + 1);
+        let mut index = ConstraintIndex::<Fingerprint>::new();
+        for (position, filters) in filter_sets.iter().enumerate() {
+            index.insert(fingerprint(position), &TableRanges::build(filters));
+        }
+
+        let rows = [
+            row(Some("alice"), Some("2024-01-15 09:00:00")),
+            row(Some("42"), Some("2020-01-15 09:00:00")),
+            row(None, Some("2024-01-15 09:00:00")),
+            row(Some("alice"), None),
+            row(None, None),
+        ];
+        for row in &rows {
+            let candidates =
+                index.candidates_point(|c| row_value_forms(&table, ProbeRow::Complete(row), c));
+            for (position, filters) in filter_sets.iter().enumerate() {
+                if row_constraints_match(filters, &table, row) {
+                    assert!(
+                        candidates.contains(&fingerprint(position)),
+                        "{filters:?} matches {row:?}"
+                    );
+                }
+            }
+        }
+
+        // The NULLs narrow the probe: a row with neither value is offered
+        // only to the queries no comparison keeps it out of.
+        let nulls =
+            index.candidates_point(|c| row_value_forms(&table, ProbeRow::Complete(&rows[4]), c));
+        assert!(!nulls.contains(&fingerprint(1)), "name = 'alice'");
+        assert!(!nulls.contains(&fingerprint(5)), "name IN ('alice', 'bob')");
+        assert!(
+            !nulls.contains(&fingerprint(12)),
+            "id = 1 AND name = 'alice'"
+        );
     }
 }

@@ -19,7 +19,7 @@ use crate::cache::writer::core::WriterCore;
 use crate::catalog::TableMetadata;
 use crate::oid::Oid;
 use crate::pg::protocol::ByteString;
-use crate::query::constraint_index::row_value_forms;
+use crate::query::constraint_index::{ProbeRow, row_value_forms};
 use crate::query::{Fingerprint, FingerprintSet};
 use crate::settings::CachePolicy;
 
@@ -43,11 +43,13 @@ pub(super) struct RowEvent<'a> {
 /// set (cleared first) so the CDC hot path reuses the allocation across rows
 /// (PGC-341/344). The in-place matcher (`update_queries_execute_batch`, filtered
 /// to LocalEval) and the memo-eviction pass (`memo_frame_accumulate`) share one
-/// probe. Leaves `out` empty when the relation has no cached queries.
+/// probe. A column `row` does not know matches every query constraining it,
+/// so a removed row's image over-returns where it is incomplete and never
+/// under-returns. Leaves `out` empty when the relation has no cached queries.
 pub(super) fn eval_candidates_into(
     core: &WriterCore,
     relation_oid: Oid,
-    row: &[Option<ByteString>],
+    row: ProbeRow<'_>,
     out: &mut FingerprintSet,
 ) {
     match (

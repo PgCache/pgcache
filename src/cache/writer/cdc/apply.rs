@@ -25,15 +25,8 @@ use crate::cache::{CacheError, CacheResult, ReportExt};
 use crate::catalog::TableMetadata;
 use crate::oid::Oid;
 use crate::pg::protocol::ByteString;
+use crate::query::constraint_index::ProbeRow;
 use crate::query::{Fingerprint, FingerprintSet};
-
-/// Where an UPDATE's old-image candidates are probed from.
-enum OldImageProbe<'a> {
-    /// A complete old image: probe its real values.
-    Exact(&'a [Option<ByteString>]),
-    /// Only the PK is known: wildcard over the other columns.
-    PkOnly(&'a [Option<ByteString>]),
-}
 
 /// Old-image candidates, probed once and reused by both the symmetric memo
 /// eviction and the MV removed-row dirty-mark (ADR-045 — avoids a second
@@ -42,33 +35,20 @@ enum OldImageProbe<'a> {
 /// PK-only wildcard fallback, same never-under-return.
 fn old_image_probe<'a>(
     update: RelationUpdate<'a>,
-    old_image: Option<&'a [Option<ByteString>]>,
+    recovered: Option<ProbeRow<'a>>,
     replica_identity_full: bool,
     pk_changed: bool,
-) -> OldImageProbe<'a> {
-    match old_image {
-        Some(old_image) => OldImageProbe::Exact(old_image),
+) -> ProbeRow<'a> {
+    match recovered {
+        Some(recovered) => recovered,
         // REPLICA IDENTITY FULL: the 'O' tuple IS the authoritative complete
         // old image — probe it directly (rung 0; the overlay ladder is skipped
         // for FULL relations in the segment pre-pass).
         None if replica_identity_full && !update.key_data.is_empty() => {
-            OldImageProbe::Exact(update.key_data)
+            ProbeRow::Complete(update.key_data)
         }
-        None => OldImageProbe::PkOnly(update.removed_probe_row(pk_changed)),
-    }
-}
-
-fn old_image_candidates_into(
-    core: &WriterCore,
-    relation_oid: Oid,
-    probe: OldImageProbe<'_>,
-    out: &mut FingerprintSet,
-) {
-    match probe {
-        OldImageProbe::Exact(row) => eval_candidates_into(core, relation_oid, row, out),
-        OldImageProbe::PkOnly(row) => {
-            core.eval_candidates_removed_into(relation_oid, row, true, out)
-        }
+        // The old non-PK values are gone: only the PK is the old row's.
+        None => ProbeRow::KeyOnly(update.removed_probe_row(pk_changed)),
     }
 }
 
@@ -81,17 +61,17 @@ fn old_image_candidates_into(
 fn update_candidates_probe(
     core: &mut WriterCore,
     update: RelationUpdate<'_>,
-    old_image: OldImageProbe<'_>,
+    old_image: ProbeRow<'_>,
 ) -> (FingerprintSet, FingerprintSet) {
     let mut local_candidates = core.candidate_set_take();
     eval_candidates_into(
         core,
         update.relation_oid,
-        update.new_row_data,
+        ProbeRow::Complete(update.new_row_data),
         &mut local_candidates,
     );
     let mut old_candidates = core.candidate_set_take();
-    old_image_candidates_into(core, update.relation_oid, old_image, &mut old_candidates);
+    eval_candidates_into(core, update.relation_oid, old_image, &mut old_candidates);
     (local_candidates, old_candidates)
 }
 
@@ -420,7 +400,12 @@ impl WriterCdc {
         // matcher, and the memo eviction pass below all consume this candidate
         // set (ADR-045). Borrowed from the scratch pool and returned below.
         let mut local_candidates = core.candidate_set_take();
-        eval_candidates_into(core, relation_oid, row_data, &mut local_candidates);
+        eval_candidates_into(
+            core,
+            relation_oid,
+            ProbeRow::Complete(row_data),
+            &mut local_candidates,
+        );
 
         let insert_event = RowEvent {
             row_data,
@@ -506,7 +491,7 @@ impl WriterCdc {
 
         let probe = old_image_probe(
             update,
-            batch.as_ref().and_then(|view| view.old_image),
+            batch.as_ref().and_then(BatchEvalView::old_image_probe),
             replica_identity_full,
             pk_changed,
         );
@@ -713,10 +698,10 @@ impl WriterCdc {
         // eval-index probe (PGC-292). Old non-PK values are gone, so PK-only.
         // Use the scratch pool like the other CDC paths (PGC-341/344).
         let mut removed_candidates = core.candidate_set_take();
-        core.eval_candidates_removed_into(
+        eval_candidates_into(
+            core,
             relation_oid,
-            update.removed_probe_row(pk_changed),
-            true,
+            ProbeRow::KeyOnly(update.removed_probe_row(pk_changed)),
             &mut removed_candidates,
         );
         core.mv_dirty_mark_candidates(relation_oid, &removed_candidates, ChangeRelevance::All);
@@ -810,14 +795,19 @@ impl WriterCdc {
             row_data,
         } = row;
 
-        if !core.cache.tables.contains_key1(&relation_oid) {
+        let Some(replica_identity_full) = core
+            .cache
+            .tables
+            .get1(&relation_oid)
+            .map(|table_metadata| table_metadata.replica_identity_full)
+        else {
             error!("No table metadata found for relation_oid: {}", relation_oid);
             crate::metrics::handles()
                 .cdc
                 .handle_delete_seconds
                 .record(start.elapsed().as_secs_f64());
             return Ok(());
-        }
+        };
 
         // Buffer the delete for the frame flush (PGC-228).
         self.frame_cache_delete(core, relation_oid, row_data)
@@ -830,8 +820,12 @@ impl WriterCdc {
         let mut del_candidates = core.candidate_set_take();
         let old_image = batch
             .as_ref()
-            .and_then(|view| view.old_image)
-            .unwrap_or(row_data);
+            .and_then(BatchEvalView::old_image_probe)
+            .unwrap_or(if replica_identity_full {
+                ProbeRow::Complete(row_data)
+            } else {
+                ProbeRow::KeyOnly(row_data)
+            });
         eval_candidates_into(core, relation_oid, old_image, &mut del_candidates);
         memo_frame_accumulate(
             core,

@@ -13,6 +13,7 @@ use crate::cache::writer::frame::FrameRowEvent;
 use crate::catalog::TableMetadata;
 use crate::oid::Oid;
 use crate::pg::protocol::ByteString;
+use crate::query::constraint_index::ProbeRow;
 
 mod lookup;
 mod membership;
@@ -91,8 +92,8 @@ struct RelationBatch {
 }
 
 /// A recovered pre-event row: full width, `known` the positions it carries
-/// real values for. Elsewhere `None` is unknown, which probes as the
-/// `Unknown` wildcard.
+/// the row's values for, NULL included. Elsewhere `None` is unknown, which
+/// probes as the `Unknown` wildcard.
 pub(super) struct OldImage {
     pub(super) row: Vec<Option<ByteString>>,
     pub(super) known: Vec<usize>,
@@ -163,7 +164,15 @@ pub(super) struct BatchEvalView<'a> {
     pub(super) old_image_absent: bool,
 }
 
-impl BatchEvalView<'_> {
+impl<'a> BatchEvalView<'a> {
+    /// The recovered old image as a probe row.
+    pub(super) fn old_image_probe(&self) -> Option<ProbeRow<'a>> {
+        self.old_image.map(|row| ProbeRow::Partial {
+            row,
+            known: self.old_image_known,
+        })
+    }
+
     /// Whether `update_query` was batch-evaluated (consult `hit` instead of a
     /// per-row round-trip). A rest query outside both covered sets falls back
     /// to the per-row path, whose `if !matched` guard skips it exactly as the

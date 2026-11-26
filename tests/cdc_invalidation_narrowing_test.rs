@@ -339,3 +339,59 @@ async fn test_narrowing_memo_evicted_on_predicate_leave_shrink() -> Result<(), E
     assert_eq!(res.len(), 3, "expected exactly 1 row (id=2), got {res:?}");
     Ok(())
 }
+
+/// A row whose constrained column is NULL is no candidate of the queries
+/// comparing that column (ADR-037): a write to it leaves their memos
+/// serving. The row still enters and leaves such a query as the column moves
+/// between NULL and the query's value.
+#[tokio::test]
+async fn test_narrowing_null_column_row_keeps_equality_memo() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(
+        "CREATE TABLE items (id INT PRIMARY KEY, owner INT, label TEXT)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "INSERT INTO items (id, owner, label) VALUES (1,10,'a'),(2,NULL,'b')",
+        &[],
+    )
+    .await?;
+    let by_owner = "SELECT id, label FROM items WHERE owner = 10 ORDER BY id";
+    // Keeps the NULL-owner row in the cache table, so its old image is
+    // recovered with the NULL known.
+    let by_id = "SELECT id, label FROM items WHERE id = 2";
+
+    ctx.simple_query(by_id).await?;
+    ctx.simple_query(by_owner).await?;
+    ctx.cache_settle().await?;
+    warm_until_memoized(&mut ctx, by_owner).await?;
+
+    ctx.origin_query("UPDATE items SET label = 'b2' WHERE id = 2", &[])
+        .await?;
+    ctx.cdc_apply_settle().await?;
+    let before = ctx.metrics().await?;
+    let res = ctx.simple_query(by_owner).await?;
+    assert_row_at(&res, 1, &[("id", "1"), ("label", "a")])?;
+    let after = ctx.metrics().await?;
+    assert_eq!(
+        after.cache_memo_hits,
+        before.cache_memo_hits + 1,
+        "a write to a NULL-owner row left owner 10's memo serving"
+    );
+
+    ctx.origin_query("UPDATE items SET owner = 10 WHERE id = 2", &[])
+        .await?;
+    ctx.cdc_apply_settle().await?;
+    let res = ctx.simple_query(by_owner).await?;
+    assert_row_at(&res, 1, &[("id", "1"), ("label", "a")])?;
+    assert_row_at(&res, 2, &[("id", "2"), ("label", "b2")])?;
+
+    ctx.origin_query("UPDATE items SET owner = NULL WHERE id = 1", &[])
+        .await?;
+    ctx.cdc_apply_settle().await?;
+    let res = ctx.simple_query(by_owner).await?;
+    assert_row_at(&res, 1, &[("id", "2"), ("label", "b2")])?;
+    assert_eq!(res.len(), 3, "expected exactly 1 row (id=2), got {res:?}");
+    Ok(())
+}

@@ -254,10 +254,11 @@ impl WriterCore {
         index_positions: &[usize],
     ) {
         let mut values = self.toast_overlay_pool.pop().unwrap_or_default();
+        // A position the row is too narrow for stays out: it is not a NULL.
         values.extend(
             index_positions
                 .iter()
-                .map(|&p| (p, row_data.get(p).cloned().flatten())),
+                .filter_map(|&p| row_data.get(p).map(|value| (p, value.clone()))),
         );
         let displaced = self
             .batch_old_image_overlay

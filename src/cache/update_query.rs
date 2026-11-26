@@ -408,7 +408,7 @@ pub struct UpdateQueries {
     /// this relation — LocalEval and PgEval alike (PGC-292). Probed point-wise
     /// (`eval_candidates_into`) to narrow CDC per-row work: the upsert matcher
     /// (`update_queries_execute_batch`, which filters to LocalEval after the
-    /// probe), the memo-eviction pass, and `mv_dirty_mark_removed_row`. Queries
+    /// probe), the memo-eviction pass, and MV dirty-marking. Queries
     /// with no/partial extractable constraints land in the unconstrained class
     /// and are returned for every row, so narrowing never drops a true match
     /// (no stale reads).
@@ -790,7 +790,7 @@ mod tests {
     use crate::id_hash::BuildIdHasher;
     use crate::oid::TypeOid;
     use crate::pg::protocol::ByteString;
-    use crate::query::constraint_index::row_value_forms;
+    use crate::query::constraint_index::{ProbeRow, row_value_forms};
     use crate::query::constraints::TableConstraint;
 
     const FINGERPRINT: Fingerprint = Fingerprint::from_raw(0x5eed);
@@ -863,7 +863,10 @@ mod tests {
         let table = items();
         let row: Vec<Option<ByteString>> = vec![Some("1".into()), Some(kind.into())];
         let mut candidates = FingerprintSet::default();
-        queries.eval_candidates_into(|c| row_value_forms(&table, &row, c), &mut candidates);
+        queries.eval_candidates_into(
+            |c| row_value_forms(&table, ProbeRow::Complete(&row), c),
+            &mut candidates,
+        );
         candidates.contains(&FINGERPRINT)
     }
 

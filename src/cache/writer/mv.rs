@@ -29,9 +29,6 @@ use crate::cache::{
     types::CachedQueryState,
 };
 use crate::oid::Oid;
-use crate::pg::protocol::ByteString;
-use crate::query::constraint_index::row_value_forms;
-use crate::query::constraints::ColumnRange;
 use crate::query::{Fingerprint, FingerprintSet};
 use crate::result::error_chain_format;
 
@@ -362,63 +359,6 @@ impl WriterCore {
         if let Some(mut view) = self.state_view.cached_queries.get_mut(&fingerprint) {
             view.mv.waste_record(Instant::now());
         }
-    }
-
-    /// Dirty-mark every dirtyable MV whose constraints the removed row could
-    /// satisfy, via a point-probe over the relation's `eval_index` (PGC-292) —
-    /// O(candidates) instead of O(queries-on-relation). Used on CDC removals
-    /// (DELETE / UPDATE-out / PK-change): the old image can't be evaluated
-    /// precisely (under REPLICA IDENTITY DEFAULT it carries only the PK), so
-    /// non-PK columns probe as `Unknown` — a wildcard matching every query
-    /// constraining that column, so a query the row may have departed on a
-    /// changed non-PK column is still marked (never under-returns; preserves the
-    /// PGC-254/265 departure-safety the prior relation-wide scan provided).
-    /// `mv_dirty_mark` self-gates (Fresh and Building only).
-    ///
-    /// `pk_only` forces non-PK columns to `Unknown` even when `old_row` carries
-    /// values for them: UPDATE / UPDATE-out pass the *new* tuple (the old non-PK
-    /// values are gone), so only its PK is trustworthy. DELETE passes the genuine
-    /// old image with `pk_only = false` — exact under REPLICA IDENTITY FULL,
-    /// PK-only (via absent-column `Unknown`) under DEFAULT.
-    /// Candidate queries a *removed* row image could have belonged to: the
-    /// `eval_index` point probe on the old image. `pk_only` forces the `Unknown`
-    /// wildcard for non-PK columns, so the probe over-returns rather than
-    /// under-returns. Since PGC-255 this is the recovery ladder's *fallback* —
-    /// batch-covered events probe the recovered old image with real values
-    /// instead. Shared by MV dirty-marking and the memo-eviction pass (ADR-045).
-    ///
-    /// Fills a caller-provided scratch set (cleared first). The old-image wildcard
-    /// probe over-returns to a large set; reusing the buffer keeps that big backing
-    /// allocation instead of re-allocating it per row (PGC-341/344).
-    pub(super) fn eval_candidates_removed_into(
-        &self,
-        relation_oid: Oid,
-        old_row: &[Option<ByteString>],
-        pk_only: bool,
-        out: &mut FingerprintSet,
-    ) {
-        let (Some(update_queries), Some(table_metadata)) = (
-            self.cache.update_queries.get(&relation_oid),
-            self.cache.tables.get1(&relation_oid),
-        ) else {
-            out.clear();
-            return;
-        };
-        update_queries.eval_candidates_into(
-            |column| {
-                if pk_only
-                    && !table_metadata
-                        .columns
-                        .get(column)
-                        .is_some_and(|m| m.is_primary_key)
-                {
-                    [Some(ColumnRange::Unknown), None, None]
-                } else {
-                    row_value_forms(table_metadata, old_row, column)
-                }
-            },
-            out,
-        );
     }
 
     /// Dirty-mark a precomputed candidate set (self-gating per fingerprint).

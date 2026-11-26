@@ -1000,7 +1000,7 @@ mod point {
     };
     use crate::oid::TypeOid;
     use crate::pg::protocol::ByteString;
-    use crate::query::constraint_index::point::{ColumnForms, row_value_forms};
+    use crate::query::constraint_index::point::{ColumnForms, ProbeRow, row_value_forms};
     use crate::query::constraints::ColumnRange;
     use crate::query::typed_compare::ColumnCompare;
 
@@ -1050,8 +1050,9 @@ mod point {
 
     // Point probe: the row is an `Equal`-on-every-column degenerate query.
 
-    /// The point probe returns both null-test entries for a NULL row value and
-    /// for a present one: the precise matcher decides (never under-returns).
+    /// The point probe returns both null-test entries for an unknown row
+    /// value, a NULL one and a present one: the precise matcher decides
+    /// (never under-returns).
     #[test]
     fn test_point_probe_returns_null_test_entries() {
         let mut idx = ConstraintIndex::<Fingerprint>::new();
@@ -1059,8 +1060,11 @@ mod point {
         idx.insert(fp(2), &ranges(&[null_test("name", NullTest::IsNotNull)]));
         idx.insert(fp(3), &ranges(&[eq("name", text("x"))]));
 
-        let null_row = idx.candidates_point(|_| [Some(ColumnRange::Unknown), None, None]);
-        assert_eq!(null_row, fps([1, 2, 3]));
+        let unknown = idx.candidates_point(|_| [Some(ColumnRange::Unknown), None, None]);
+        assert_eq!(unknown, fps([1, 2, 3]));
+
+        let null = idx.candidates_point(|_| [Some(ColumnRange::Null), None, None]);
+        assert_eq!(null, fps([1, 2]), "no value equals NULL");
 
         let present = idx.candidates_point(|c| match c {
             "name" => [Some(ColumnRange::Equal(text("y").into())), None, None],
@@ -1096,8 +1100,8 @@ mod point {
         idx.insert(fp(1), &ranges(&[eq("id", int(200))])); // equality-pure bucket
         idx.insert(fp(2), &ranges(&[gt("id", int(100))])); // complex bucket
 
-        // An `Unknown` column (NULL / unchanged-TOAST) must return every entry
-        // constraining it — both buckets — never drop one.
+        // An `Unknown` column (one the row image does not know) must return
+        // every entry constraining it — both buckets — never drop one.
         let got = idx.candidates_point(|_| [Some(ColumnRange::Unknown), None, None]);
         assert!(
             got.contains(&fp(1)),
@@ -1184,7 +1188,7 @@ mod point {
             bs("10.5"),
             bs("2024-01-15"),
         ];
-        let found = idx.candidates_point(|c| row_value_forms(&t, &row, c));
+        let found = idx.candidates_point(|c| row_value_forms(&t, ProbeRow::Complete(&row), c));
         assert!(found.contains(&fp(1)), "timestamp without seconds");
         assert!(found.contains(&fp(2)), "numeric with trailing zeros");
         assert!(found.contains(&fp(3)), "date range bound with a time part");
@@ -1215,6 +1219,82 @@ mod point {
         )
     }
 
+    /// What a row image knows of a column decides how it probes: a NULL it
+    /// knows of as `Null`, a column it does not know as the wildcard.
+    #[test]
+    fn test_row_value_forms_follow_what_the_image_knows() {
+        let t = point_table();
+        let row = [bs("7"), None, bs("t")];
+        let null = |forms: ColumnForms| matches!(forms, [Some(ColumnRange::Null), None, None]);
+        let unknown =
+            |forms: ColumnForms| matches!(forms, [Some(ColumnRange::Unknown), None, None]);
+
+        assert!(null(row_value_forms(&t, ProbeRow::Complete(&row), "name")));
+        assert!(
+            unknown(row_value_forms(&t, ProbeRow::Complete(&row[..2]), "active")),
+            "a row narrower than the table does not know the column"
+        );
+
+        let partial = ProbeRow::Partial {
+            row: &row,
+            known: &[1],
+        };
+        assert!(null(row_value_forms(&t, partial, "name")));
+        assert!(unknown(row_value_forms(&t, partial, "id")));
+        assert!(unknown(row_value_forms(&t, partial, "active")));
+
+        let key_only = ProbeRow::KeyOnly(&row);
+        assert!(has_num_form(&row_value_forms(&t, key_only, "id"), 7.0));
+        assert!(unknown(row_value_forms(&t, key_only, "name")));
+        assert!(unknown(row_value_forms(&t, key_only, "active")));
+    }
+
+    /// A NULL the row image knows of reaches only the entries no comparison
+    /// placed, since every comparison is false on it; a column the image does
+    /// not know still reaches every entry constraining it.
+    #[test]
+    fn test_point_probe_null_matches_no_comparison() {
+        let t = point_table();
+        let mut idx = ConstraintIndex::<Fingerprint>::new();
+        let name_is_null = || null_test("name", NullTest::IsNull);
+        // A bound of a byte-ordered column, so the range is placed by value.
+        let after_a = || {
+            let bound = ConstraintValue::of_column(
+                ColumnCompare::new(&Type::TEXT, TextOrder::Bytes),
+                text("a"),
+            );
+            gt("name", bound)
+        };
+        idx.insert(fp(1), &ranges(&[eq("name", text("x"))]));
+        idx.insert(
+            fp(2),
+            &ranges(&[any_of("name", vec![text("x"), text("y")])]),
+        );
+        idx.insert(fp(3), &ranges(&[after_a()]));
+        idx.insert(fp(4), &ranges(&[eq("id", int(7)), eq("name", text("x"))]));
+        idx.insert(fp(5), &ranges(&[eq("id", int(7)), after_a()]));
+        idx.insert(fp(6), &ranges(&[name_is_null()]));
+        idx.insert(fp(7), &ranges(&[eq("id", int(7)), name_is_null()]));
+        idx.insert(
+            fp(8),
+            &ranges(&[cast_eq("name", CastTarget::Int4, int(42))]),
+        );
+        idx.insert(fp(9), &ranges(&[eq("id", int(7))]));
+        idx.insert(fp(10), &ranges(&[]));
+        idx.insert(fp(11), &ranges(&[eq("id", int(8)), name_is_null()]));
+
+        let row = [bs("7"), None, bs("t")];
+        let null = idx.candidates_point(|c| row_value_forms(&t, ProbeRow::Complete(&row), c));
+        assert_eq!(null, fps([6, 7, 8, 9, 10]));
+
+        let name_unknown = ProbeRow::Partial {
+            row: &row,
+            known: &[0],
+        };
+        let unknown = idx.candidates_point(|c| row_value_forms(&t, name_unknown, c));
+        assert_eq!(unknown, fps([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+    }
+
     #[test]
     fn test_row_value_forms_coercion() {
         let t = point_table();
@@ -1222,12 +1302,12 @@ mod point {
 
         // numeric column "200" → BOTH the String and Float forms (an entry may
         // be keyed under either, e.g. `id = 200` vs `id::text = '200'`).
-        let id = row_value_forms(&t, &row, "id");
+        let id = row_value_forms(&t, ProbeRow::Complete(&row), "id");
         assert!(has_str_form(&id, "200"));
         assert!(has_num_form(&id, 200.0));
 
         // text column "alice" → String form only (not numerically parseable).
-        let name = row_value_forms(&t, &row, "name");
+        let name = row_value_forms(&t, ProbeRow::Complete(&row), "name");
         assert!(has_str_form(&name, "alice"));
         assert!(!name.iter().flatten().any(|r| matches!(
             r,
@@ -1235,27 +1315,22 @@ mod point {
         )));
 
         // bool column "t" → String("t") plus Boolean(true).
-        let active = row_value_forms(&t, &row, "active");
+        let active = row_value_forms(&t, ProbeRow::Complete(&row), "active");
         assert!(has_str_form(&active, "t"));
         assert!(active.iter().flatten().any(|r| matches!(
             r,
             ColumnRange::Equal(ConstraintValue::Raw(LiteralValue::Boolean(true)))
         )));
 
-        // SQL NULL / absent column → [Unknown] (wildcard).
-        let null_row = [None, bs("bob"), bs("f")];
+        // A column the table does not have → [Unknown] (wildcard).
         assert!(matches!(
-            row_value_forms(&t, &null_row, "id"),
-            [Some(ColumnRange::Unknown), None, None]
-        ));
-        assert!(matches!(
-            row_value_forms(&t, &row, "nope"),
+            row_value_forms(&t, ProbeRow::Complete(&row), "nope"),
             [Some(ColumnRange::Unknown), None, None]
         ));
 
         // numeric-looking-but-textual: a non-numeric text yields only String.
         let bad_row = [bs("abc"), bs("bob"), bs("f")];
-        let bad = row_value_forms(&t, &bad_row, "id");
+        let bad = row_value_forms(&t, ProbeRow::Complete(&bad_row), "id");
         assert!(has_str_form(&bad, "abc"));
         assert!(!bad.iter().flatten().any(|r| matches!(
             r,
@@ -1271,7 +1346,7 @@ mod point {
         idx.insert(fp(2), &ranges(&[eq("id", int(7))]));
 
         let row = [bs("200"), bs("alice"), bs("t")];
-        let got = idx.candidates_point(|c| row_value_forms(&t, &row, c));
+        let got = idx.candidates_point(|c| row_value_forms(&t, ProbeRow::Complete(&row), c));
         assert!(got.contains(&fp(1)));
         assert!(!got.contains(&fp(2)));
     }
@@ -1290,7 +1365,7 @@ mod point {
         idx.insert(fp(3), &ranges(&[eq("id", text("7"))])); // non-matching String
 
         let row = [bs("200"), bs("alice"), bs("t")];
-        let got = idx.candidates_point(|c| row_value_forms(&t, &row, c));
+        let got = idx.candidates_point(|c| row_value_forms(&t, ProbeRow::Complete(&row), c));
         assert!(
             got.contains(&fp(1)),
             "String('200') entry found via the String form"
@@ -1316,7 +1391,7 @@ mod point {
 
         for name in ["A", "a", "C"] {
             let row = [bs("1"), bs(name), bs("t")];
-            let got = idx.candidates_point(|c| row_value_forms(&t, &row, c));
+            let got = idx.candidates_point(|c| row_value_forms(&t, ProbeRow::Complete(&row), c));
             assert!(got.contains(&fp(1)), "{name:?} must stay a candidate");
         }
     }
@@ -1334,11 +1409,11 @@ mod point {
         idx.insert(fp(1), &ranges(&[lt("name", bound)])); // name < 'B'
 
         let row = [bs("1"), bs("A"), bs("t")];
-        let got = idx.candidates_point(|c| row_value_forms(&t, &row, c));
+        let got = idx.candidates_point(|c| row_value_forms(&t, ProbeRow::Complete(&row), c));
         assert!(got.contains(&fp(1)), "'A' < 'B' in bytes");
 
         let row_hi = [bs("1"), bs("a"), bs("t")];
-        let got_hi = idx.candidates_point(|c| row_value_forms(&t, &row_hi, c));
+        let got_hi = idx.candidates_point(|c| row_value_forms(&t, ProbeRow::Complete(&row_hi), c));
         assert!(!got_hi.contains(&fp(1)), "'a' > 'B' in bytes");
     }
 }
