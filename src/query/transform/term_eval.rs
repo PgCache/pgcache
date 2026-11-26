@@ -184,6 +184,7 @@ fn fold(expr: Scalar<'_>, context: &SessionTermContext) -> Result<Folded, TermFo
             | LiteralValue::Null
             | LiteralValue::NullWithCast(_)) => Ok(Folded::Literal(value.clone())),
         },
+        ScalarKind::Placeholder(_) => Err(unfoldable("a parameter")),
         ScalarKind::TypeCast(cast) => cast_fold(cast, context),
         ScalarKind::Function(function) => {
             let name = function.name();

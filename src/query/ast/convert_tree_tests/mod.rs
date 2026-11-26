@@ -24,7 +24,7 @@ pub(super) use crate::query::ast::rope::{
 };
 pub(super) use crate::query::ast::{
     ArithmeticOp, BinaryOp, CteMaterialization, Deparse, JoinType, JsonOp, LiteralValue, MultiOp,
-    OrderDirection, ScalarOp, SetOpType, SubLinkType, UnaryOp, query_tree_parse,
+    OrderDirection, ParameterNumber, ScalarOp, SetOpType, SubLinkType, UnaryOp, query_tree_parse,
 };
 pub(super) use crate::query::cast::cast_target_deparse;
 pub(super) use crate::query::update::select_branches_with_source;
@@ -163,6 +163,28 @@ pub(super) fn literals_under<'t>(view: impl View<'t>) -> Vec<&'t LiteralValue> {
             _ => None,
         })
         .collect()
+}
+
+/// A value position: a literal, or a placeholder by its number.
+#[derive(Debug, PartialEq)]
+pub(super) enum Value {
+    Literal(LiteralValue),
+    Placeholder(u32),
+}
+
+pub(super) fn values_under<'t>(view: impl View<'t>) -> Vec<Value> {
+    view.node_ref()
+        .subtree()
+        .filter_map(|position| match position.kind() {
+            NodeKind::Literal(value) => Some(Value::Literal(value.clone())),
+            NodeKind::Placeholder(number) => Some(Value::Placeholder(number.get())),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn scalar_value(scalar: Scalar<'_>) -> Option<Value> {
+    values_under(scalar).pop()
 }
 
 /// Whether a query node sits under `select`.

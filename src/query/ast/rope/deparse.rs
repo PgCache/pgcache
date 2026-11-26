@@ -794,6 +794,9 @@ pub fn scalar_deparse_with<C: DeparseContext>(expr: Scalar<'_>, cx: &mut C, buf:
         ScalarKind::Column(column) => cx.column_deparse(column, buf),
         ScalarKind::Function(function) => function_deparse_with(function, cx, buf),
         ScalarKind::Literal(literal) => cx.literal_deparse(literal.value(), buf),
+        ScalarKind::Placeholder(placeholder) => {
+            placeholder.number().deparse(buf);
+        }
         ScalarKind::Case(case) => case_deparse_with(case, cx, buf),
         ScalarKind::Operator(operator) => {
             buf.push('(');

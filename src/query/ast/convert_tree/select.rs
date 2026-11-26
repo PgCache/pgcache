@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 
 use super::from::source_emit;
 use super::scalar::{scalar_emit, type_name_render};
-use super::where_clause::{column_ref_emit, const_value_extract, param_ref_extract, where_emit};
+use super::where_clause::{column_ref_emit, const_value_extract, param_ref_number, where_emit};
 use super::window::{order_by_emit, window_defs_extract};
 use super::{ExpressionScope, ParseContext, RawCte, cte_raw};
 use crate::query::ast::raw::{
@@ -15,7 +15,7 @@ use crate::query::ast::raw::{
     string_node_value,
 };
 use crate::query::ast::rope::{LimitCount, NodeKind, TreeBuilder};
-use crate::query::ast::{AstError, LiteralValue, SetOpType};
+use crate::query::ast::{AstError, LiteralValue, ParameterNumber, SetOpType};
 use crate::query::cast::{
     cast_target_from_canonical, cast_target_integer_bits, integer_bits_contain,
 };
@@ -66,6 +66,9 @@ pub(super) unsafe fn query_emit(
                 RowCount::Absent => {}
                 RowCount::Literal(literal) => {
                     builder.leaf(NodeKind::Literal(literal));
+                }
+                RowCount::Placeholder(number) => {
+                    builder.leaf(NodeKind::Placeholder(number));
                 }
                 RowCount::Expression(node) => {
                     scalar_emit(builder, node, ExpressionScope::of(&ctx))?;
@@ -337,8 +340,10 @@ const BIGINT_BITS: u32 = 64;
 enum RowCount {
     /// No clause, or one that limits nothing: `LIMIT ALL`, `LIMIT NULL`.
     Absent,
-    /// An integer or a placeholder, which a cacheable query is served by.
+    /// An integer, which a cacheable query is served by.
     Literal(LiteralValue),
+    /// A placeholder, served by once its value is bound.
+    Placeholder(ParameterNumber),
     /// Anything else, kept as written for origin to evaluate.
     Expression(NodePtr),
 }
@@ -347,7 +352,7 @@ impl RowCount {
     fn is_present(&self) -> bool {
         match self {
             RowCount::Absent => false,
-            RowCount::Literal(_) | RowCount::Expression(_) => true,
+            RowCount::Literal(_) | RowCount::Placeholder(_) | RowCount::Expression(_) => true,
         }
     }
 }
@@ -392,8 +397,8 @@ unsafe fn row_count_reduce(node: NodePtr, bits: u32) -> Option<RowCount> {
                     .filter(|value| integer_bits_contain(bits, i128::from(*value)))
                     .map(|value| RowCount::Literal(LiteralValue::Integer(value)))
             }
-            pg::NodeTag_T_ParamRef if bits == BIGINT_BITS => Some(RowCount::Literal(
-                param_ref_extract(cast::<pg::ParamRef>(node)),
+            pg::NodeTag_T_ParamRef if bits == BIGINT_BITS => Some(RowCount::Placeholder(
+                param_ref_number(cast::<pg::ParamRef>(node)),
             )),
             _ => None,
         }

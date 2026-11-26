@@ -17,7 +17,8 @@ use crate::query::ast::raw::{
 };
 use crate::query::ast::rope::{NodeKind, TreeBuilder};
 use crate::query::ast::{
-    AstError, BinaryOp, LiteralValue, MultiOp, ScalarOp, SubLinkType, UnaryOp, WhereParseError,
+    AstError, BinaryOp, LiteralValue, MultiOp, ParameterNumber, ScalarOp, SubLinkType, UnaryOp,
+    WhereParseError,
 };
 use crate::query::decimal::{Decimal, integer_spelled};
 
@@ -100,6 +101,12 @@ pub(super) unsafe fn param_ref_extract(param_ref: *const pg::ParamRef) -> Litera
     unsafe { LiteralValue::Parameter(format!("${}", (*param_ref).number).into()) }
 }
 
+/// The number of a `$n`. The lexer reads digits only, so it is never
+/// negative; `$0` is kept for origin to refuse.
+pub(super) unsafe fn param_ref_number(param_ref: *const pg::ParamRef) -> ParameterNumber {
+    unsafe { ParameterNumber::new(u32::try_from((*param_ref).number).unwrap_or(0)) }
+}
+
 // ---------- WHERE clause ----------
 
 /// A predicate, in the WHERE error domain folded into `AstError`.
@@ -134,9 +141,9 @@ pub(super) unsafe fn where_expr_emit(
                 Ok(())
             }
             pg::NodeTag_T_ParamRef => {
-                builder.leaf(NodeKind::Literal(param_ref_extract(cast::<pg::ParamRef>(
-                    node,
-                ))));
+                builder.leaf(NodeKind::Placeholder(param_ref_number(
+                    cast::<pg::ParamRef>(node),
+                )));
                 Ok(())
             }
             pg::NodeTag_T_FuncCall

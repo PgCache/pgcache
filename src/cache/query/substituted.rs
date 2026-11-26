@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
-use ecow::EcoString;
-
 use crate::cache::query::{CacheableQuery, QueryParameters};
-use crate::query::ast::LiteralValue;
+use crate::query::ast::ParameterNumber;
 use crate::query::ast::rope::{NodeKind, QueryTree};
 use crate::query::transform::{AstTransformError, AstTransformResult};
 
@@ -27,10 +25,7 @@ impl SubstitutedQuery {
 
     fn checked(query: Arc<CacheableQuery>) -> AstTransformResult<Self> {
         match tree_placeholder_first(query.tree()) {
-            Some(placeholder) => Err(AstTransformError::ParameterUnbound {
-                placeholder: placeholder.clone(),
-            }
-            .into()),
+            Some(placeholder) => Err(AstTransformError::ParameterUnbound { placeholder }.into()),
             None => Ok(Self(query)),
         }
     }
@@ -44,9 +39,9 @@ impl SubstitutedQuery {
     }
 }
 
-fn tree_placeholder_first(tree: &QueryTree) -> Option<&EcoString> {
+fn tree_placeholder_first(tree: &QueryTree) -> Option<ParameterNumber> {
     tree.nodes().find_map(|node| {
-        if let NodeKind::Literal(LiteralValue::Parameter(placeholder)) = &node.kind {
+        if let NodeKind::Placeholder(placeholder) = node.kind {
             Some(placeholder)
         } else {
             None
@@ -80,12 +75,12 @@ mod tests {
         }
     }
 
-    fn unbound_placeholder(result: AstTransformResult<SubstitutedQuery>) -> EcoString {
+    fn unbound_placeholder(result: AstTransformResult<SubstitutedQuery>) -> ParameterNumber {
         let error = result.expect_err("placeholder refused");
         let AstTransformError::ParameterUnbound { placeholder } = error.current_context() else {
             panic!("expected ParameterUnbound, got {}", error.current_context());
         };
-        placeholder.clone()
+        *placeholder
     }
 
     #[test]
@@ -106,7 +101,10 @@ mod tests {
         ] {
             let query = Arc::new(cacheable(sql));
             let placeholder = unbound_placeholder(SubstitutedQuery::unparameterized(query));
-            assert!(sql.contains(placeholder.as_str()), "{sql}: {placeholder}");
+            assert!(
+                sql.contains(&placeholder.to_string()),
+                "{sql}: {placeholder}"
+            );
         }
     }
 

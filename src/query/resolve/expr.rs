@@ -60,7 +60,7 @@ pub(super) fn scalar_resolve<'a>(
 ) -> ResolveResult<Option<OutputSource>> {
     match expr.kind() {
         ScalarKind::Column(column) => column_resolve_output(column, scope),
-        ScalarKind::Literal(_) => Ok(None),
+        ScalarKind::Literal(_) | ScalarKind::Placeholder(_) => Ok(None),
         ScalarKind::Function(function) => {
             for arg in function.args() {
                 scalar_resolve(arg, scope)?;

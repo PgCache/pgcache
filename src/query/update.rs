@@ -406,7 +406,7 @@ fn scalar_branches_collect<'t>(
     branches: &mut Vec<(Select<'t>, UpdateQuerySource)>,
 ) {
     match expr.kind() {
-        ScalarKind::Column(_) | ScalarKind::Literal(_) => {}
+        ScalarKind::Column(_) | ScalarKind::Literal(_) | ScalarKind::Placeholder(_) => {}
         ScalarKind::Function(function) => {
             for arg in function.args() {
                 scalar_branches_collect(arg, branches);

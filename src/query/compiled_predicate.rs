@@ -87,13 +87,13 @@ impl CompiledPredicate {
                                 in_table: table.name.as_str() == table_name,
                                 target: target.cloned(),
                                 op,
-                                value: value.clone(),
                                 literal: TypedLiteral::new(
                                     target
                                         .and_then(cast_target_compare)
                                         .unwrap_or_else(|| ColumnCompare::of_column(metadata)),
-                                    value,
+                                    &value,
                                 ),
+                                value: value.into_owned(),
                             })
                         },
                     );

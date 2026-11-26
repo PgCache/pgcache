@@ -220,6 +220,7 @@ fn order_key<'s>(
         OrderBySource::Expr(expr) => match expr.kind() {
             ScalarKind::Column(column) => bound.column_binding_at(column.id()),
             ScalarKind::Literal(_)
+            | ScalarKind::Placeholder(_)
             | ScalarKind::Function(_)
             | ScalarKind::Case(_)
             | ScalarKind::Operator(_)

@@ -136,7 +136,7 @@ pub(super) fn scalar_has_correlation(planner: &Planner<'_>, expr: Scalar<'_>) ->
             .elements()
             .any(|element| scalar_has_correlation(planner, element)),
         ScalarKind::TypeCast(cast) => scalar_has_correlation(planner, cast.expr()),
-        ScalarKind::Column(_) | ScalarKind::Literal(_) => false,
+        ScalarKind::Column(_) | ScalarKind::Literal(_) | ScalarKind::Placeholder(_) => false,
     }
 }
 
@@ -179,7 +179,7 @@ fn scalar_columns<'t>(expr: Scalar<'t>, out: &mut Vec<Column<'t>>) {
         }
         ScalarKind::Array(array) => array.elements().for_each(|e| scalar_columns(e, out)),
         ScalarKind::TypeCast(cast) => scalar_columns(cast.expr(), out),
-        ScalarKind::Literal(_) | ScalarKind::Subquery(_) => {}
+        ScalarKind::Literal(_) | ScalarKind::Placeholder(_) | ScalarKind::Subquery(_) => {}
     }
 }
 

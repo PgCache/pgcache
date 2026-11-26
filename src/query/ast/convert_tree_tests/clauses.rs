@@ -137,23 +137,22 @@ fn test_session_hash_leaves_out_only_a_literal_limit() {
 
 #[test]
 fn test_limit_cases() {
-    use LiteralValue::{Integer, Parameter};
+    use Value::Placeholder;
+    let rows = |rows: i64| Value::Literal(LiteralValue::Integer(rows));
     #[rustfmt::skip]
     let cases = [
-        ("count only",    "SELECT * FROM users LIMIT 10",            (Some(Integer(10)), None)),
-        ("offset only",   "SELECT * FROM users OFFSET 20",           (None, Some(Integer(20)))),
-        ("both",          "SELECT * FROM users LIMIT 10 OFFSET 20",  (Some(Integer(10)), Some(Integer(20)))),
+        ("count only",    "SELECT * FROM users LIMIT 10",            (Some(rows(10)), None)),
+        ("offset only",   "SELECT * FROM users OFFSET 20",           (None, Some(rows(20)))),
+        ("both",          "SELECT * FROM users LIMIT 10 OFFSET 20",  (Some(rows(10)), Some(rows(20)))),
         ("none",          "SELECT * FROM users",                     (None, None)),
-        ("parameter",     "SELECT * FROM users LIMIT $1",            (Some(Parameter("$1".into())), None)),
-        ("parameters",    "SELECT * FROM users LIMIT $1 OFFSET $2",  (Some(Parameter("$1".into())), Some(Parameter("$2".into())))),
+        ("parameter",     "SELECT * FROM users LIMIT $1",            (Some(Placeholder(1)), None)),
+        ("parameters",    "SELECT * FROM users LIMIT $1 OFFSET $2",  (Some(Placeholder(1)), Some(Placeholder(2)))),
     ];
     for (label, sql, expected) in cases {
         let tree = parse(sql);
         let actual = (
-            tree.root().limit_count().and_then(|l| l.literal().cloned()),
-            tree.root()
-                .limit_offset()
-                .and_then(|l| l.literal().cloned()),
+            tree.root().limit_count().and_then(scalar_value),
+            tree.root().limit_offset().and_then(scalar_value),
         );
         assert_eq!(actual, expected, "{label}: {sql}");
         assert_eq!(

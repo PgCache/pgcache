@@ -261,6 +261,7 @@ fn conjunct_is_restatable(conjunct: Where<'_>) -> bool {
                 | NodeKind::Multi { .. }
                 | NodeKind::Column { .. }
                 | NodeKind::Literal(_)
+                | NodeKind::Placeholder(_)
                 | NodeKind::Array { .. }
         )
     })

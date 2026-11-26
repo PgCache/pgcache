@@ -7,7 +7,7 @@ use ecow::EcoString;
 use crate::cache::SubqueryKind;
 use crate::query::ast::{
     BinaryOp, CteMaterialization, FrameExclusion, FrameMode, JoinType, LiteralValue, MultiOp,
-    NullOrder, OrderDirection, ScalarOp, SetOpType, SubLinkType, UnaryOp,
+    NullOrder, OrderDirection, ParameterNumber, ScalarOp, SetOpType, SubLinkType, UnaryOp,
 };
 use crate::query::cast::CastTarget;
 
@@ -155,6 +155,9 @@ pub enum NodeKind {
         exclusion: FrameExclusion,
     },
     Literal(LiteralValue),
+    /// A bind placeholder (`$1`): a value the Bind supplies, known to no
+    /// analysis until substitution puts a `Literal` in its place.
+    Placeholder(ParameterNumber),
     Column {
         table: Option<EcoString>,
         column: EcoString,
@@ -308,6 +311,7 @@ impl NodeKind {
             | NodeKind::TypeCast { .. } => 1,
             NodeKind::Star { .. }
             | NodeKind::Literal(_)
+            | NodeKind::Placeholder(_)
             | NodeKind::Column { .. }
             | NodeKind::Name(_) => 0,
             NodeKind::Table {

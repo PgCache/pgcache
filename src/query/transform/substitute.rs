@@ -14,15 +14,14 @@ use smallvec::SmallVec;
 use super::AstTransformResult;
 use super::constant_fold::literal_arithmetic_fold;
 use super::parameters::{
-    literal_value_parameters_replace, literal_value_parameters_replace_declared,
-    placeholder_row_count_literal,
+    placeholder_literal, placeholder_literal_declared, placeholder_row_count_literal,
 };
 use crate::cache::QueryParameters;
 use crate::query::ast::rope::{
     NodeKind, NodeRef, Query, QueryTree, Remap, Replacement, Replacements, Scalar, ScalarKind,
     TreeBuilder, View, Where, WhereKind,
 };
-use crate::query::ast::{BinaryOp, LiteralValue, NodeId, ScalarOp};
+use crate::query::ast::{BinaryOp, LiteralValue, NodeId, ParameterNumber, ScalarOp};
 
 /// `tree` with its placeholders bound to `parameters` and the arithmetic
 /// that exposes folded.
@@ -146,8 +145,8 @@ impl Pass<'_> {
         width: IntegerWidth,
     ) -> AstTransformResult<Option<Replacement>> {
         let kind = position.kind();
-        let folded = if let NodeKind::Literal(LiteralValue::Parameter(_)) = kind {
-            self.bound(Scalar::from_ref(position), width)?
+        let folded = if let NodeKind::Placeholder(number) = kind {
+            Some(self.bound(position.id(), *number, width)?)
         } else if let NodeKind::Operator {
             op: ScalarOp::Arithmetic(_),
         } = kind
@@ -167,12 +166,9 @@ impl Pass<'_> {
         width: IntegerWidth,
     ) -> AstTransformResult<Option<LiteralValue>> {
         Ok(match expr.kind() {
-            ScalarKind::Literal(literal) => {
-                if let LiteralValue::Parameter(_) = literal.value() {
-                    self.bound(expr, width)?
-                } else {
-                    Some(literal.value().clone())
-                }
+            ScalarKind::Literal(literal) => Some(literal.value().clone()),
+            ScalarKind::Placeholder(placeholder) => {
+                Some(self.bound(placeholder.id(), placeholder.number(), width)?)
             }
             ScalarKind::Operator(operator) => {
                 let ScalarOp::Arithmetic(op) = operator.op() else {
@@ -195,28 +191,20 @@ impl Pass<'_> {
         })
     }
 
-    /// The value bound to the placeholder at `expr`.
+    /// The value bound to placeholder `number`, which sits at `id`.
     fn bound(
         &self,
-        expr: Scalar<'_>,
+        id: NodeId,
+        number: ParameterNumber,
         width: IntegerWidth,
-    ) -> AstTransformResult<Option<LiteralValue>> {
-        let NodeKind::Literal(value) = expr.node_ref().kind() else {
-            return Ok(None);
-        };
-        if let LiteralValue::Parameter(placeholder) = value
-            && self.row_counts.contains(&expr.id())
-        {
-            return placeholder_row_count_literal(placeholder, self.parameters).map(Some);
+    ) -> AstTransformResult<LiteralValue> {
+        if self.row_counts.contains(&id) {
+            return placeholder_row_count_literal(number, self.parameters);
         }
-        let mut value = value.clone();
         match width {
-            IntegerWidth::Declared => {
-                literal_value_parameters_replace_declared(&mut value, self.parameters)?;
-            }
-            IntegerWidth::BySize => literal_value_parameters_replace(&mut value, self.parameters)?,
+            IntegerWidth::Declared => placeholder_literal_declared(number, self.parameters),
+            IntegerWidth::BySize => placeholder_literal(number, self.parameters),
         }
-        Ok(Some(value))
     }
 }
 

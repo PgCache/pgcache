@@ -5,7 +5,7 @@ use rootcause::Report;
 
 use crate::cache::query::QueryParameters;
 use crate::query::ast::LiteralValue;
-use crate::query::ast::rope::{Query, Scalar};
+use crate::query::ast::rope::{Query, Scalar, ScalarKind};
 use crate::query::transform::{
     AstTransformError, AstTransformResult, placeholder_row_count_literal,
 };
@@ -67,20 +67,19 @@ pub fn limit_rows_needed(query: Query<'_>) -> Option<u64> {
 enum LimitValue {
     Rows(i64),
     Unlimited,
-    Placeholder,
 }
 
 fn limit_literal_value(literal: &LiteralValue) -> Option<LimitValue> {
     match literal {
         LiteralValue::Integer(rows) => Some(LimitValue::Rows(*rows)),
         LiteralValue::Null => Some(LimitValue::Unlimited),
-        LiteralValue::Parameter(_) => Some(LimitValue::Placeholder),
         LiteralValue::String(_)
         | LiteralValue::StringWithCast(..)
         | LiteralValue::Numeric(_)
         | LiteralValue::Float(_)
         | LiteralValue::Boolean(_)
         | LiteralValue::NullWithCast(_)
+        | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_)
         | LiteralValue::Array(..) => None,
     }
@@ -96,7 +95,9 @@ pub(super) fn limit_unsupported_form(query: Query<'_>) -> Option<&'static str> {
     let servable = [query.limit_count(), query.limit_offset()]
         .into_iter()
         .flatten()
-        .all(|value| value.literal().and_then(limit_literal_value).is_some());
+        .all(|value| {
+            value.placeholder().is_some() || value.literal().and_then(limit_literal_value).is_some()
+        });
     (!servable).then_some("expression")
 }
 
@@ -106,23 +107,30 @@ fn limit_value_decode(
     value: Scalar<'_>,
     parameters: Option<&QueryParameters>,
 ) -> AstTransformResult<Option<u64>> {
-    let Some(literal) = value.literal() else {
-        return Err(limit_value_error("is an expression"));
-    };
     let bound;
-    let literal =
-        if let (LiteralValue::Parameter(placeholder), Some(parameters)) = (literal, parameters) {
-            bound = placeholder_row_count_literal(placeholder, parameters)?;
+    let literal = match (value.kind(), parameters) {
+        (ScalarKind::Literal(literal), _) => literal.value(),
+        (ScalarKind::Placeholder(placeholder), Some(parameters)) => {
+            bound = placeholder_row_count_literal(placeholder.number(), parameters)?;
             &bound
-        } else {
-            literal
-        };
+        }
+        (ScalarKind::Placeholder(_), None) => {
+            return Err(limit_value_error("is a placeholder with no value"));
+        }
+        (
+            ScalarKind::Column(_)
+            | ScalarKind::Function(_)
+            | ScalarKind::Case(_)
+            | ScalarKind::Operator(_)
+            | ScalarKind::Subquery(_)
+            | ScalarKind::Array(_)
+            | ScalarKind::TypeCast(_),
+            _,
+        ) => return Err(limit_value_error("is an expression")),
+    };
     let rows = match limit_literal_value(literal) {
         Some(LimitValue::Rows(rows)) => rows,
         Some(LimitValue::Unlimited) => return Ok(None),
-        Some(LimitValue::Placeholder) => {
-            return Err(limit_value_error("is a placeholder with no value"));
-        }
         None => return Err(limit_value_error("is not a bigint")),
     };
     u64::try_from(rows)

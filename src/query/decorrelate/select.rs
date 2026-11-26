@@ -176,6 +176,7 @@ fn inner_output_column(inner: Select<'_>) -> DecorrelateResult<Column<'_>> {
             ScalarKind::Column(column) => Ok(column),
             ScalarKind::Function(_)
             | ScalarKind::Literal(_)
+            | ScalarKind::Placeholder(_)
             | ScalarKind::Case(_)
             | ScalarKind::Operator(_)
             | ScalarKind::Subquery(_)

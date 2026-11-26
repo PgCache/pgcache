@@ -6,10 +6,10 @@ use postgres_types::Type as PgType;
 use rootcause::Report;
 
 use super::parameter_to_literal;
-use super::replace::parameter_index_parse;
+use super::replace::placeholder_parameter;
 use crate::cache::{QueryParameter, QueryParameters};
 use crate::oid::TypeOid;
-use crate::query::ast::LiteralValue;
+use crate::query::ast::{LiteralValue, ParameterNumber};
 use crate::query::transform::{AstTransformError, AstTransformResult};
 
 /// The LIMIT or OFFSET value bound to `placeholder`, as the literal a
@@ -17,10 +17,10 @@ use crate::query::transform::{AstTransformError, AstTransformResult};
 /// on a value PostgreSQL would reject, or would round to a bigint by rules
 /// this does not reproduce.
 pub(crate) fn placeholder_row_count_literal(
-    placeholder: &str,
+    placeholder: ParameterNumber,
     parameters: &QueryParameters,
 ) -> AstTransformResult<LiteralValue> {
-    match placeholder_bigint_decode(placeholder, parameters)? {
+    match parameter_bigint_decode(&placeholder_parameter(placeholder, parameters)?)? {
         Some(value) if value < 0 => Err(Report::from(AstTransformError::InvalidParameterValue {
             message: "LIMIT/OFFSET value is negative".to_owned(),
         })),
@@ -29,21 +29,7 @@ pub(crate) fn placeholder_row_count_literal(
     }
 }
 
-/// The bigint bound to `placeholder`, `None` for NULL.
-fn placeholder_bigint_decode(
-    placeholder: &str,
-    parameters: &QueryParameters,
-) -> AstTransformResult<Option<i64>> {
-    let index = parameter_index_parse(placeholder)?;
-    let parameter = parameters.get(index).ok_or_else(|| {
-        Report::from(AstTransformError::ParameterOutOfBounds {
-            index,
-            count: parameters.len(),
-        })
-    })?;
-    parameter_bigint_decode(&parameter)
-}
-
+/// The bigint `parameter` binds, `None` for NULL.
 fn parameter_bigint_decode(parameter: &QueryParameter) -> AstTransformResult<Option<i64>> {
     let Some(bytes) = &parameter.value else {
         return Ok(None);
@@ -114,8 +100,16 @@ mod tests {
         }
     }
 
+    fn placeholder_bigint_decode(
+        number: u32,
+        parameters: &QueryParameters,
+    ) -> AstTransformResult<Option<i64>> {
+        let parameter = placeholder_parameter(ParameterNumber::new(number), parameters)?;
+        parameter_bigint_decode(&parameter)
+    }
+
     fn decoded(value: Option<&[u8]>, format: i16, oid: TypeOid) -> AstTransformResult<Option<i64>> {
-        placeholder_bigint_decode("$1", &parameters(value, format, oid))
+        placeholder_bigint_decode(1, &parameters(value, format, oid))
     }
 
     #[test]
@@ -156,7 +150,7 @@ mod tests {
     fn test_placeholder_row_count_literal_is_an_integer_or_null() {
         let literal = |value: Option<&[u8]>| {
             let parameters = parameters(value, 0, TypeOid::UNSPECIFIED);
-            placeholder_row_count_literal("$1", &parameters).ok()
+            placeholder_row_count_literal(ParameterNumber::new(1), &parameters).ok()
         };
         assert_eq!(literal(Some(b"1000")), Some(LiteralValue::Integer(1000)));
         assert_eq!(literal(Some(b"0")), Some(LiteralValue::Integer(0)));
@@ -169,6 +163,6 @@ mod tests {
     fn test_placeholder_bigint_decode_reports_a_missing_value() {
         assert!(decoded(Some(b"1"), 0, TypeOid::UNSPECIFIED).is_ok());
         let parameters = parameters(Some(b"1"), 0, TypeOid::UNSPECIFIED);
-        assert!(placeholder_bigint_decode("$2", &parameters).is_err());
+        assert!(placeholder_bigint_decode(2, &parameters).is_err());
     }
 }

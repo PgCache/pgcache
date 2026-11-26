@@ -1,6 +1,7 @@
 //! The synthesis walk: every relation and column reference a corpus of
 //! trees makes, read through views and fed to the synthesizer's facts.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use ecow::EcoString;
@@ -130,7 +131,7 @@ impl Synthesizer {
                 ScalarKind::Column(column) => {
                     column.table().is_none() && aliases.contains(column.column())
                 }
-                ScalarKind::Literal(_) => true,
+                ScalarKind::Literal(_) | ScalarKind::Placeholder(_) => true,
                 _ => false,
             };
             if !references_output {
@@ -209,7 +210,7 @@ impl Synthesizer {
     /// `col op literal` on either side is evidence; anything else recurses.
     fn binary_infer(&mut self, binary: Binary<'_>, scopes: &[Scope]) {
         if let Some(((table, column), literal)) = comparison_evidence(binary) {
-            self.evidence_note(table, column, literal, scopes);
+            self.evidence_note(table, column, &literal, scopes);
             return;
         }
         self.where_infer(binary.lexpr(), scopes);
@@ -222,12 +223,12 @@ impl Synthesizer {
         let mut operands = multi.exprs();
         let subject = operands.next().and_then(where_column);
         let values = operands.len();
-        let literals: Vec<&LiteralValue> = operands.filter_map(where_literal).collect();
+        let literals: Vec<Cow<'_, LiteralValue>> = operands.filter_map(where_literal).collect();
         let every_value_literal = values > 0 && literals.len() == values;
         if let Some((table, column)) = subject
             && every_value_literal
         {
-            for literal in literals {
+            for literal in &literals {
                 self.evidence_note(table, column, literal, scopes);
             }
             return;
@@ -240,7 +241,7 @@ impl Synthesizer {
 
 /// The column and literal of a `col op literal` or `literal op col`
 /// comparison.
-fn comparison_evidence(binary: Binary<'_>) -> Option<(ColumnName<'_>, &LiteralValue)> {
+fn comparison_evidence(binary: Binary<'_>) -> Option<(ColumnName<'_>, Cow<'_, LiteralValue>)> {
     if !binary.op().is_comparison() {
         return None;
     }
@@ -284,12 +285,15 @@ fn where_column(expr: Where<'_>) -> Option<ColumnName<'_>> {
     }
 }
 
-fn where_literal(expr: Where<'_>) -> Option<&LiteralValue> {
+/// The value a WHERE operand is. A placeholder is one too, of no type: it
+/// reads as the literal the value model spells it as.
+fn where_literal(expr: Where<'_>) -> Option<Cow<'_, LiteralValue>> {
     let WhereKind::Scalar(scalar) = expr.kind() else {
         return None;
     };
     match scalar.kind() {
-        ScalarKind::Literal(literal) => Some(literal.value()),
+        ScalarKind::Literal(literal) => Some(Cow::Borrowed(literal.value())),
+        ScalarKind::Placeholder(placeholder) => Some(Cow::Owned(placeholder.number().literal())),
         _ => None,
     }
 }

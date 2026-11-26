@@ -22,7 +22,7 @@ use crate::pg::protocol::session::{Portal, PreparedStatement, ResultFormats, Sta
 use crate::proxy::query::{Action, ForwardReason, analyze};
 use crate::query::ast::LiteralValue;
 use crate::query::transform::{
-    delete_statement_parameterize, insert_statement_parameterize, literal_value_parameters_replace,
+    delete_statement_parameterize, insert_statement_parameterize, placeholder_literal,
     update_statement_parameterize,
 };
 use crate::query::write::{
@@ -96,19 +96,12 @@ fn custom_settings_bind(
     effects
         .iter()
         .map(|effect| {
-            let Some(placeholder) = &effect.parameter else {
+            let Some(placeholder) = effect.parameter else {
                 return effect.clone();
             };
-            let mut literal = LiteralValue::Parameter(placeholder.clone());
-            let value = match literal_value_parameters_replace(&mut literal, &parameters) {
-                Ok(()) => {
-                    if let LiteralValue::String(value) = literal {
-                        Some(value)
-                    } else {
-                        None
-                    }
-                }
-                Err(_) => None,
+            let value = match placeholder_literal(placeholder, &parameters) {
+                Ok(LiteralValue::String(value)) => Some(value),
+                Ok(_) | Err(_) => None,
             };
             CustomSettingEffect {
                 name: effect.name.clone(),

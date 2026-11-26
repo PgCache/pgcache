@@ -190,7 +190,10 @@ fn scalar_bind_outputs(expr: Scalar<'_>, bindings: &mut BindingsBuilder) {
         ScalarKind::Column(column) => {
             bindings.column_bind(column.id(), ColumnTarget::Output, false);
         }
-        ScalarKind::Literal(_) | ScalarKind::Case(_) | ScalarKind::Subquery(_) => {}
+        ScalarKind::Literal(_)
+        | ScalarKind::Placeholder(_)
+        | ScalarKind::Case(_)
+        | ScalarKind::Subquery(_) => {}
         ScalarKind::Function(function) => {
             for arg in function.args() {
                 scalar_bind_outputs(arg, bindings);

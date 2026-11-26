@@ -273,7 +273,7 @@ fn scalar_cacheable(
         return Ok(());
     }
     match expr.kind() {
-        ScalarKind::Column(_) => Ok(()),
+        ScalarKind::Column(_) | ScalarKind::Placeholder(_) => Ok(()),
         // A session term is a placeholder for a value origin would read from
         // the session; until something substitutes it, the query forwards.
         ScalarKind::Literal(literal) => {

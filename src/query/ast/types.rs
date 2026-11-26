@@ -45,6 +45,48 @@ pub enum LiteralValue {
     Array(Vec<LiteralValue>, EcoString),
 }
 
+/// The number of a bind placeholder as written: `$1` is 1. A query tree holds
+/// one as its own node, never as a literal: no value is known for it until a
+/// Bind supplies one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ParameterNumber(u32);
+
+impl ParameterNumber {
+    pub fn new(number: u32) -> Self {
+        Self(number)
+    }
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Where its value sits among a Bind's values; `None` for `$0`, which
+    /// no value binds.
+    pub fn index(self) -> Option<usize> {
+        usize::try_from(self.0).ok()?.checked_sub(1)
+    }
+
+    /// The placeholder as the value model spells it: constraints and write
+    /// statements still hold one as a literal.
+    pub fn literal(self) -> LiteralValue {
+        LiteralValue::Parameter(ecow::eco_format!("{self}"))
+    }
+}
+
+impl std::fmt::Display for ParameterNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "${}", self.0)
+    }
+}
+
+impl Deparse for ParameterNumber {
+    fn deparse<'b>(&self, buf: &'b mut String) -> &'b mut String {
+        use std::fmt::Write;
+        let _ = write!(buf, "{self}");
+        buf
+    }
+}
+
 /// A value a query reads from the session rather than the data: who is
 /// running it, or a setting. Policies read these (PGC-113); pgcache
 /// substitutes the session's values before the query is keyed.

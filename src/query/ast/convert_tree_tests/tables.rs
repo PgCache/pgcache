@@ -36,10 +36,7 @@ fn test_select_paramref() {
     let [item] = item_list.as_slice() else {
         panic!("expected one item");
     };
-    assert!(matches!(
-        expr_of(*item).kind(),
-        ScalarKind::Literal(literal) if literal.value() == &LiteralValue::Parameter("$1".into())
-    ));
+    assert_eq!(expr_of(*item).placeholder(), Some(ParameterNumber::new(1)));
 }
 
 #[test]

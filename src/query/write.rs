@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ecow::EcoString;
 use smallvec::SmallVec;
 
-use crate::query::ast::LiteralValue;
+use crate::query::ast::{LiteralValue, ParameterNumber};
 use crate::query::constraints::TableConstraint;
 use crate::query::guc::{Guc, GucSet};
 
@@ -175,7 +175,7 @@ pub struct CustomSettingEffect {
     /// The `$n` placeholder the value arrives in, when it is a bind
     /// parameter: resolved from the portal at Execute (PGC-580), so a
     /// request that sets its claims by parameter needs no probe.
-    pub parameter: Option<EcoString>,
+    pub parameter: Option<ParameterNumber>,
     /// Transaction-scoped: the change reverts when the block ends.
     pub local: bool,
 }

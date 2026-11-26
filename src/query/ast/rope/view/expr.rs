@@ -9,13 +9,13 @@ use smallvec::SmallVec;
 
 use super::{
     Array, Binary, Case, Column, EMPTY_NAME, Frame, Function, Literal, Multi, NULL, Name, Operator,
-    OrderBy, Query, Run, Scalar, ScalarSubquery, TypeCast, Unary, When, Where, WhereSubquery,
-    Window, mismatch,
+    OrderBy, Placeholder, Query, Run, Scalar, ScalarSubquery, TypeCast, Unary, When, Where,
+    WhereSubquery, Window, mismatch,
 };
 use crate::query::ast::rope::node::{FrameBoundKind, NodeKind};
 use crate::query::ast::{
-    ArithmeticOp, BinaryOp, FrameExclusion, FrameMode, LiteralValue, MultiOp, ScalarOp,
-    SubLinkType, UnaryOp,
+    ArithmeticOp, BinaryOp, FrameExclusion, FrameMode, LiteralValue, MultiOp, ParameterNumber,
+    ScalarOp, SubLinkType, UnaryOp,
 };
 use crate::query::cast::CastTarget;
 
@@ -277,6 +277,7 @@ pub enum ScalarKind<'t> {
     Column(Column<'t>),
     Function(Function<'t>),
     Literal(Literal<'t>),
+    Placeholder(Placeholder<'t>),
     Case(Case<'t>),
     Operator(Operator<'t>),
     Subquery(ScalarSubquery<'t>),
@@ -295,6 +296,7 @@ impl<'t> Scalar<'t> {
             NodeKind::Array { .. } => ScalarKind::Array(Array(self.0)),
             NodeKind::TypeCast { .. } => ScalarKind::TypeCast(TypeCast(self.0)),
             NodeKind::Literal(_) => ScalarKind::Literal(Literal(self.0)),
+            NodeKind::Placeholder(_) => ScalarKind::Placeholder(Placeholder(self.0)),
             _ => {
                 debug_assert!(false, "a scalar position holds a scalar node");
                 ScalarKind::Literal(Literal(self.0))
@@ -315,6 +317,16 @@ impl<'t> Scalar<'t> {
         }
     }
 
+    /// The number of the placeholder this expression is, or `None` for any
+    /// other expression.
+    pub fn placeholder(&self) -> Option<ParameterNumber> {
+        if let ScalarKind::Placeholder(placeholder) = self.kind() {
+            Some(placeholder.number())
+        } else {
+            None
+        }
+    }
+
     pub fn has_window(&self) -> bool {
         match self.kind() {
             ScalarKind::Function(function) => {
@@ -330,7 +342,10 @@ impl<'t> Scalar<'t> {
             }
             ScalarKind::Array(array) => array.elements().any(|element| element.has_window()),
             ScalarKind::TypeCast(cast) => cast.expr().has_window(),
-            ScalarKind::Column(_) | ScalarKind::Literal(_) | ScalarKind::Subquery(_) => false,
+            ScalarKind::Column(_)
+            | ScalarKind::Literal(_)
+            | ScalarKind::Placeholder(_)
+            | ScalarKind::Subquery(_) => false,
         }
     }
 
@@ -359,7 +374,10 @@ impl<'t> Scalar<'t> {
                 .elements()
                 .any(|element| element.has_aggregate(aggregates)),
             ScalarKind::TypeCast(cast) => cast.expr().has_aggregate(aggregates),
-            ScalarKind::Column(_) | ScalarKind::Literal(_) | ScalarKind::Subquery(_) => false,
+            ScalarKind::Column(_)
+            | ScalarKind::Literal(_)
+            | ScalarKind::Placeholder(_)
+            | ScalarKind::Subquery(_) => false,
         }
     }
 }
@@ -369,6 +387,16 @@ impl<'t> Literal<'t> {
         match self.0.kind() {
             NodeKind::Literal(value) => value,
             _ => mismatch::<Option<&LiteralValue>>("literal").unwrap_or(&NULL),
+        }
+    }
+}
+
+impl Placeholder<'_> {
+    pub fn number(&self) -> ParameterNumber {
+        match self.0.kind() {
+            NodeKind::Placeholder(number) => *number,
+            _ => mismatch::<Option<ParameterNumber>>("placeholder")
+                .unwrap_or(ParameterNumber::new(0)),
         }
     }
 }

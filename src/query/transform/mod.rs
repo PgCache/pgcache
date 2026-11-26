@@ -10,11 +10,11 @@ mod term_eval;
 mod term_fold;
 mod values;
 
-use ecow::EcoString;
 use error_set::error_set;
 use rootcause::Report;
 
 use crate::oid::TypeOid;
+use crate::query::ast::ParameterNumber;
 
 error_set! {
     AstTransformError := {
@@ -22,7 +22,7 @@ error_set! {
         #[display("Parameter index {index} out of bounds (have {count} parameters)")]
         ParameterOutOfBounds { index: usize, count: usize },
         #[display("Parameter {placeholder} has no bind value")]
-        ParameterUnbound { placeholder: EcoString },
+        ParameterUnbound { placeholder: ParameterNumber },
         #[display("Invalid parameter placeholder: {placeholder}")]
         InvalidParameterPlaceholder { placeholder: String },
         #[display("Invalid UTF-8 in parameter value")]
@@ -49,7 +49,7 @@ pub(crate) use parameters::{
 };
 #[cfg(feature = "proxy")]
 pub(crate) use parameters::{
-    delete_statement_parameterize, insert_statement_parameterize, literal_value_parameters_replace,
+    delete_statement_parameterize, insert_statement_parameterize, placeholder_literal,
     update_statement_parameterize,
 };
 pub use predicate_pushdown::query_predicate_pushdown;

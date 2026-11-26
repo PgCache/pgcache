@@ -120,7 +120,10 @@ fn fragment_shape(expr: Scalar<'_>) -> Option<bool> {
             let item = bare_select_item(subquery.query())?;
             fragment_shape(item)
         }
-        ScalarKind::Column(_) | ScalarKind::Case(_) | ScalarKind::Array(_) => None,
+        ScalarKind::Column(_)
+        | ScalarKind::Placeholder(_)
+        | ScalarKind::Case(_)
+        | ScalarKind::Array(_) => None,
     }
 }
 

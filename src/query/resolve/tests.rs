@@ -12,8 +12,8 @@ use crate::catalog::{
 };
 use crate::oid::{Oid, TypeOid};
 use crate::query::ast::rope::{
-    Binary, Body, Column, Function, Join, JoinQual, NodeKind, ScalarKind, Select, SelectItem,
-    Source, Table, Where, WhereKind,
+    Binary, Body, Column, Function, Join, JoinQual, NodeKind, Scalar, ScalarKind, Select,
+    SelectItem, Source, Table, Where, WhereKind,
 };
 use crate::query::ast::{
     BinaryOp, JoinType, LiteralValue, OrderDirection, SubLinkType, query_tree_parse,
@@ -518,14 +518,25 @@ fn test_group_by_having_and_limit_bind() {
 
 #[test]
 fn test_limit_cases() {
-    use LiteralValue::{Integer, Parameter};
+    // A row count as written: an integer, or a placeholder by its number.
+    #[derive(Debug, PartialEq)]
+    enum Rows {
+        Literal(i64),
+        Placeholder(u32),
+    }
+    use Rows::{Literal, Placeholder};
+    let rows = |scalar: Scalar<'_>| match (scalar.literal(), scalar.placeholder()) {
+        (Some(&LiteralValue::Integer(rows)), _) => Some(Literal(rows)),
+        (_, Some(number)) => Some(Placeholder(number.get())),
+        _ => None,
+    };
     // Parameterized values survive binding.
     #[rustfmt::skip]
     let cases = [
-        ("count only",         "SELECT * FROM users LIMIT 10",            (Some(Integer(10)), None)),
-        ("offset only",        "SELECT * FROM users OFFSET 5",            (None, Some(Integer(5)))),
-        ("count and offset",   "SELECT * FROM users LIMIT 10 OFFSET 20",  (Some(Integer(10)), Some(Integer(20)))),
-        ("parameterized",      "SELECT * FROM users LIMIT $1 OFFSET $2",  (Some(Parameter("$1".into())), Some(Parameter("$2".into())))),
+        ("count only",         "SELECT * FROM users LIMIT 10",            (Some(Literal(10)), None)),
+        ("offset only",        "SELECT * FROM users OFFSET 5",            (None, Some(Literal(5)))),
+        ("count and offset",   "SELECT * FROM users LIMIT 10 OFFSET 20",  (Some(Literal(10)), Some(Literal(20)))),
+        ("parameterized",      "SELECT * FROM users LIMIT $1 OFFSET $2",  (Some(Placeholder(1)), Some(Placeholder(2)))),
         ("no LIMIT",           "SELECT * FROM users",                     (None, None)),
     ];
     let tables = catalog(&["users"]);
@@ -533,8 +544,8 @@ fn test_limit_cases() {
         let query = bound(sql, &tables);
         let root = query.tree().root();
         let actual = (
-            root.limit_count().and_then(|l| l.literal().cloned()),
-            root.limit_offset().and_then(|l| l.literal().cloned()),
+            root.limit_count().and_then(rows),
+            root.limit_offset().and_then(rows),
         );
         assert_eq!(actual, expected, "{label}: (count, offset) of {sql}");
     }

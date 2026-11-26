@@ -15,9 +15,7 @@ use crate::cache::QueryParameter;
 use crate::query::ast::LiteralValue;
 
 pub(crate) use placeholder::{literal_is_parameterizable, literal_placeholder_cast};
-pub(crate) use replace::{
-    literal_value_parameters_replace, literal_value_parameters_replace_declared,
-};
+pub(crate) use replace::{placeholder_literal, placeholder_literal_declared};
 pub(crate) use row_count::{bigint_text_parse, placeholder_row_count_literal};
 #[cfg(feature = "proxy")]
 pub(crate) use write_parameterize::{

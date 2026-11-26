@@ -173,11 +173,20 @@ impl TreePass<'_> {
             ScalarKind::TypeCast(cast) => {
                 let target = cast_kind(cast.target());
                 let inner = cast.expr();
-                if let ScalarKind::Literal(literal) = inner.kind() {
-                    self.literal(literal.id(), literal.value(), target);
-                    self.literals.mixed_kinds_check(kind, target);
-                } else {
-                    self.scalar(inner, None);
+                match inner.kind() {
+                    ScalarKind::Literal(literal) => {
+                        self.literal(literal.id(), literal.value(), target);
+                        self.literals.mixed_kinds_check(kind, target);
+                    }
+                    // The value bound later is of the cast's kind all the same.
+                    ScalarKind::Placeholder(_) => self.literals.mixed_kinds_check(kind, target),
+                    ScalarKind::Column(_)
+                    | ScalarKind::Function(_)
+                    | ScalarKind::Case(_)
+                    | ScalarKind::Operator(_)
+                    | ScalarKind::Subquery(_)
+                    | ScalarKind::Array(_)
+                    | ScalarKind::TypeCast(_) => self.scalar(inner, None),
                 }
             }
             ScalarKind::Array(array) => {
@@ -189,7 +198,7 @@ impl TreePass<'_> {
             ScalarKind::Case(case) => self.case(case),
             ScalarKind::Operator(operator) => self.operator(operator),
             ScalarKind::Subquery(subquery) => self.query(subquery.query()),
-            ScalarKind::Column(_) => {}
+            ScalarKind::Column(_) | ScalarKind::Placeholder(_) => {}
         }
     }
 
@@ -285,6 +294,7 @@ impl TreePass<'_> {
                 cast_kind(cast.target()).or_else(|| self.scalar_column_kind(cast.expr()))
             }
             ScalarKind::Literal(_)
+            | ScalarKind::Placeholder(_)
             | ScalarKind::Function(_)
             | ScalarKind::Case(_)
             | ScalarKind::Operator(_)

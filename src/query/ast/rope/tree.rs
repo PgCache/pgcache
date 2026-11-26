@@ -211,15 +211,15 @@ impl QueryTree {
         let Some(first) = query.limit_count().or_else(|| query.limit_offset()) else {
             return Some(0);
         };
-        // A literal is one node, so literals alone end the tree `values`
-        // nodes after the first of them.
+        // A literal is one node and so is a placeholder, so they alone end
+        // the tree `values` nodes after the first of them.
         let first = first.node_ref();
         let start = position(first.id());
         let literals = start + values == self.len
             && (start..self.len).all(|at| {
                 matches!(
                     first.at_position(NodeId::from_index(at)).kind(),
-                    NodeKind::Literal(_)
+                    NodeKind::Literal(_) | NodeKind::Placeholder(_)
                 )
             });
         literals.then_some(values)

@@ -74,7 +74,7 @@ pub fn where_expr_supported(bound: &ResolvedQuery, expr: Where<'_>) -> bool {
         WhereKind::Scalar(scalar) => {
             matches!(
                 scalar.kind(),
-                ScalarKind::Column(_) | ScalarKind::Literal(_)
+                ScalarKind::Column(_) | ScalarKind::Literal(_) | ScalarKind::Placeholder(_)
             )
         }
         WhereKind::Binary(binary) => match binary.op() {
@@ -115,16 +115,16 @@ pub fn comparison_is_simple(bound: &ResolvedQuery, binary: Binary<'_>) -> bool {
         return false;
     };
     let Some(target) = target else {
-        return literal_locally_comparable(ColumnCompare::of_column(metadata), literal, op);
+        return literal_locally_comparable(ColumnCompare::of_column(metadata), &literal, op);
     };
     if !cast_target_is_coercion_supported(target, &metadata.data_type) {
         return false;
     }
     if let Some(compare) = cast_target_compare(target) {
-        return literal_locally_comparable(compare, literal, op);
+        return literal_locally_comparable(compare, &literal, op);
     }
     if *target == CastTarget::Date {
-        return literal_is_canonical_date(literal);
+        return literal_is_canonical_date(&literal);
     }
     true
 }

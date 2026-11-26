@@ -54,7 +54,7 @@ fn set_config_calls_effect(tree: &QueryTree) -> SetConfigEffects {
         let Some(LiteralValue::String(name)) = args.next().and_then(|arg| arg.literal()) else {
             return unknown;
         };
-        let value = args.next().and_then(|arg| arg.literal()).cloned();
+        let value = args.next();
         let local = match args.next().and_then(|arg| arg.literal()) {
             Some(LiteralValue::Boolean(local)) => Some(*local),
             _ => None,
@@ -62,10 +62,13 @@ fn set_config_calls_effect(tree: &QueryTree) -> SetConfigEffects {
         if let Some(guc) = Guc::parse(name.as_str()) {
             settings = settings.union(SettingsEffect::guc(guc, local.unwrap_or(false)));
         } else {
-            let (value, parameter) = match (value, local) {
-                (Some(LiteralValue::String(value)), Some(_)) => (Some(value), None),
-                (Some(LiteralValue::Parameter(placeholder)), Some(_)) => (None, Some(placeholder)),
-                _ => (None, None),
+            // Without a literal `is_local` the scope is unknown, and so is
+            // the setting.
+            let value = value.filter(|_| local.is_some());
+            let parameter = value.and_then(|value| value.placeholder());
+            let value = match value.and_then(|value| value.literal()) {
+                Some(LiteralValue::String(value)) => Some(value.clone()),
+                _ => None,
             };
             let local = local.unwrap_or(false);
             custom.push(CustomSettingEffect {
@@ -362,6 +365,7 @@ mod tests {
     use crate::catalog::FunctionVolatility;
     use crate::proxy::cacheability_memo::CACHEABILITY_MEMO_CAPACITY;
     use crate::proxy::cacheability_store::CacheabilityStore;
+    use crate::query::ast::ParameterNumber;
 
     fn empty_catalog() -> Arc<FunctionCatalog> {
         Arc::new(FunctionCatalog::default())
@@ -623,7 +627,7 @@ mod tests {
         let bound = CustomSettingEffect {
             name: "app.tenant".into(),
             value: None,
-            parameter: Some("$1".into()),
+            parameter: Some(ParameterNumber::new(1)),
             local: false,
         };
         #[rustfmt::skip]

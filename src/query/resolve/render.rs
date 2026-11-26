@@ -681,6 +681,9 @@ impl ResolvedQuery {
                     None => OrderByTarget::Unresolved,
                 }
             }
+            // `ORDER BY $1` sorts by a constant: PostgreSQL reads only an
+            // integer written in the text as an output position.
+            ScalarKind::Placeholder(_) => OrderByTarget::Unresolved,
             ScalarKind::Column(_)
             | ScalarKind::Function(_)
             | ScalarKind::Case(_)

@@ -3,10 +3,34 @@
 //! Only the proxy consumes these, so they are compiled out of the
 //! analysis-only build.
 
-use super::replace::literal_value_parameters_replace;
+use rootcause::Report;
+
+use super::replace::placeholder_literal;
 use crate::cache::QueryParameters;
-use crate::query::transform::AstTransformResult;
+use crate::query::ast::{LiteralValue, ParameterNumber};
+use crate::query::transform::{AstTransformError, AstTransformResult};
 use crate::query::write::{DeleteStatement, InsertRow, InsertStatement, UpdateStatement};
+
+/// Put the Bind value in the place of `literal` when it is a placeholder: a
+/// write's cells and comparisons hold one as a literal.
+fn literal_value_parameters_replace(
+    literal: &mut LiteralValue,
+    parameters: &QueryParameters,
+) -> AstTransformResult<()> {
+    if let LiteralValue::Parameter(placeholder) = literal {
+        let number = placeholder
+            .strip_prefix('$')
+            .and_then(|digits| digits.parse().ok())
+            .map(ParameterNumber::new)
+            .ok_or_else(|| {
+                Report::from(AstTransformError::InvalidParameterPlaceholder {
+                    placeholder: placeholder.to_string(),
+                })
+            })?;
+        *literal = placeholder_literal(number, parameters)?;
+    }
+    Ok(())
+}
 
 /// Substitute Bind values for the `$N` cells of a parameterized `INSERT` write
 /// classification (PGC-370), so the read-after-write gate can prove an inserted

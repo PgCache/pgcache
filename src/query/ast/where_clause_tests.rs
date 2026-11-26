@@ -12,8 +12,8 @@ use crate::query::ast::rope::{
     Body, Node, NodeKind, QueryTree, ScalarKind, SelectItem, View, Where, WhereKind,
 };
 use crate::query::ast::{
-    ArithmeticOp, AstError, BinaryOp, JsonOp, LiteralValue, MultiOp, NodeId, ScalarOp, UnaryOp,
-    WhereParseError, query_tree_parse,
+    ArithmeticOp, AstError, BinaryOp, JsonOp, LiteralValue, MultiOp, NodeId, ParameterNumber,
+    ScalarOp, UnaryOp, WhereParseError, query_tree_parse,
 };
 use crate::query::cast::CastTarget;
 
@@ -90,8 +90,8 @@ fn int(value: i64) -> Vec<Node> {
     lit(LiteralValue::Integer(value))
 }
 
-fn param(name: &str) -> Vec<Node> {
-    lit(LiteralValue::Parameter(name.into()))
+fn param(number: u32) -> Vec<Node> {
+    node(NodeKind::Placeholder(ParameterNumber::new(number)), &[])
 }
 
 fn boolean(value: bool) -> Vec<Node> {
@@ -303,9 +303,9 @@ fn test_where_logical_cases() {
 fn test_where_parameter_cases() {
     #[rustfmt::skip]
     let cases: Vec<(&str, &str, Option<Vec<Node>>)> = vec![
-        ("single", "SELECT id FROM test WHERE id = $1", Some(cmp(BinaryOp::Equal, col("id"), param("$1")))),
-        ("multiple", "SELECT id FROM test WHERE name = $1 AND age > $2", Some(and(cmp(BinaryOp::Equal, col("name"), param("$1")), cmp(BinaryOp::GreaterThan, col("age"), param("$2"))))),
-        ("mixed with literals", "SELECT id FROM test WHERE name = $1 AND active = true", Some(and(cmp(BinaryOp::Equal, col("name"), param("$1")), cmp(BinaryOp::Equal, col("active"), boolean(true))))),
+        ("single", "SELECT id FROM test WHERE id = $1", Some(cmp(BinaryOp::Equal, col("id"), param(1)))),
+        ("multiple", "SELECT id FROM test WHERE name = $1 AND age > $2", Some(and(cmp(BinaryOp::Equal, col("name"), param(1)), cmp(BinaryOp::GreaterThan, col("age"), param(2))))),
+        ("mixed with literals", "SELECT id FROM test WHERE name = $1 AND active = true", Some(and(cmp(BinaryOp::Equal, col("name"), param(1)), cmp(BinaryOp::Equal, col("active"), boolean(true))))),
     ];
     where_cases_check(cases);
 }
@@ -357,7 +357,7 @@ fn test_where_between_cases() {
         ("NOT BETWEEN",           "SELECT * FROM t WHERE price NOT BETWEEN 100 AND 200",
                                   Some(multi(MultiOp::NotBetween, vec![col("price"), int(100), int(200)]))),
         ("parameters",            "SELECT * FROM t WHERE created_at BETWEEN $1 AND $2",
-                                  Some(multi(MultiOp::Between, vec![col("created_at"), param("$1"), param("$2")]))),
+                                  Some(multi(MultiOp::Between, vec![col("created_at"), param(1), param(2)]))),
         ("under AND",             "SELECT * FROM t WHERE tenant_id = 1 AND price BETWEEN 10 AND 50",
                                   Some(and(cmp(BinaryOp::Equal, col("tenant_id"), int(1)), multi(MultiOp::Between, vec![col("price"), int(10), int(50)])))),
         ("strings",               "SELECT * FROM t WHERE name BETWEEN 'alice' AND 'charlie'",
@@ -379,7 +379,7 @@ fn test_where_any_all_cases() {
         ("= ANY(ARRAY)",   "SELECT * FROM t WHERE id = ANY(ARRAY[1, 2, 3])",
                            Some(multi(MultiOp::Any { comparison: BinaryOp::Equal }, vec![col("id"), array(vec![int(1), int(2), int(3)])]))),
         ("= ANY($1)",      "SELECT * FROM t WHERE id = ANY($1)",
-                           Some(multi(MultiOp::Any { comparison: BinaryOp::Equal }, vec![col("id"), param("$1")]))),
+                           Some(multi(MultiOp::Any { comparison: BinaryOp::Equal }, vec![col("id"), param(1)]))),
         ("> ALL(ARRAY)",   "SELECT * FROM t WHERE score > ALL(ARRAY[80, 90])",
                            Some(multi(MultiOp::All { comparison: BinaryOp::GreaterThan }, vec![col("score"), array(vec![int(80), int(90)])]))),
         ("<> ANY(ARRAY)",  "SELECT * FROM t WHERE status <> ANY(ARRAY['a', 'b'])",
@@ -398,7 +398,7 @@ fn test_where_like_cases() {
         ("NOT LIKE",        "SELECT * FROM t WHERE name NOT LIKE '%test%'",   Some(cmp(BinaryOp::NotLike, col("name"), text("%test%")))),
         ("ILIKE",           "SELECT * FROM t WHERE name ILIKE '%test%'",      Some(cmp(BinaryOp::ILike, col("name"), text("%test%")))),
         ("NOT ILIKE",       "SELECT * FROM t WHERE name NOT ILIKE '%test%'",  Some(cmp(BinaryOp::NotILike, col("name"), text("%test%")))),
-        ("LIKE $1",         "SELECT * FROM t WHERE name LIKE $1",             Some(cmp(BinaryOp::Like, col("name"), param("$1")))),
+        ("LIKE $1",         "SELECT * FROM t WHERE name LIKE $1",             Some(cmp(BinaryOp::Like, col("name"), param(1)))),
         ("LIKE under AND",  "SELECT * FROM t WHERE tenant_id = 1 AND name LIKE 'test%'",
                             Some(and(cmp(BinaryOp::Equal, col("tenant_id"), int(1)), cmp(BinaryOp::Like, col("name"), text("test%"))))),
     ];
@@ -461,10 +461,10 @@ fn test_where_arithmetic_rhs_cases() {
         ("*",                    "SELECT * FROM t WHERE x = a * 2",              arith(ArithmeticOp::Multiply, col("a"), int(2))),
         ("/",                    "SELECT * FROM t WHERE x = a / 2",              arith(ArithmeticOp::Divide, col("a"), int(2))),
         ("%",                    "SELECT * FROM t WHERE x = a % 3",              arith(ArithmeticOp::Modulo, col("a"), int(3))),
-        ("parameter % literal",  "SELECT * FROM t WHERE x = $1 % 10",            arith(ArithmeticOp::Modulo, param("$1"), int(10))),
+        ("parameter % literal",  "SELECT * FROM t WHERE x = $1 % 10",            arith(ArithmeticOp::Modulo, param(1), int(10))),
         // `%` binds tighter than `+`.
         ("nested with parameter", "SELECT * FROM t WHERE user_id = $1 % 10000 + 1",
-                                  arith(ArithmeticOp::Add, arith(ArithmeticOp::Modulo, param("$1"), int(10000)), int(1))),
+                                  arith(ArithmeticOp::Add, arith(ArithmeticOp::Modulo, param(1), int(10000)), int(1))),
         ("two columns",          "SELECT * FROM t WHERE x = a + b",              arith(ArithmeticOp::Add, col("a"), col("b"))),
     ];
     for (label, sql, expected) in cases {

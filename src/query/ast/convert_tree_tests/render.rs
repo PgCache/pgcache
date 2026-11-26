@@ -212,21 +212,18 @@ fn test_render_keeps_meaningful_parentheses_cases() {
 
 #[test]
 fn test_parameterized_where_cases() {
-    use LiteralValue::{Boolean, Parameter};
-    // WHERE literals in order; each statement also renders back to itself.
+    use Value::{Literal, Placeholder};
+    // WHERE values in order; each statement also renders back to itself.
     #[rustfmt::skip]
     let cases = [
-        ("single parameter",       "SELECT * FROM users WHERE id = $1",                      vec![Parameter("$1".into())]),
-        ("two parameters",         "SELECT * FROM users WHERE name = $1 AND age > $2",       vec![Parameter("$1".into()), Parameter("$2".into())]),
-        ("parameter and literal",  "SELECT * FROM users WHERE name = $1 AND active = true",  vec![Parameter("$1".into()), Boolean(true)]),
+        ("single parameter",       "SELECT * FROM users WHERE id = $1",                      vec![Placeholder(1)]),
+        ("two parameters",         "SELECT * FROM users WHERE name = $1 AND age > $2",       vec![Placeholder(1), Placeholder(2)]),
+        ("parameter and literal",  "SELECT * FROM users WHERE name = $1 AND active = true",  vec![Placeholder(1), Literal(LiteralValue::Boolean(true))]),
     ];
     for (label, sql, expected) in cases {
         let tree = parse(sql);
-        let literals: Vec<LiteralValue> = literals_under(where_of(&tree))
-            .into_iter()
-            .cloned()
-            .collect();
-        assert_eq!(literals, expected, "{label}: WHERE literals of {sql}");
+        let values = values_under(where_of(&tree));
+        assert_eq!(values, expected, "{label}: WHERE values of {sql}");
         assert_eq!(tree.sql(), sql, "{label}: render");
     }
 }

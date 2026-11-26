@@ -323,13 +323,12 @@ fn body_parameters(
     let mut parameters = Vec::new();
     for node in tree.root().node_ref().subtree() {
         match node.kind() {
-            NodeKind::Literal(LiteralValue::Parameter(placeholder)) => {
-                let index = placeholder
-                    .strip_prefix('$')
-                    .and_then(|number| number.parse::<usize>().ok())
-                    .filter(|number| (1..=arg_count).contains(number))
+            NodeKind::Placeholder(number) => {
+                let index = number
+                    .index()
+                    .filter(|index| *index < arg_count)
                     .ok_or(FunctionBodyError::UndeclaredParameter)?;
-                parameters.push((node.id(), index - 1));
+                parameters.push((node.id(), index));
             }
             NodeKind::Column { table, column } => {
                 let named = table

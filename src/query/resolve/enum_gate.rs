@@ -301,7 +301,7 @@ impl Gate<'_> {
 
     fn scalar_check(&self, expr: Scalar<'_>) -> ResolveResult<()> {
         match expr.kind() {
-            ScalarKind::Column(_) | ScalarKind::Literal(_) => Ok(()),
+            ScalarKind::Column(_) | ScalarKind::Literal(_) | ScalarKind::Placeholder(_) => Ok(()),
             ScalarKind::Function(function) => self.function_check(function),
             ScalarKind::Case(case) => self.case_check(case),
             ScalarKind::Operator(operator) => {

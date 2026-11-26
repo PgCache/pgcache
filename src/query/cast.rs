@@ -19,6 +19,8 @@
 //!   (the integers, `numeric`, `bool`) is instead compared in its own type by the
 //!   typed comparator, once `cast_target_rejects_text` has let the row by.
 
+use std::borrow::Cow;
+
 use ecow::EcoString;
 use postgres_types::Type;
 
@@ -425,7 +427,7 @@ pub fn comparison_canonicalize<'t>(
     Column<'t>,
     Option<&'t CastTarget>,
     BinaryOp,
-    &'t LiteralValue,
+    Cow<'t, LiteralValue>,
 )> {
     let lleaf = scalar_leaf(bound, binary.lexpr());
     let rleaf = scalar_leaf(bound, binary.rexpr());
@@ -435,6 +437,7 @@ pub fn comparison_canonicalize<'t>(
             ScalarKind::Column(column) => Some((column, Some(cast.target()))),
             ScalarKind::Function(_)
             | ScalarKind::Literal(_)
+            | ScalarKind::Placeholder(_)
             | ScalarKind::Case(_)
             | ScalarKind::Operator(_)
             | ScalarKind::Subquery(_)
@@ -443,13 +446,15 @@ pub fn comparison_canonicalize<'t>(
         },
         ScalarKind::Function(_)
         | ScalarKind::Literal(_)
+        | ScalarKind::Placeholder(_)
         | ScalarKind::Case(_)
         | ScalarKind::Operator(_)
         | ScalarKind::Subquery(_)
         | ScalarKind::Array(_) => None,
     };
     let literal = |scalar: Option<Scalar<'t>>| match scalar?.kind() {
-        ScalarKind::Literal(literal) => Some(literal.value()),
+        ScalarKind::Literal(literal) => Some(Cow::Borrowed(literal.value())),
+        ScalarKind::Placeholder(placeholder) => Some(Cow::Owned(placeholder.number().literal())),
         ScalarKind::Column(_)
         | ScalarKind::Function(_)
         | ScalarKind::Case(_)
@@ -470,7 +475,7 @@ pub fn comparison_canonicalize<'t>(
         return None;
     };
     let target = target.filter(|target| {
-        !integer_text_equality(bound.column_type_at(column.id()), target, op, value)
+        !integer_text_equality(bound.column_type_at(column.id()), target, op, &value)
     });
     Some((column, target, op, value))
 }

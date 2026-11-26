@@ -1,86 +1,65 @@
-//! Replace a `LiteralValue::Parameter` with its bound value.
+//! The literal a Bind value puts in a placeholder's place.
 
 use postgres_types::Type as PgType;
 use rootcause::Report;
 
 use super::parameter_to_literal;
 use super::placeholder::integer_literal_type;
-use crate::cache::QueryParameters;
-use crate::query::ast::LiteralValue;
+use crate::cache::{QueryParameter, QueryParameters};
+use crate::query::ast::{LiteralValue, ParameterNumber};
 use crate::query::transform::{AstTransformError, AstTransformResult};
 
-pub(crate) fn literal_value_parameters_replace(
-    literal: &mut LiteralValue,
+/// The Bind value of placeholder `number`.
+pub(super) fn placeholder_parameter(
+    number: ParameterNumber,
     parameters: &QueryParameters,
-) -> AstTransformResult<()> {
-    if let LiteralValue::Parameter(placeholder) = literal {
-        let index = parameter_index_parse(placeholder)?;
-
-        let param = parameters.get(index).ok_or_else(|| {
-            Report::from(AstTransformError::ParameterOutOfBounds {
-                index,
-                count: parameters.len(),
-            })
-        })?;
-
-        *literal = parameter_to_literal(&param)?;
-    }
-    Ok(())
+) -> AstTransformResult<QueryParameter> {
+    let index = number.index().ok_or_else(|| {
+        Report::from(AstTransformError::InvalidParameterPlaceholder {
+            placeholder: number.to_string(),
+        })
+    })?;
+    parameters.get(index).ok_or_else(|| {
+        Report::from(AstTransformError::ParameterOutOfBounds {
+            index,
+            count: parameters.len(),
+        })
+    })
 }
 
-/// [`literal_value_parameters_replace`], keeping the width the client
-/// declared for an integer where its size alone gives another: an `int8`
-/// that fits `int4`, and any `int2`. An integer literal is typed by its size,
-/// so such a value is bound as a string cast to its declared type (PGC-664).
-pub(crate) fn literal_value_parameters_replace_declared(
-    literal: &mut LiteralValue,
+/// The literal bound to placeholder `number`, an integer typed by its size.
+pub(crate) fn placeholder_literal(
+    number: ParameterNumber,
     parameters: &QueryParameters,
-) -> AstTransformResult<()> {
-    let declared = if let LiteralValue::Parameter(placeholder) = literal {
-        parameters
-            .get(parameter_index_parse(placeholder)?)
-            .and_then(|parameter| parameter.oid.pg_type())
-    } else {
-        None
-    };
-    literal_value_parameters_replace(literal, parameters)?;
-    let cast = match declared {
+) -> AstTransformResult<LiteralValue> {
+    parameter_to_literal(&placeholder_parameter(number, parameters)?)
+}
+
+/// [`placeholder_literal`], keeping the width the client declared for an
+/// integer where its size alone gives another: an `int8` that fits `int4`,
+/// and any `int2`. An integer literal is typed by its size, so such a value
+/// is bound as a string cast to its declared type (PGC-664).
+pub(crate) fn placeholder_literal_declared(
+    number: ParameterNumber,
+    parameters: &QueryParameters,
+) -> AstTransformResult<LiteralValue> {
+    let parameter = placeholder_parameter(number, parameters)?;
+    let literal = parameter_to_literal(&parameter)?;
+    let cast = match parameter.oid.pg_type() {
         Some(PgType::INT8) => "int8",
         Some(PgType::INT2) => "int2",
-        _ => return Ok(()),
+        _ => return Ok(literal),
     };
-    if let LiteralValue::Integer(value) = *literal
+    if let LiteralValue::Integer(value) = literal
         && integer_literal_type(value) != cast
     {
         let mut text = itoa::Buffer::new();
-        *literal = LiteralValue::StringWithCast(text.format(value).into(), cast.into());
+        return Ok(LiteralValue::StringWithCast(
+            text.format(value).into(),
+            cast.into(),
+        ));
     }
-    Ok(())
-}
-
-/// Parse parameter index from placeholder string (e.g. `$1` → 0, `$2` → 1).
-pub(super) fn parameter_index_parse(placeholder: &str) -> AstTransformResult<usize> {
-    let Some(index_str) = placeholder.strip_prefix('$') else {
-        return Err(AstTransformError::InvalidParameterPlaceholder {
-            placeholder: placeholder.to_owned(),
-        }
-        .into());
-    };
-
-    let param_num = index_str.parse::<usize>().map_err(|_| {
-        Report::from(AstTransformError::InvalidParameterPlaceholder {
-            placeholder: placeholder.to_owned(),
-        })
-    })?;
-
-    if param_num == 0 {
-        return Err(AstTransformError::InvalidParameterPlaceholder {
-            placeholder: placeholder.to_owned(),
-        }
-        .into());
-    }
-
-    Ok(param_num - 1)
+    Ok(literal)
 }
 
 #[cfg(test)]
@@ -182,6 +161,21 @@ mod tests {
             bound,
             query_tree_parse("SELECT 42 FROM users").expect("parse")
         );
+    }
+
+    /// `$0` parses, and no Bind value is its: origin refuses it too.
+    #[test]
+    fn test_parameters_replace_refuses_placeholder_zero() {
+        let result = replaced(
+            "SELECT id FROM users WHERE id = $0",
+            &text_params(vec![Some(b"42")]),
+        );
+        match result.map_err(|e| e.into_current_context()) {
+            Err(AstTransformError::InvalidParameterPlaceholder { placeholder }) => {
+                assert_eq!(placeholder, "$0");
+            }
+            _ => panic!("Expected InvalidParameterPlaceholder error"),
+        }
     }
 
     #[test]

@@ -73,6 +73,7 @@ fn set_op_order_by_viable<'t>(
         ScalarKind::Column(_)
         | ScalarKind::Function(_)
         | ScalarKind::Literal(_)
+        | ScalarKind::Placeholder(_)
         | ScalarKind::Case(_)
         | ScalarKind::Operator(_)
         | ScalarKind::Subquery(_)

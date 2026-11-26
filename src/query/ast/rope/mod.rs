@@ -20,7 +20,7 @@ pub use tree::QueryTree;
 pub use view::{
     Array, Binary, Body, Case, Children, Column, Conjuncts, CreateIndex, Cte, CteRef, DirectTables,
     Frame, FrameBound, Function, IndexKey, IndexOption, Join, JoinQual, Literal, Multi, Name,
-    NodeRef, Operator, OrderBy, Query, Run, Scalar, ScalarKind, ScalarSubquery, Select, SelectExpr,
-    SelectItem, SetOp, Source, Star, Statement, Subquery, Subtree, Table, TypeCast, Unary, Values,
-    ValuesRow, View, When, Where, WhereKind, WhereSubquery, Window,
+    NodeRef, Operator, OrderBy, Placeholder, Query, Run, Scalar, ScalarKind, ScalarSubquery,
+    Select, SelectExpr, SelectItem, SetOp, Source, Star, Statement, Subquery, Subtree, Table,
+    TypeCast, Unary, Values, ValuesRow, View, When, Where, WhereKind, WhereSubquery, Window,
 };

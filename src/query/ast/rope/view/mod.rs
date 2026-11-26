@@ -265,6 +265,7 @@ view!(Function);
 view!(Window);
 view!(Frame);
 view!(Literal);
+view!(Placeholder);
 view!(Column);
 view!(Unary);
 view!(Binary);

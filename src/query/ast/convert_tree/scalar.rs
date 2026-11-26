@@ -6,7 +6,7 @@ use pg_query::pg_nodes as pg;
 
 use super::ExpressionScope;
 use super::select::query_emit;
-use super::where_clause::{column_ref_emit, const_value_extract, param_ref_extract, where_emit};
+use super::where_clause::{column_ref_emit, const_value_extract, param_ref_number, where_emit};
 use super::window::{order_by_emit, window_emit};
 use crate::query::ast::raw::{
     NodePtr, aexpr_kind_name, cast, list_is_empty, list_len, list_nodes, node_tag, node_tag_name,
@@ -34,9 +34,9 @@ pub(super) unsafe fn scalar_emit(
                 Ok(())
             }
             pg::NodeTag_T_ParamRef => {
-                builder.leaf(NodeKind::Literal(param_ref_extract(cast::<pg::ParamRef>(
-                    node,
-                ))));
+                builder.leaf(NodeKind::Placeholder(param_ref_number(
+                    cast::<pg::ParamRef>(node),
+                )));
                 Ok(())
             }
             pg::NodeTag_T_SubLink => {
