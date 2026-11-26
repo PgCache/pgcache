@@ -66,16 +66,18 @@
 //! so every stamp sits below every later floor. Relation slots are never
 //! removed, so they start at 0 and a floor raise leaves them alone.
 
+use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
+use dashmap::mapref::one::RefMut;
 
 use crate::cache::output_settings::OutputProfile;
 use crate::cache::query::RowLimit;
 use crate::oid::Oid;
-use crate::query::Fingerprint;
+use crate::query::{Fingerprint, FingerprintDashMap};
 use crate::settings::DynamicConfigHandle;
 
 /// Time a memo saves per KiB it holds: `serve_cost × hits / bytes`, in
@@ -111,7 +113,7 @@ pub(crate) const MEMO_CAPTURE_MIN_HITS: u64 = 1;
 /// it at finish, so a frame committing mid-capture drops the snapshot even when
 /// the change leaves the fingerprint's own slot alone. It is NOT stored in
 /// `MemoEntry`, so it never busts a stored entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotKey {
     /// Per-fingerprint eviction slot (rung 3). The only slot a memo stamps.
     Memo(Fingerprint),
@@ -185,7 +187,11 @@ pub struct MemoHit {
 #[derive(Debug)]
 pub struct ResultMemo {
     entries: DashMap<MemoKey, MemoEntry>,
-    slot_epochs: DashMap<SlotKey, u64>,
+    /// Versions of the `Memo` slots. A fingerprint is already a hash, so the
+    /// map takes it as one: a frame brackets every candidate's slot.
+    memo_slots: FingerprintDashMap<u64>,
+    /// Versions of the `Relation` slots.
+    relation_slots: DashMap<Oid, u64>,
     /// Version of every missing `Memo` slot, and the version one is created at.
     /// Raised above `version_max` by every `Memo` slot create and remove.
     slot_floor: AtomicU64,
@@ -203,7 +209,8 @@ impl ResultMemo {
     pub fn new(dynamic: DynamicConfigHandle) -> Self {
         Self {
             entries: DashMap::new(),
-            slot_epochs: DashMap::new(),
+            memo_slots: DashMap::default(),
+            relation_slots: DashMap::new(),
             slot_floor: AtomicU64::new(0),
             version_max: AtomicU64::new(0),
             total_bytes: AtomicUsize::new(0),
@@ -244,25 +251,28 @@ impl ResultMemo {
     /// odd→even. Writer/CDC path — call this *after* the frame COMMIT. Balances
     /// the preceding [`slot_dirty_begin`](Self::slot_dirty_begin).
     pub fn slot_dirty_end(&self, slot: SlotKey) {
-        // Only an open bracket closes: a slot created even mid-bracket would
-        // otherwise stick odd and never be captured again.
-        let Some(mut version) = self.slot_epochs.get_mut(&slot) else {
-            return;
+        let closed = match slot {
+            SlotKey::Memo(fingerprint) => self
+                .memo_slots
+                .get_mut(&fingerprint)
+                .and_then(bracket_close),
+            SlotKey::Relation(oid) => self.relation_slots.get_mut(&oid).and_then(bracket_close),
         };
-        if version.is_multiple_of(2) {
-            return;
+        if let Some(version) = closed {
+            self.version_max_track(slot, version);
         }
-        *version += 1;
-        self.version_max_track(slot, *version);
     }
 
     fn slot_advance(&self, slot: SlotKey) {
-        let mut version = self
-            .slot_epochs
-            .entry(slot)
-            .or_insert_with(|| self.slot_base(slot));
-        *version += 1;
-        self.version_max_track(slot, *version);
+        let version = match slot {
+            SlotKey::Memo(fingerprint) => version_advance(
+                self.memo_slots
+                    .entry(fingerprint)
+                    .or_insert_with(|| self.floor()),
+            ),
+            SlotKey::Relation(oid) => version_advance(self.relation_slots.entry(oid).or_insert(0)),
+        };
+        self.version_max_track(slot, version);
     }
 
     /// Only `Memo` slots read the floor, so only their versions bound it.
@@ -272,20 +282,16 @@ impl ResultMemo {
         }
     }
 
-    /// Current seqlock version of a slot (its base if it has no entry; even =
-    /// stable, odd = a write is in progress).
+    /// Current seqlock version of a slot (even = stable, odd = a write is in
+    /// progress). A slot with no entry reads the floor for a `Memo` slot and
+    /// 0 for the never-removed relation slot.
     pub fn slot_version(&self, slot: SlotKey) -> u64 {
-        self.slot_epochs
-            .get(&slot)
-            .map_or_else(|| self.slot_base(slot), |e| *e)
-    }
-
-    /// Version of a slot with no entry: the floor for a `Memo` slot, 0 for the
-    /// never-removed relation slot.
-    fn slot_base(&self, slot: SlotKey) -> u64 {
         match slot {
-            SlotKey::Memo(_) => self.floor(),
-            SlotKey::Relation(_) => 0,
+            SlotKey::Memo(fingerprint) => self
+                .memo_slots
+                .get(&fingerprint)
+                .map_or_else(|| self.floor(), |version| *version),
+            SlotKey::Relation(oid) => self.relation_slots.get(&oid).map_or(0, |version| *version),
         }
     }
 
@@ -304,7 +310,7 @@ impl ResultMemo {
             .iter()
             .map(|&slot| {
                 let version = match slot {
-                    SlotKey::Memo(_) => *self.slot_epochs.get(&slot)?,
+                    SlotKey::Memo(fingerprint) => *self.memo_slots.get(&fingerprint)?,
                     SlotKey::Relation(_) => self.slot_version(slot),
                 };
                 version.is_multiple_of(2).then_some((slot, version))
@@ -469,7 +475,9 @@ impl ResultMemo {
         #[allow(clippy::cast_precision_loss)]
         cache.memo_bytes.set(self.total_bytes() as f64);
         #[allow(clippy::cast_precision_loss)]
-        cache.memo_slots.set(self.slot_epochs.len() as f64);
+        cache
+            .memo_slots
+            .set((self.memo_slots.len() + self.relation_slots.len()) as f64);
     }
 
     /// Sweep entries whose stamped versions have advanced, reclaiming their
@@ -496,12 +504,11 @@ impl ResultMemo {
     /// while it was missing, such as a capture that passed the serve gate just
     /// before the fingerprint's last eviction.
     pub fn memo_slot_create(&self, fingerprint: Fingerprint) {
-        let slot = SlotKey::Memo(fingerprint);
-        if self.slot_epochs.contains_key(&slot) {
+        if self.memo_slots.contains_key(&fingerprint) {
             return;
         }
         let floor = self.floor_raise();
-        self.slot_epochs.insert(slot, floor);
+        self.memo_slots.insert(fingerprint, floor);
     }
 
     /// Remove a fingerprint's `Memo` slot once the query can no longer be
@@ -510,7 +517,7 @@ impl ResultMemo {
     /// captures turn stale. Safe mid-bracket: the raise covers an odd version.
     pub fn memo_slot_remove(&self, fingerprint: Fingerprint) {
         self.floor_raise();
-        self.slot_epochs.remove(&SlotKey::Memo(fingerprint));
+        self.memo_slots.remove(&fingerprint);
         self.gc_pending.store(true, Ordering::Relaxed);
     }
 
@@ -532,6 +539,21 @@ impl ResultMemo {
     pub fn total_bytes(&self) -> usize {
         self.total_bytes.load(Ordering::Relaxed)
     }
+}
+
+fn version_advance<K: Eq + Hash>(mut version: RefMut<'_, K, u64>) -> u64 {
+    *version += 1;
+    *version
+}
+
+/// Only an open bracket closes: a slot created even mid-bracket would
+/// otherwise stick odd and never be captured again.
+fn bracket_close<K: Eq + Hash>(mut version: RefMut<'_, K, u64>) -> Option<u64> {
+    if version.is_multiple_of(2) {
+        return None;
+    }
+    *version += 1;
+    Some(*version)
 }
 
 /// In-flight capture of a serve's core bytes on the worker. Created *before* the
@@ -1278,8 +1300,7 @@ mod tests {
 
         assert_eq!(m.slot_version(SlotKey::Memo(fingerprint)), created);
         assert!(
-            !m.slot_epochs
-                .contains_key(&SlotKey::Memo(Fingerprint::from_raw(2))),
+            !m.memo_slots.contains_key(&Fingerprint::from_raw(2)),
             "end creates no slot"
         );
     }
@@ -1314,7 +1335,7 @@ mod tests {
             capture.finish_at(&m, Instant::now()),
             "capture over an unwritten relation kept"
         );
-        assert_eq!(m.slot_epochs.len(), 1, "only the kept slot remains");
+        assert_eq!(m.memo_slots.len(), 1, "only the kept slot remains");
     }
 
     /// Eviction can land inside a frame's bracket: the removed slot must read
