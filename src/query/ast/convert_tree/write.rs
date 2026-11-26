@@ -11,7 +11,7 @@ use pg_query::pg_nodes as pg;
 
 use super::scalar::operator_name_single;
 use super::where_clause::{
-    binary_op_from_str, column_ref_extract, const_value_extract, param_ref_extract,
+    binary_op_from_str, column_ref_extract, const_value_extract, param_ref_number,
 };
 use crate::query::ast::LiteralValue;
 use crate::query::ast::raw::{NodePtr, cast, cstr, list_is_empty, list_nodes, node_tag};
@@ -20,7 +20,7 @@ use crate::query::guc::Guc;
 use crate::query::write::{
     CustomSettingEffect, CustomSettingEffects, DeleteStatement, INSERT_MAX_ROWS, InsertRow,
     InsertStatement, IsolationEffect, IsolationLevel, RelationRef, SetAssignments, SettingsEffect,
-    TransactionBoundary, UpdateStatement, WriteClass, WriteComparisons,
+    TransactionBoundary, UpdateStatement, WriteClass, WriteComparisons, WriteValue,
 };
 
 /// Classification of a non-SELECT root statement.
@@ -695,8 +695,8 @@ unsafe fn where_comparisons_extract(where_node: NodePtr) -> Option<WriteComparis
 
 /// Extract a SET list into `(column, Option<literal>)` assignments, or `None` if
 /// any target isn't a plain single-column assignment (multi-column `SET (a,b) =
-/// …`, subscripted `SET a[1] = …`). A non-literal RHS keeps the column with a
-/// `None` value — its post-update value is unknown (PGC-382).
+/// …`, subscripted `SET a[1] = …`). A non-literal RHS keeps the column with an
+/// unknown value — its post-update value is unknown (PGC-382).
 unsafe fn update_set_extract(target_list: *const pg::List) -> Option<SetAssignments> {
     unsafe {
         let mut set = SetAssignments::new();
@@ -757,16 +757,13 @@ unsafe fn comparison_extract(expr: *const pg::A_Expr) -> Option<TableConstraint>
             return None;
         }
         let (column, op, value) = match (operand_extract(lexpr)?, operand_extract(rexpr)?) {
-            (Operand::Column(column), Operand::Literal(value)) => (column, op, value),
-            (Operand::Literal(value), Operand::Column(column)) => (column, flipped, value),
+            (Operand::Column(column), Operand::Value(value)) => (column, op, value),
+            (Operand::Value(value), Operand::Column(column)) => (column, flipped, value),
             _ => return None,
         };
         Some(TableConstraint {
             column,
-            kind: ColumnConstraintKind::Comparison {
-                op,
-                value: ConstraintValue::Raw(value),
-            },
+            kind: ColumnConstraintKind::Comparison { op, value },
         })
     }
 }
@@ -779,39 +776,49 @@ unsafe fn operand_extract(node: NodePtr) -> Option<Operand> {
             let (_, column) = column_ref_extract(cast::<pg::ColumnRef>(node)).ok()?;
             return Some(Operand::Column(column));
         }
-        insert_cell_extract(node).map(Operand::Literal)
+        match insert_cell_extract(node) {
+            WriteValue::Literal(literal) => Some(Operand::Value(ConstraintValue::Raw(literal))),
+            WriteValue::Placeholder(number) => {
+                Some(Operand::Value(ConstraintValue::Placeholder(number)))
+            }
+            WriteValue::Unknown => None,
+        }
     }
 }
 
 /// One side of a write comparison, when it is bare.
 enum Operand {
     Column(EcoString),
-    Literal(LiteralValue),
+    Value(ConstraintValue),
 }
 
-/// Extract one VALUES cell. `None` = value unknown — it must never read as
-/// SQL NULL, which could falsely prove disjointness against a predicate.
-unsafe fn insert_cell_extract(cell: NodePtr) -> Option<LiteralValue> {
+/// Extract one VALUES cell. An unknown value must never read as SQL NULL,
+/// which could falsely prove disjointness against a predicate.
+unsafe fn insert_cell_extract(cell: NodePtr) -> WriteValue {
     unsafe {
         match node_tag(cell) {
             pg::NodeTag_T_A_Const => {
                 let c = cast::<pg::A_Const>(cell);
                 if (*c).isnull {
-                    return Some(LiteralValue::Null);
+                    return WriteValue::Literal(LiteralValue::Null);
                 }
                 match (*c).val.node.type_ {
                     pg::NodeTag_T_Integer
                     | pg::NodeTag_T_Float
                     | pg::NodeTag_T_Boolean
                     | pg::NodeTag_T_String
-                    | pg::NodeTag_T_BitString => const_value_extract(c).ok(),
+                    | pg::NodeTag_T_BitString => {
+                        const_value_extract(c).map_or(WriteValue::Unknown, WriteValue::Literal)
+                    }
                     // An unrecognized const kind is unknown, NOT NULL.
-                    _ => None,
+                    _ => WriteValue::Unknown,
                 }
             }
-            pg::NodeTag_T_ParamRef => Some(param_ref_extract(cast::<pg::ParamRef>(cell))),
+            pg::NodeTag_T_ParamRef => {
+                WriteValue::Placeholder(param_ref_number(cast::<pg::ParamRef>(cell)))
+            }
             // DEFAULT keyword, casts, function calls, expressions, subqueries.
-            _ => None,
+            _ => WriteValue::Unknown,
         }
     }
 }

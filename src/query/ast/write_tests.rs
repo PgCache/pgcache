@@ -4,15 +4,25 @@
 
 use ecow::EcoString;
 
-use crate::query::ast::{AstError, BinaryOp, LiteralValue, RawStatement, statement_convert_raw};
-use crate::query::constraints::{ColumnConstraintKind, TableConstraint};
+use crate::query::ast::{
+    AstError, BinaryOp, LiteralValue, ParameterNumber, RawStatement, statement_convert_raw,
+};
+use crate::query::constraints::{ColumnConstraintKind, ConstraintValue, TableConstraint};
 use crate::query::guc::Guc;
 use crate::query::write::IsolationEffect::{SessionDefault, SessionUnknown, Transaction};
 use crate::query::write::IsolationLevel::{ReadCommitted, RepeatableRead, Serializable};
 use crate::query::write::{
     CustomSettingEffect, DeleteStatement, INSERT_MAX_ROWS, InsertStatement, IsolationEffect,
-    RelationRef, SettingsEffect, TransactionBoundary, UpdateStatement, WriteClass,
+    RelationRef, SettingsEffect, TransactionBoundary, UpdateStatement, WriteClass, WriteValue,
 };
+
+fn known(value: LiteralValue) -> WriteValue {
+    WriteValue::Literal(value)
+}
+
+fn placeholder(number: u32) -> WriteValue {
+    WriteValue::Placeholder(ParameterNumber::new(number))
+}
 
 fn comparison(column: &str, op: BinaryOp, value: LiteralValue) -> TableConstraint {
     TableConstraint {
@@ -291,8 +301,8 @@ fn test_insert_values_extracts_rows() {
     assert_eq!(
         insert.rows[0].as_slice(),
         &[
-            Some(LiteralValue::Integer(1)),
-            Some(LiteralValue::String("x".into()))
+            known(LiteralValue::Integer(1)),
+            known(LiteralValue::String("x".into()))
         ]
     );
 }
@@ -308,28 +318,57 @@ fn test_insert_schema_qualified() {
 fn test_insert_multi_row_and_default_cell() {
     let insert = insert_rows("INSERT INTO t (a, b) VALUES (1, 'x'), (2, DEFAULT)");
     assert_eq!(insert.rows.len(), 2);
-    assert_eq!(insert.rows[1][0], Some(LiteralValue::Integer(2)));
+    assert_eq!(insert.rows[1][0], known(LiteralValue::Integer(2)));
     // DEFAULT is unknown, not NULL.
-    assert_eq!(insert.rows[1][1], None);
+    assert_eq!(insert.rows[1][1], WriteValue::Unknown);
 }
 
 #[test]
 fn test_insert_null_and_negative_literals() {
     let insert = insert_rows("INSERT INTO t (a, b) VALUES (NULL, -5)");
-    assert_eq!(insert.rows[0][0], Some(LiteralValue::Null));
-    assert_eq!(insert.rows[0][1], Some(LiteralValue::Integer(-5)));
+    assert_eq!(insert.rows[0][0], known(LiteralValue::Null));
+    assert_eq!(insert.rows[0][1], known(LiteralValue::Integer(-5)));
 }
 
 #[test]
 fn test_insert_parameter_cells() {
     let insert = insert_rows("INSERT INTO t (a, b) VALUES ($1, $2)");
+    assert_eq!(insert.rows[0].as_slice(), &[placeholder(1), placeholder(2)]);
+}
+
+#[test]
+fn test_write_placeholders_are_their_own_values() {
+    let delete = delete_rows("DELETE FROM t WHERE id = $1 AND kind = 'x'");
     assert_eq!(
-        insert.rows[0][0],
-        Some(LiteralValue::Parameter("$1".into()))
+        delete.comparisons.as_slice(),
+        &[
+            TableConstraint {
+                column: "id".into(),
+                kind: ColumnConstraintKind::Comparison {
+                    op: BinaryOp::Equal,
+                    value: ConstraintValue::Placeholder(ParameterNumber::new(1)),
+                },
+            },
+            comparison("kind", BinaryOp::Equal, LiteralValue::String("x".into())),
+        ]
+    );
+    let update = update_rows("UPDATE t SET v = $2, w = 1 WHERE $1 < id");
+    assert_eq!(
+        update.where_comparisons.as_slice(),
+        &[TableConstraint {
+            column: "id".into(),
+            kind: ColumnConstraintKind::Comparison {
+                op: BinaryOp::GreaterThan,
+                value: ConstraintValue::Placeholder(ParameterNumber::new(1)),
+            },
+        }]
     );
     assert_eq!(
-        insert.rows[0][1],
-        Some(LiteralValue::Parameter("$2".into()))
+        update.set.as_slice(),
+        &[
+            (EcoString::from("v"), placeholder(2)),
+            (EcoString::from("w"), known(LiteralValue::Integer(1))),
+        ]
     );
 }
 
@@ -337,7 +376,14 @@ fn test_insert_parameter_cells() {
 fn test_insert_unknown_cells_are_none() {
     // Casts, expressions, and function calls are unknown values — never NULL.
     let insert = insert_rows("INSERT INTO t (a, b, c) VALUES ('2024-01-01'::date, 1 + 2, now())");
-    assert_eq!(insert.rows[0].as_slice(), &[None, None, None]);
+    assert_eq!(
+        insert.rows[0].as_slice(),
+        &[
+            WriteValue::Unknown,
+            WriteValue::Unknown,
+            WriteValue::Unknown
+        ]
+    );
 }
 
 #[test]
@@ -416,20 +462,23 @@ fn test_update_extracts_where_and_set() {
         &[
             (
                 EcoString::from("status"),
-                Some(LiteralValue::String("done".into()))
+                known(LiteralValue::String("done".into()))
             ),
-            (EcoString::from("qty"), Some(LiteralValue::Integer(5))),
+            (EcoString::from("qty"), known(LiteralValue::Integer(5))),
         ]
     );
 }
 
 #[test]
 fn test_update_non_literal_set_is_unknown() {
-    // Expression / column / param RHS → `None` (unknown post-update value).
+    // An expression or column RHS: the post-update value is unknown.
     let upd = update_rows("UPDATE t SET v = v + 1, w = other WHERE id = 5");
     assert_eq!(
         upd.set.as_slice(),
-        &[(EcoString::from("v"), None), (EcoString::from("w"), None),]
+        &[
+            (EcoString::from("v"), WriteValue::Unknown),
+            (EcoString::from("w"), WriteValue::Unknown),
+        ]
     );
 }
 

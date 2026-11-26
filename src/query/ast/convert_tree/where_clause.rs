@@ -97,10 +97,6 @@ pub(super) unsafe fn column_ref_emit(
     }
 }
 
-pub(super) unsafe fn param_ref_extract(param_ref: *const pg::ParamRef) -> LiteralValue {
-    unsafe { LiteralValue::Parameter(format!("${}", (*param_ref).number).into()) }
-}
-
 /// The number of a `$n`. The lexer reads digits only, so it is never
 /// negative; `$0` is kept for origin to refuse.
 pub(super) unsafe fn param_ref_number(param_ref: *const pg::ParamRef) -> ParameterNumber {

@@ -79,6 +79,8 @@ impl CompiledPredicate {
                 | BinaryOp::GreaterThanOrEqual => {
                     let compare = comparison_canonicalize(bound.view(), binary).and_then(
                         |(column, target, op, value)| {
+                            // No row matches a value that is not there yet.
+                            let value = value.literal()?;
                             let binding = bound.column_binding_at(column.id())?;
                             let table = bound.column_table_at(column.id())?;
                             let metadata = bound.column_metadata_at(column.id())?;
@@ -91,9 +93,9 @@ impl CompiledPredicate {
                                     target
                                         .and_then(cast_target_compare)
                                         .unwrap_or_else(|| ColumnCompare::of_column(metadata)),
-                                    &value,
+                                    value,
                                 ),
-                                value: value.into_owned(),
+                                value: value.clone(),
                             })
                         },
                     );

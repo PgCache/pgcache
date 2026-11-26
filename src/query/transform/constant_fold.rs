@@ -121,7 +121,7 @@ mod tests {
             ("column operand", "SELECT id FROM t WHERE x = a + 1"),
             ("divide by zero", "SELECT id FROM t WHERE x = 10 / 0"),
             ("modulo by zero", "SELECT id FROM t WHERE x = 10 % 0"),
-            // Pre-bind: $1 is a Parameter literal, not numeric.
+            // Pre-bind: $1 is a placeholder, not a literal.
             ("parameter", "SELECT id FROM t WHERE x = $1 % 10"),
             // The scale of a numeric result is origin's to work out.
             ("decimal operand", "SELECT id FROM t WHERE x = 1 + 2.5"),

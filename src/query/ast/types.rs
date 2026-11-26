@@ -32,7 +32,6 @@ pub enum LiteralValue {
     Boolean(bool),
     Null,
     NullWithCast(EcoString),
-    Parameter(EcoString), // For $1, $2, etc.
     /// A value the session supplies (`current_user`, `current_setting`):
     /// a placeholder like a parameter, substituted from the session before
     /// the query is keyed (PGC-113).
@@ -64,12 +63,6 @@ impl ParameterNumber {
     /// no value binds.
     pub fn index(self) -> Option<usize> {
         usize::try_from(self.0).ok()?.checked_sub(1)
-    }
-
-    /// The placeholder as the value model spells it: constraints and write
-    /// statements still hold one as a literal.
-    pub fn literal(self) -> LiteralValue {
-        LiteralValue::Parameter(ecow::eco_format!("{self}"))
     }
 }
 
@@ -157,7 +150,6 @@ impl LiteralValue {
             }
             (Some(_), LiteralValue::Null) => false,
             (Some(_), LiteralValue::NullWithCast(_)) => false,
-            (Some(_), LiteralValue::Parameter(_)) => false, // Parameters shouldn't appear in constraints
             (Some(_), LiteralValue::SessionTerm(_)) => false,
             // Array constraints flow through `ColumnConstraintKind::AnyOf` not
             // `Comparison`, so a row-vs-array equality test is never the
@@ -194,9 +186,6 @@ impl Deparse for LiteralValue {
             LiteralValue::NullWithCast(cast) => {
                 buf.push_str("NULL::");
                 buf.push_str(cast);
-            }
-            LiteralValue::Parameter(p) => {
-                buf.push_str(p);
             }
             LiteralValue::SessionTerm(term) => {
                 term.deparse(buf);
@@ -281,13 +270,11 @@ fn array_element_text_render(elem: &LiteralValue, out: &mut String) {
             array_element_text_push_quoted(s, out);
         }
         // `binary_array_to_literal` rejects multi-dim and only produces
-        // scalar elements, so nested Array / unsubstituted Parameter
-        // shouldn't reach this branch. `?` marks them visibly without
+        // scalar elements, so a nested Array or a session term shouldn't
+        // reach this branch. `?` marks them visibly without
         // panicking (the resulting SQL would be invalid, fail loudly at
         // origin) — easier to debug than a silent wrong answer.
-        LiteralValue::Array(_, _) | LiteralValue::Parameter(_) | LiteralValue::SessionTerm(_) => {
-            out.push('?')
-        }
+        LiteralValue::Array(_, _) | LiteralValue::SessionTerm(_) => out.push('?'),
     }
 }
 

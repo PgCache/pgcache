@@ -15,7 +15,7 @@
 
 use ecow::EcoString;
 
-use crate::query::ast::{BinaryOp, LiteralValue};
+use crate::query::ast::BinaryOp;
 use crate::query::cast::CastTarget;
 
 mod range;
@@ -95,19 +95,16 @@ impl ColumnConstraintKind {
         }
     }
 
-    /// Every literal the constraint compares against that is kept as
-    /// written: all of a write's, whose bind values are filled in here.
-    pub fn literals_mut(&mut self) -> impl Iterator<Item = &mut LiteralValue> {
+    /// Every value the constraint compares against: where a write's bind
+    /// values take their placeholders' places.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut ConstraintValue> {
         let (single, many): (Option<&mut ConstraintValue>, &mut [ConstraintValue]) = match self {
             ColumnConstraintKind::Comparison { value, .. }
             | ColumnConstraintKind::CastComparison { value, .. } => (Some(value), &mut []),
             ColumnConstraintKind::AnyOf(values) => (None, values.as_mut_slice()),
             ColumnConstraintKind::NullTest(_) => (None, &mut []),
         };
-        single
-            .into_iter()
-            .chain(many)
-            .filter_map(ConstraintValue::as_raw_mut)
+        single.into_iter().chain(many)
     }
 }
 

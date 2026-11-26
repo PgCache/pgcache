@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 
 #[cfg(feature = "proxy")]
 use crate::query::ast::BinaryOp;
-use crate::query::ast::LiteralValue;
+use crate::query::ast::{LiteralValue, ParameterNumber};
 use crate::query::decimal::Decimal;
 #[cfg(feature = "proxy")]
 use crate::query::typed_compare::AssignmentLimit;
@@ -26,9 +26,12 @@ pub enum ConstraintValue {
     /// read). Nothing is decided about it, so no range is built over it.
     Opaque(LiteralValue),
     /// A literal as written, its column's type unknown or beside the point:
-    /// a write's, a value in a cast's domain, an index key, a parameter or
-    /// NULL. Numbers compare as numbers, and strings equal by bytes.
+    /// a write's, a value in a cast's domain, an index key or NULL. Numbers
+    /// compare as numbers, and strings equal by bytes.
     Raw(LiteralValue),
+    /// A bind placeholder: a value the Bind supplies. Nothing is decided
+    /// about it until then.
+    Placeholder(ParameterNumber),
 }
 
 impl std::fmt::Debug for ConstraintValue {
@@ -37,6 +40,7 @@ impl std::fmt::Debug for ConstraintValue {
             Self::Typed(value) => value.fmt(f),
             Self::Opaque(literal) => write!(f, "Opaque({literal:?})"),
             Self::Raw(literal) => literal.fmt(f),
+            Self::Placeholder(number) => write!(f, "{number}"),
         }
     }
 }
@@ -49,8 +53,8 @@ impl From<LiteralValue> for ConstraintValue {
 
 impl ConstraintValue {
     /// `literal` compared to a column that compares as `column`: its value
-    /// there when it parses, a parameter or NULL as written, anything else
-    /// opaque.
+    /// there when it parses, a session term or NULL as written, anything
+    /// else opaque.
     pub fn of_column(column: ColumnCompare, literal: LiteralValue) -> Self {
         if literal_is_incomparable(&literal) {
             return Self::Raw(literal);
@@ -65,15 +69,7 @@ impl ConstraintValue {
     pub fn as_raw(&self) -> Option<&LiteralValue> {
         match self {
             Self::Raw(literal) => Some(literal),
-            Self::Typed(_) | Self::Opaque(_) => None,
-        }
-    }
-
-    /// [`Self::as_raw`], mutably: where a write's bind values are filled in.
-    pub fn as_raw_mut(&mut self) -> Option<&mut LiteralValue> {
-        match self {
-            Self::Raw(literal) => Some(literal),
-            Self::Typed(_) | Self::Opaque(_) => None,
+            Self::Typed(_) | Self::Opaque(_) | Self::Placeholder(_) => None,
         }
     }
 
@@ -89,13 +85,13 @@ impl ConstraintValue {
     ) -> Option<bool> {
         match self {
             Self::Typed(value) => value.row_compare(row_text, op),
-            Self::Opaque(_) => None,
+            Self::Opaque(_) | Self::Placeholder(_) => None,
             Self::Raw(literal) => typed_compare(column, literal, row_text, op),
         }
     }
 
-    /// Whether no range can be built over the value: a parameter, a session
-    /// term, NULL, or a literal of unknown value.
+    /// Whether no range can be built over the value: a placeholder, a
+    /// session term, NULL, or a literal of unknown value.
     pub(crate) fn is_incomparable(&self) -> bool {
         self.as_ref().is_incomparable()
     }
@@ -103,7 +99,7 @@ impl ConstraintValue {
     pub(crate) fn as_ref(&self) -> ValueRef<'_> {
         match self {
             Self::Typed(value) => ValueRef::Typed(value),
-            Self::Opaque(_) => ValueRef::Opaque,
+            Self::Opaque(_) | Self::Placeholder(_) => ValueRef::Opaque,
             Self::Raw(literal) => ValueRef::Raw(literal),
         }
     }
@@ -198,14 +194,11 @@ impl ValueRef<'_> {
     }
 }
 
-/// Parameters, session terms and NULL: no value to compare.
+/// Session terms and NULL: no value to compare.
 pub(crate) fn literal_is_incomparable(literal: &LiteralValue) -> bool {
     matches!(
         literal,
-        LiteralValue::Parameter(_)
-            | LiteralValue::SessionTerm(_)
-            | LiteralValue::Null
-            | LiteralValue::NullWithCast(_)
+        LiteralValue::SessionTerm(_) | LiteralValue::Null | LiteralValue::NullWithCast(_)
     )
 }
 

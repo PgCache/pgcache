@@ -297,10 +297,29 @@ impl WriteClass {
     }
 }
 
+/// What a write puts in a column: one VALUES cell or one SET value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteValue {
+    /// Not a literal (DEFAULT, a cast, an expression, a subquery, a column
+    /// reference): a value that can never prove disjointness.
+    Unknown,
+    Literal(LiteralValue),
+    /// A value the Bind supplies, unknown until it is put in.
+    Placeholder(ParameterNumber),
+}
+
+impl WriteValue {
+    /// The value when it is known.
+    pub fn literal(&self) -> Option<&LiteralValue> {
+        match self {
+            WriteValue::Literal(literal) => Some(literal),
+            WriteValue::Unknown | WriteValue::Placeholder(_) => None,
+        }
+    }
+}
+
 /// One VALUES row, positionally aligned with [`InsertStatement::columns`].
-/// `None` = cell value unknown (DEFAULT, cast, expression, ...) — a cell
-/// that can never prove disjointness.
-pub type InsertRow = SmallVec<[Option<LiteralValue>; 4]>;
+pub type InsertRow = SmallVec<[WriteValue; 4]>;
 
 /// An extracted `INSERT ... VALUES` statement.
 #[derive(Debug)]
@@ -328,10 +347,9 @@ pub type WriteComparisons = SmallVec<[TableConstraint; 2]>;
 /// An UPDATE's SET list, inline for a handful of columns.
 pub type SetAssignments = SmallVec<[SetAssignment; 4]>;
 
-/// One `SET column = value` assignment. `None` = the new value isn't a literal
-/// (subquery, expression, column reference, DEFAULT, or parameter), so the
+/// One `SET column = value` assignment. Without a known value the
 /// post-update value of the column is unknown (PGC-382).
-pub type SetAssignment = (EcoString, Option<LiteralValue>);
+pub type SetAssignment = (EcoString, WriteValue);
 
 /// An extracted single-table `UPDATE` with a bare-column WHERE predicate and a
 /// SET list. Both are needed to bound the affected rows and their post-update

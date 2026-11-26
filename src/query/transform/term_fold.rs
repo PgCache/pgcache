@@ -86,7 +86,7 @@ fn fragment_shape(expr: Scalar<'_>) -> Option<bool> {
             | LiteralValue::Boolean(_)
             | LiteralValue::Null
             | LiteralValue::NullWithCast(_) => Some(false),
-            LiteralValue::Parameter(_) | LiteralValue::Array(..) => None,
+            LiteralValue::Array(..) => None,
         },
         ScalarKind::TypeCast(cast) => fragment_shape(cast.expr()),
         ScalarKind::Function(function) => {

@@ -141,7 +141,7 @@ impl ColumnCompare {
     /// Whether `op` over this column is decided by comparing parsed values:
     /// an enum's labels and linguistically collated text only tell equal
     /// from unequal, and nondeterministically collated text not even that.
-    fn op_decidable(self, op: BinaryOp) -> bool {
+    pub(crate) fn op_decidable(self, op: BinaryOp) -> bool {
         let equality = matches!(op, BinaryOp::Equal | BinaryOp::NotEqual);
         match self.kind {
             ValueKind::Unsupported => false,
@@ -486,12 +486,9 @@ pub fn literal_locally_comparable(
     }
     let kind = column.kind;
     match literal {
-        // NULL and parameters never match a non-null row; the evaluator
+        // NULL and session terms never match a non-null row; the evaluator
         // decides them without parsing.
-        LiteralValue::Null
-        | LiteralValue::NullWithCast(_)
-        | LiteralValue::Parameter(_)
-        | LiteralValue::SessionTerm(_) => true,
+        LiteralValue::Null | LiteralValue::NullWithCast(_) | LiteralValue::SessionTerm(_) => true,
         LiteralValue::Array(..) => false,
         LiteralValue::String(_)
         | LiteralValue::StringWithCast(..)
@@ -525,7 +522,7 @@ pub struct TypedLiteral {
 
 #[derive(Debug, Clone)]
 enum LiteralParse {
-    /// NULL or a parameter: a present row value never matches it.
+    /// NULL or a session term: a present row value never matches it.
     Never,
     /// A literal the comparator cannot decide for the kind.
     Undecidable,
@@ -536,10 +533,9 @@ impl TypedLiteral {
     pub fn new(column: ColumnCompare, literal: &LiteralValue) -> Self {
         let kind = column.kind;
         let parsed = match literal {
-            LiteralValue::Null
-            | LiteralValue::NullWithCast(_)
-            | LiteralValue::Parameter(_)
-            | LiteralValue::SessionTerm(_) => LiteralParse::Never,
+            LiteralValue::Null | LiteralValue::NullWithCast(_) | LiteralValue::SessionTerm(_) => {
+                LiteralParse::Never
+            }
             LiteralValue::Array(..) => LiteralParse::Undecidable,
             LiteralValue::String(_)
             | LiteralValue::StringWithCast(..)
@@ -830,7 +826,6 @@ fn literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedValue> 
         }
         LiteralValue::Null
         | LiteralValue::NullWithCast(_)
-        | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_)
         | LiteralValue::Array(..) => None,
     }
@@ -858,7 +853,6 @@ fn float_literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedV
         LiteralValue::Boolean(_)
         | LiteralValue::Null
         | LiteralValue::NullWithCast(_)
-        | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_)
         | LiteralValue::Array(..) => None,
     }
@@ -902,7 +896,6 @@ fn float4_assigned_parse(literal: &LiteralValue) -> Option<TypedValue> {
         LiteralValue::Boolean(_)
         | LiteralValue::Null
         | LiteralValue::NullWithCast(_)
-        | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_)
         | LiteralValue::Array(..) => return None,
     };
@@ -1132,6 +1125,7 @@ mod tests {
     #[cfg(feature = "proxy")]
     use crate::oid::TypeOid;
     use crate::query::ast::BinaryOp::{Equal, GreaterThan, LessThan, NotEqual};
+    use crate::query::ast::SessionTerm;
 
     /// The pre-parsed literal decides exactly as the one-shot comparator for
     /// every literal shape, including the undecidable and never-matching ones.
@@ -1165,7 +1159,7 @@ mod tests {
             (Type::INT4, LiteralValue::Null, "1", Equal),
             (
                 Type::INT4,
-                LiteralValue::Parameter("$1".into()),
+                LiteralValue::SessionTerm(SessionTerm::CurrentUser),
                 "1",
                 NotEqual,
             ),
@@ -1851,7 +1845,7 @@ mod tests {
         assert_eq!(
             cmp(
                 &Type::INT4,
-                LiteralValue::Parameter("$1".into()),
+                LiteralValue::SessionTerm(SessionTerm::CurrentUser),
                 "1",
                 Equal
             ),

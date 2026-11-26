@@ -52,7 +52,7 @@ Use `ecow::EcoString` for all identifier fields in the resolved AST and catalog:
 - AST types (`ColumnNode`, `TableNode`, `FunctionCall`, etc.) — built once during parsing and discarded at resolution. The pg_query C library call dominates parse time (~955 µs); saving allocations at AST construction saves ~1–2 µs, a rounding error.
 - `LiteralValue` string variants — hold arbitrary user-provided SQL string literals of unbounded length with no clone pressure on the hot path.
 - Error fields (`AstError`, `ResolveError`) — not on any hot path.
-- `LiteralValue::Parameter` — `$1`/`$2` are short but created via `format!` which always returns `String`; minimal clone pressure.
+- `LiteralValue::Parameter` — `$1`/`$2` are short but created via `format!` which always returns `String`; minimal clone pressure. Since removed: a placeholder is a tree node holding its number (ADR-005).
 
 ## Rationale
 

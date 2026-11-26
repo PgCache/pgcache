@@ -15,7 +15,7 @@ use crate::query::constraints::{
 };
 use crate::query::typed_compare::AssignmentLimit;
 use crate::query::update::ReferenceRanges;
-use crate::query::write::{InsertRow, InsertStatement, UpdateStatement};
+use crate::query::write::{InsertStatement, UpdateStatement};
 
 /// Cap on the combined update + delete predicate maps a single table may hold in
 /// one tier before it degrades to opaque. Counts *statements* (each
@@ -120,8 +120,12 @@ pub(crate) struct InsertAggregate {
     /// (DEFAULT/expression, or a column this row's statement didn't mention).
     /// A row folded before later statements widened `columns` stays short —
     /// a missing trailing cell reads as `None`.
-    rows: Vec<InsertRow>,
+    rows: Vec<CellRow>,
 }
+
+/// One inserted row's cells, each its value when known: a placeholder no
+/// Bind filled is unknown like any other.
+type CellRow = SmallVec<[Option<LiteralValue>; 4]>;
 
 impl InsertAggregate {
     /// Fold in another INSERT's rows. Returns `false` if the total would exceed
@@ -133,7 +137,7 @@ impl InsertAggregate {
         }
         let positions = self.column_positions_resolve(&insert.columns);
         for row in &insert.rows {
-            self.row_push(&positions, row.iter().cloned());
+            self.row_push(&positions, row.iter().map(|cell| cell.literal().cloned()));
         }
         true
     }
@@ -191,7 +195,7 @@ impl InsertAggregate {
         positions: &[usize],
         values: impl Iterator<Item = Option<LiteralValue>>,
     ) {
-        let mut cells = InsertRow::new();
+        let mut cells = CellRow::new();
         cells.resize(self.columns.len(), None);
         for (value, &position) in values.zip(positions) {
             if let Some(cell) = cells.get_mut(position) {
@@ -338,20 +342,17 @@ pub(super) fn update_tuple_build(
     }
     // Sort SET pairs by column so `SET a = ?, b = ?` and `SET b = ?, a = ?`
     // share one shape instead of fragmenting the store.
-    let mut set_pairs: SmallVec<[(&EcoString, &Option<LiteralValue>); 4]> = update
+    let mut set_pairs: SmallVec<[(&EcoString, Option<&LiteralValue>); 4]> = update
         .set
         .iter()
-        .map(|(column, value)| (column, value))
+        .map(|(column, value)| (column, value.literal()))
         .collect();
     set_pairs.sort_by(|a, b| a.0.cmp(b.0));
     let set_columns = set_pairs
         .iter()
         .map(|(column, _)| (*column).clone())
         .collect();
-    let set_values = set_pairs
-        .iter()
-        .map(|(_, value)| (*value).clone())
-        .collect();
+    let set_values = set_pairs.iter().map(|(_, value)| value.cloned()).collect();
     Some(((where_columns, set_columns), (where_values, set_values)))
 }
 
@@ -526,7 +527,7 @@ pub(super) fn update_predicate_build(update: &UpdateStatement) -> UpdatePredicat
     let where_ranges = table_column_ranges(&update.where_comparisons);
     let mut image_ranges = where_ranges.clone();
     for (column, value) in &update.set {
-        match value {
+        match value.literal() {
             Some(literal) => {
                 image_ranges.insert(column.clone(), ColumnRange::Equal(literal.clone().into()));
             }

@@ -505,7 +505,7 @@ mod tests {
     #![allow(clippy::wildcard_enum_match_arm)]
 
     use super::*;
-    use crate::query::ast::LiteralValue;
+    use crate::query::ast::{LiteralValue, ParameterNumber};
 
     // ========== ColumnRange unit tests ==========
 
@@ -701,10 +701,10 @@ mod tests {
     }
 
     #[test]
-    fn test_column_range_build_parameter_unknown() {
+    fn test_column_range_build_placeholder_unknown() {
         let range = range_from_comparisons(&[(
             BinaryOp::Equal,
-            LiteralValue::Parameter("$1".into()).into(),
+            ConstraintValue::Placeholder(ParameterNumber::new(1)),
         )]);
         assert!(matches!(range, ColumnRange::Unknown));
     }

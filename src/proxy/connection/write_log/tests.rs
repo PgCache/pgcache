@@ -18,6 +18,7 @@ use crate::query::constraints::{ColumnConstraintKind, ColumnRange, TableConstrai
 use crate::query::update::{ReadRelation, ReadRelations, ReferenceRanges};
 use crate::query::write::{
     DeleteStatement, InsertRow, InsertStatement, RelationRef, UpdateStatement, WriteClass,
+    WriteValue,
 };
 
 fn comparison(column: &str, op: BinaryOp, value: LiteralValue) -> TableConstraint {
@@ -156,7 +157,7 @@ fn insert_int(table: &str, col: &str, values: &[i64]) -> WriteClass {
         columns: vec![col.into()],
         rows: values
             .iter()
-            .map(|v| [Some(LiteralValue::Integer(*v))].into_iter().collect())
+            .map(|v| smallvec![WriteValue::Literal(LiteralValue::Integer(*v))])
             .collect(),
     }))
 }
@@ -297,11 +298,9 @@ fn test_intersects_insert_int_float_numeric() {
                 name: "orders".into(),
             },
             columns: vec!["id".into()],
-            rows: vec![
-                [Some(LiteralValue::Float(NotNan::new(20.0).unwrap()))]
-                    .into_iter()
-                    .collect(),
-            ],
+            rows: vec![smallvec![WriteValue::Literal(LiteralValue::Float(
+                NotNan::new(20.0).unwrap()
+            ))]],
         })),
         None,
         None,
@@ -338,7 +337,7 @@ fn test_intersects_insert_unknown_cell_forwards() {
                 name: "orders".into(),
             },
             columns: vec!["id".into()],
-            rows: vec![[None].into_iter().collect()],
+            rows: vec![smallvec![WriteValue::Unknown]],
         })),
         None,
         None,
@@ -377,7 +376,7 @@ fn test_insert_wide_rows_hit_cells_cap() {
                 (0..20)
                     .map(|c| {
                         let cell = i64::try_from(r * 20 + c).expect("cell id fits i64");
-                        Some(LiteralValue::Integer(cell))
+                        WriteValue::Literal(LiteralValue::Integer(cell))
                     })
                     .collect()
             })
@@ -773,7 +772,12 @@ fn update_eq(
         )],
         set: set
             .iter()
-            .map(|(c, v)| ((*c).into(), v.map(LiteralValue::Integer)))
+            .map(|(c, v)| {
+                let value = v.map_or(WriteValue::Unknown, |v| {
+                    WriteValue::Literal(LiteralValue::Integer(v))
+                });
+                ((*c).into(), value)
+            })
             .collect(),
     }))
 }
@@ -1518,7 +1522,7 @@ fn test_update_of_unreferenced_column_serves_read_for_range_shape() {
                 BinaryOp::GreaterThan,
                 LiteralValue::Integer(5),
             )],
-            set: smallvec![("last_update".into(), None)],
+            set: smallvec![("last_update".into(), WriteValue::Unknown)],
         })),
         None,
         None,

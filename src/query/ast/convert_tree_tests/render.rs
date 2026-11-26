@@ -20,7 +20,6 @@ fn test_literal_value_deparse_cases() {
         (LiteralValue::Boolean(true),                                      "true"),
         (LiteralValue::Boolean(false),                                     "false"),
         (LiteralValue::Null,                                               "NULL"),
-        (LiteralValue::Parameter("$1".into()),                             "$1"),
         (LiteralValue::String("".into()),                                  "''"),
         (LiteralValue::String("test'quote".into()),                        "'test''quote'"),
         (LiteralValue::String("test\\path".into()),                        "E'test\\\\path'"),

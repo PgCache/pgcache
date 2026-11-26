@@ -19,17 +19,19 @@ Implement full extended query protocol support with the following approach:
 
 1. **Connection-scoped state tracking**: Add `prepared_statements` and `portals` HashMaps to `ConnectionState` to track Parse/Bind lifecycle per connection
 2. **Cacheability analysis at Parse time**: Analyze SQL template during Parse message handling, store result in `PreparedStatement`
-3. **AST-based parameter replacement**: When executing cacheable queries, replace `LiteralValue::Parameter` nodes in the AST with actual bound parameter values
-4. **Early parameter replacement**: Perform parameter replacement when creating `QueryRequest` in cache pipeline, ensuring downstream code receives fully-resolved queries
+3. **Tree-based parameter replacement**: A `$n` is a `Placeholder` node of the query tree, holding its number and no value. Substitution builds a tree with each one replaced by the literal its Bind value decodes to
+4. **Replacement on a miss**: A read is keyed on its placeholder tree and bind values (ADR-057), so a hit substitutes nothing. The substituted tree is built when the writer must resolve or register the query, and the writer accepts no other form
 5. **Lifecycle management**: Unnamed statements/portals use empty string as key and are cleaned up on transaction boundaries; named statements persist until explicitly closed
 
 ## Rationale
 
 **Parse-Time Cacheability Analysis**: SQL template structure determines cacheability, not parameter values. Analyzing once during Parse and storing the result in PreparedStatement avoids re-parsing on each Execute.
 
-**AST-Based Parameter Replacement**: Using AST transformation instead of string substitution provides type safety and preserves query structure. Works naturally with existing AST-based query processing.
+**Tree-Based Parameter Replacement**: Using a tree transformation instead of string substitution provides type safety and preserves query structure. Works naturally with existing tree-based query processing.
 
-**Early Replacement in Pipeline**: Performing replacement when creating QueryRequest (not during dispatch) follows single responsibility principle - QueryRequest always contains resolved queries, simplifying downstream logic and allowing query fingerprinting to work uniformly for both simple and extended protocol queries.
+**A Placeholder Is Not a Literal**: A literal is a value; a placeholder is where one goes. Keeping them apart means code that runs after substitution has no placeholder case to carry, and "no placeholder is left" is a property of a type instead of a convention.
+
+**The Writer Receives Substituted Queries Only**: The fingerprint is the hash of the substituted query's serve text, so simple and extended protocol reads of the same values share one cached query. A read whose placeholder no value binds is origin's to refuse and is forwarded without reaching the writer.
 
 **Connection-Scoped State**: Extended protocol is inherently stateful per connection. Tracking in `ConnectionState` provides clear ownership and lifecycle management.
 
@@ -50,6 +52,8 @@ Implement full extended query protocol support with the following approach:
 
 **State Cleanup**: On ReadyForQuery with status 'I' (idle, not in transaction), unnamed portals are cleaned up via `self.portals.retain(|name, _| !name.is_empty())`. Named statements/portals persist until explicit Close message.
 
-**Parameter Replacement**: `ast_parameters_replace()` in `query/transform.rs` walks the AST and mutates `LiteralValue::Parameter` nodes to concrete literal types (String, Integer, etc.). Occurs in `cache_run()` when handling `CacheMessage::QueryParameterized`.
+**Parameter Replacement**: `query_tree_parameters_replace()` in `query/transform/substitute.rs` builds the substituted tree; `ParameterNumber` (`query/ast/types.rs`) is a placeholder's number. `SubstitutedQuery` (`cache/query/substituted.rs`) is what the writer's resolve and register commands take: its constructors check the finished tree for a placeholder, and a pinned query passes through the same check at startup.
 
-**Cache Integration**: Execute message checks if portal's associated statement is cacheable. If yes, sends `CacheMessage::QueryParameterized` to cache subsystem. Parameters are replaced early in the cache pipeline before query dispatch.
+**Writes**: A write's `WHERE` comparisons hold `ConstraintValue::Placeholder` and its `INSERT` cells and `SET` values `WriteValue::Placeholder` until Execute binds them for the read-after-write gate (ADR-048); a bind that fails degrades the write to table-level.
+
+**Cache Integration**: Execute message checks if portal's associated statement is cacheable. If yes, sends `CacheMessage::QueryParameterized` to cache subsystem, which carries the query as classified and the bind values.

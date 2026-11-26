@@ -79,7 +79,6 @@ fn limit_literal_value(literal: &LiteralValue) -> Option<LimitValue> {
         | LiteralValue::Float(_)
         | LiteralValue::Boolean(_)
         | LiteralValue::NullWithCast(_)
-        | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_)
         | LiteralValue::Array(..) => None,
     }

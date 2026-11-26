@@ -19,14 +19,12 @@
 //!   (the integers, `numeric`, `bool`) is instead compared in its own type by the
 //!   typed comparator, once `cast_target_rejects_text` has let the row by.
 
-use std::borrow::Cow;
-
 use ecow::EcoString;
 use postgres_types::Type;
 
 use crate::catalog::TextOrder;
 use crate::query::ast::rope::{Binary, Column, Scalar, ScalarKind, Where, WhereKind};
-use crate::query::ast::{BinaryOp, LiteralValue};
+use crate::query::ast::{BinaryOp, LiteralValue, ParameterNumber};
 use crate::query::decimal::Decimal;
 use crate::query::evaluate::literal_compare;
 use crate::query::resolve::BoundView;
@@ -420,15 +418,27 @@ pub fn scalar_leaf<'t>(bound: BoundView<'_>, expr: Where<'t>) -> Option<Scalar<'
     }
 }
 
+/// What a canonical comparison compares its column against.
+#[derive(Debug, Clone, Copy)]
+pub enum Comparand<'t> {
+    Literal(&'t LiteralValue),
+    /// A value the Bind supplies: unknown until then.
+    Placeholder(ParameterNumber),
+}
+
+impl<'t> Comparand<'t> {
+    pub fn literal(self) -> Option<&'t LiteralValue> {
+        match self {
+            Comparand::Literal(literal) => Some(literal),
+            Comparand::Placeholder(_) => None,
+        }
+    }
+}
+
 pub fn comparison_canonicalize<'t>(
     bound: BoundView<'_>,
     binary: Binary<'t>,
-) -> Option<(
-    Column<'t>,
-    Option<&'t CastTarget>,
-    BinaryOp,
-    Cow<'t, LiteralValue>,
-)> {
+) -> Option<(Column<'t>, Option<&'t CastTarget>, BinaryOp, Comparand<'t>)> {
     let lleaf = scalar_leaf(bound, binary.lexpr());
     let rleaf = scalar_leaf(bound, binary.rexpr());
     let column_target = |scalar: Scalar<'t>| match scalar.kind() {
@@ -453,8 +463,8 @@ pub fn comparison_canonicalize<'t>(
         | ScalarKind::Array(_) => None,
     };
     let literal = |scalar: Option<Scalar<'t>>| match scalar?.kind() {
-        ScalarKind::Literal(literal) => Some(Cow::Borrowed(literal.value())),
-        ScalarKind::Placeholder(placeholder) => Some(Cow::Owned(placeholder.number().literal())),
+        ScalarKind::Literal(literal) => Some(Comparand::Literal(literal.value())),
+        ScalarKind::Placeholder(placeholder) => Some(Comparand::Placeholder(placeholder.number())),
         ScalarKind::Column(_)
         | ScalarKind::Function(_)
         | ScalarKind::Case(_)
@@ -475,7 +485,9 @@ pub fn comparison_canonicalize<'t>(
         return None;
     };
     let target = target.filter(|target| {
-        !integer_text_equality(bound.column_type_at(column.id()), target, op, &value)
+        !value.literal().is_some_and(|value| {
+            integer_text_equality(bound.column_type_at(column.id()), target, op, value)
+        })
     });
     Some((column, target, op, value))
 }

@@ -1,7 +1,6 @@
 //! A predicate split into AND-ed parts, each recognized as a column
 //! constraint, a column equality or neither.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use smallvec::{SmallVec, smallvec};
@@ -13,7 +12,8 @@ use crate::query::ast::rope::{
 };
 use crate::query::ast::{BinaryOp, LiteralValue, MultiOp, NodeId, UnaryOp};
 use crate::query::cast::{
-    cast_target_compare, cast_target_is_coercion_supported, comparison_canonicalize, scalar_leaf,
+    Comparand, cast_target_compare, cast_target_is_coercion_supported, comparison_canonicalize,
+    scalar_leaf,
 };
 use crate::query::constraints::{
     ColumnConstraintKind, ConstraintValue, NullTest, literal_is_incomparable,
@@ -64,12 +64,10 @@ pub(super) fn conjunct_parts_collect<'t>(
     }
 }
 
-/// A WHERE operand when it is a bare column or value. A placeholder is a
-/// value no analysis knows: it reads as the incomparable literal the
-/// constraint model spells it as.
+/// A WHERE operand when it is a bare column or value.
 enum Operand<'t> {
     Column(Column<'t>),
-    Literal(Cow<'t, LiteralValue>),
+    Value(Comparand<'t>),
     Other,
 }
 
@@ -77,9 +75,9 @@ fn operand(expr: Where<'_>) -> Operand<'_> {
     match expr.kind() {
         WhereKind::Scalar(scalar) => match scalar.kind() {
             ScalarKind::Column(column) => Operand::Column(column),
-            ScalarKind::Literal(literal) => Operand::Literal(Cow::Borrowed(literal.value())),
+            ScalarKind::Literal(literal) => Operand::Value(Comparand::Literal(literal.value())),
             ScalarKind::Placeholder(placeholder) => {
-                Operand::Literal(Cow::Owned(placeholder.number().literal()))
+                Operand::Value(Comparand::Placeholder(placeholder.number()))
             }
             ScalarKind::Function(_)
             | ScalarKind::Case(_)
@@ -135,12 +133,12 @@ fn column_values_undecidable(bound: BoundView<'_>, column: ColumnBinding) -> boo
         == Some(TextOrder::Nondeterministic)
 }
 
-/// `column op literal` as a constraint on the column's value.
+/// `column op value` as a constraint on the column's value.
 fn comparison_constraint_form(
     bound: BoundView<'_>,
     column: Column<'_>,
     op: BinaryOp,
-    literal: &LiteralValue,
+    value: Comparand<'_>,
 ) -> ConjunctForm {
     match bound.column_binding_at(column.id()) {
         Some(column) if !column_values_undecidable(bound, column) => {
@@ -148,7 +146,10 @@ fn comparison_constraint_form(
                 column,
                 kind: ColumnConstraintKind::Comparison {
                     op,
-                    value: column_value(bound, column, literal),
+                    value: match value {
+                        Comparand::Literal(literal) => column_value(bound, column, literal),
+                        Comparand::Placeholder(number) => ConstraintValue::Placeholder(number),
+                    },
                 },
             })
         }
@@ -164,16 +165,21 @@ fn comparison_form(bound: BoundView<'_>, binary: Binary<'_>) -> ConjunctForm {
             return ConjunctForm::Opaque;
         };
         return match target {
-            None => comparison_constraint_form(bound, column, op, &value),
+            None => comparison_constraint_form(bound, column, op, value),
             Some(cast) if cast_target_is_coercion_supported(cast, base) => column_constraint_form(
                 bound,
                 column,
                 ColumnConstraintKind::CastComparison {
                     cast: cast.clone(),
                     op,
-                    value: match cast_target_compare(cast) {
-                        Some(compare) => ConstraintValue::of_column(compare, value.into_owned()),
-                        None => ConstraintValue::Raw(value.into_owned()),
+                    value: match (value, cast_target_compare(cast)) {
+                        (Comparand::Placeholder(number), _) => ConstraintValue::Placeholder(number),
+                        (Comparand::Literal(literal), Some(compare)) => {
+                            ConstraintValue::of_column(compare, literal.clone())
+                        }
+                        (Comparand::Literal(literal), None) => {
+                            ConstraintValue::Raw(literal.clone())
+                        }
                     },
                 },
             ),
@@ -200,7 +206,7 @@ fn null_test_form(bound: BoundView<'_>, unary: Unary<'_>) -> ConjunctForm {
         Operand::Column(column) => {
             column_constraint_form(bound, column, ColumnConstraintKind::NullTest(test))
         }
-        Operand::Literal(_) | Operand::Other => ConjunctForm::Opaque,
+        Operand::Value(_) | Operand::Other => ConjunctForm::Opaque,
     }
 }
 
@@ -286,12 +292,13 @@ fn between_parts_collect<'t>(
     };
     let (low, high) = if multi.op() == MultiOp::BetweenSymmetric {
         let order = match (operand(subject), operand(low), operand(high)) {
-            (Operand::Column(column), Operand::Literal(first), Operand::Literal(second)) => {
-                bound.column_binding_at(column.id()).and_then(|column| {
-                    column_value(bound, column, &first)
-                        .value_order(&column_value(bound, column, &second))
-                })
-            }
+            (
+                Operand::Column(column),
+                Operand::Value(Comparand::Literal(first)),
+                Operand::Value(Comparand::Literal(second)),
+            ) => bound.column_binding_at(column.id()).and_then(|column| {
+                column_value(bound, column, first).value_order(&column_value(bound, column, second))
+            }),
             _ => None,
         };
         match order {
@@ -310,8 +317,8 @@ fn between_parts_collect<'t>(
         (high, BinaryOp::LessThanOrEqual),
     ] {
         let form = match (operand(subject), operand(limit)) {
-            (Operand::Column(column), Operand::Literal(literal)) => {
-                comparison_constraint_form(bound, column, op, &literal)
+            (Operand::Column(column), Operand::Value(value)) => {
+                comparison_constraint_form(bound, column, op, value)
             }
             _ => ConjunctForm::Opaque,
         };
@@ -337,10 +344,10 @@ fn not_in_parts_collect<'t>(
     };
     for element in exprs {
         let form = match (operand(subject), operand(element)) {
-            (Operand::Column(column), Operand::Literal(literal))
-                if !literal_is_incomparable(&literal) =>
+            (Operand::Column(column), Operand::Value(value @ Comparand::Literal(literal)))
+                if !literal_is_incomparable(literal) =>
             {
-                comparison_constraint_form(bound, column, BinaryOp::NotEqual, &literal)
+                comparison_constraint_form(bound, column, BinaryOp::NotEqual, value)
             }
             _ => ConjunctForm::Opaque,
         };
@@ -364,13 +371,13 @@ fn column_and_literals<'t>(
     let column = bound.column_binding_at(column.id())?;
     let mut values = Vec::new();
     for expr in exprs {
-        let Operand::Literal(literal) = operand(expr) else {
+        let Operand::Value(Comparand::Literal(literal)) = operand(expr) else {
             return None;
         };
-        if literal_is_incomparable(&literal) {
+        if literal_is_incomparable(literal) {
             return None;
         }
-        values.push(literal.into_owned());
+        values.push(literal.clone());
     }
     Some((column, values))
 }
@@ -405,7 +412,6 @@ fn array_literal_values(rhs: Scalar<'_>) -> Option<Vec<LiteralValue>> {
             | LiteralValue::Boolean(_)
             | LiteralValue::Null
             | LiteralValue::NullWithCast(_)
-            | LiteralValue::Parameter(_)
             | LiteralValue::SessionTerm(_) => None,
         },
         ScalarKind::Placeholder(_) => None,

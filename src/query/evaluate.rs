@@ -7,8 +7,8 @@
 use crate::query::ast::rope::{Binary, ScalarKind, Where, WhereKind};
 use crate::query::ast::{BinaryOp, LiteralValue};
 use crate::query::cast::{
-    CastTarget, cast_target_compare, cast_target_is_coercion_supported, comparison_canonicalize,
-    is_canonical_date_literal,
+    CastTarget, Comparand, cast_target_compare, cast_target_is_coercion_supported,
+    comparison_canonicalize, is_canonical_date_literal,
 };
 use crate::query::resolve::ResolvedQuery;
 use crate::query::typed_compare::{ColumnCompare, literal_locally_comparable};
@@ -114,17 +114,23 @@ pub fn comparison_is_simple(bound: &ResolvedQuery, binary: Binary<'_>) -> bool {
     let Some(metadata) = bound.column_metadata_at(column.id()) else {
         return false;
     };
+    // A placeholder stands for the literal a Bind supplies: what decides is
+    // whether the operator is one the column's values decide.
+    let comparable = |compare: ColumnCompare| match literal {
+        Comparand::Literal(literal) => literal_locally_comparable(compare, literal, op),
+        Comparand::Placeholder(_) => compare.op_decidable(op),
+    };
     let Some(target) = target else {
-        return literal_locally_comparable(ColumnCompare::of_column(metadata), &literal, op);
+        return comparable(ColumnCompare::of_column(metadata));
     };
     if !cast_target_is_coercion_supported(target, &metadata.data_type) {
         return false;
     }
     if let Some(compare) = cast_target_compare(target) {
-        return literal_locally_comparable(compare, &literal, op);
+        return comparable(compare);
     }
     if *target == CastTarget::Date {
-        return literal_is_canonical_date(&literal);
+        return literal.literal().is_some_and(literal_is_canonical_date);
     }
     true
 }

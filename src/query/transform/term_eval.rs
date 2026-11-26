@@ -174,7 +174,7 @@ fn fold(expr: Scalar<'_>, context: &SessionTermContext) -> Result<Folded, TermFo
     match expr.kind() {
         ScalarKind::Literal(literal) => match literal.value() {
             LiteralValue::SessionTerm(term) => Ok(Folded::Literal(term_value(term, context)?)),
-            LiteralValue::Parameter(_) | LiteralValue::Array(..) => Err(unfoldable("a parameter")),
+            LiteralValue::Array(..) => Err(unfoldable("a parameter")),
             value @ (LiteralValue::String(_)
             | LiteralValue::StringWithCast(..)
             | LiteralValue::Integer(_)
@@ -286,7 +286,6 @@ fn cast_fold(cast: TypeCast<'_>, context: &SessionTermContext) -> Result<Folded,
             | LiteralValue::Numeric(_)
             | LiteralValue::Float(_)
             | LiteralValue::Boolean(_)
-            | LiteralValue::Parameter(_)
             | LiteralValue::SessionTerm(_)
             | LiteralValue::Array(..),
         ) => Err(unfoldable("a cast of a non-text literal")),

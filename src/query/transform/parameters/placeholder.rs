@@ -22,7 +22,6 @@ pub(crate) fn literal_is_parameterizable(literal: &LiteralValue) -> bool {
         LiteralValue::Array(_, _)
         | LiteralValue::Null
         | LiteralValue::NullWithCast(_)
-        | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_) => false,
     }
 }
@@ -47,7 +46,6 @@ pub(crate) fn literal_placeholder_cast(literal: &LiteralValue) -> Option<&str> {
         | LiteralValue::Array(_, _)
         | LiteralValue::Null
         | LiteralValue::NullWithCast(_)
-        | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_) => None,
     }
 }

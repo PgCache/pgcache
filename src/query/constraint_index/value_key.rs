@@ -88,13 +88,13 @@ pub(super) enum ValueKey {
 
 impl ValueKey {
     /// The bucket key of a value: a typed one by its index-key form, a raw
-    /// literal by what it is. An opaque value, a parameter and NULL have
+    /// literal by what it is. An opaque value, a placeholder and NULL have
     /// none.
     pub(super) fn try_new(v: &ConstraintValue) -> Option<Self> {
         match v {
             ConstraintValue::Typed(value) => Self::of_literal(&value.index_key()?),
             ConstraintValue::Raw(literal) => Self::of_literal(literal),
-            ConstraintValue::Opaque(_) => None,
+            ConstraintValue::Opaque(_) | ConstraintValue::Placeholder(_) => None,
         }
     }
 
@@ -117,7 +117,6 @@ impl ValueKey {
             LiteralValue::Boolean(b) => Some(ValueKey::Bool(*b)),
             LiteralValue::Null
             | LiteralValue::NullWithCast(_)
-            | LiteralValue::Parameter(_)
             | LiteralValue::SessionTerm(_)
             | LiteralValue::Array(..) => None,
         }
@@ -133,7 +132,8 @@ impl ValueKey {
         match v {
             ConstraintValue::Typed(value) => value.orders().then(|| Self::try_new(v))?,
             ConstraintValue::Raw(LiteralValue::String(_) | LiteralValue::StringWithCast(..))
-            | ConstraintValue::Opaque(_) => None,
+            | ConstraintValue::Opaque(_)
+            | ConstraintValue::Placeholder(_) => None,
             ConstraintValue::Raw(_) => Self::try_new(v),
         }
     }

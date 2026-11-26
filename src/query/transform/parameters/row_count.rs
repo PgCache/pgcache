@@ -55,7 +55,6 @@ fn parameter_bigint_decode(parameter: &QueryParameter) -> AstTransformResult<Opt
         | LiteralValue::Boolean(_)
         | LiteralValue::Null
         | LiteralValue::NullWithCast(_)
-        | LiteralValue::Parameter(_)
         | LiteralValue::SessionTerm(_)
         | LiteralValue::Array(..) => Err(not_a_bigint()),
     }

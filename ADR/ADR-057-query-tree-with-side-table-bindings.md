@@ -44,4 +44,6 @@ A tree's root is read by statement kind: `QueryTree::root()` is the `Query` view
 
 Two-operand scalar operators share one `Operator` kind whose `ScalarOp` names the family (arithmetic, the json operators); a new family is a variant, not a kind (ADR-064).
 
+A bind placeholder is its own leaf kind, `Placeholder`, holding its number: a `Literal` node is always a value. Substitution replaces each with a `Literal`, and the writer takes a query only as a `SubstitutedQuery`, which is built from a tree with none left (ADR-005).
+
 `benches/ast_pipeline.rs` holds the size table and per-stage allocation counts that are the regression baseline: a parse allocates once per structure the tree keeps plus the builder's node vector, resolving a five-table join fell from 32 allocations to 5, and canonicalisation, pushdown, decorrelation and the session key allocate nothing on a query they leave alone.
