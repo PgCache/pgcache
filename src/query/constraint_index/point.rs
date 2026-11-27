@@ -226,6 +226,19 @@ impl<K: IdHashable + Copy> ConstraintIndex<K> {
         P: Fn(K) -> O,
     {
         candidates.clear();
+        self.candidates_point_visit(col_forms_fn, |key| {
+            candidates.insert(project(key));
+        });
+    }
+
+    /// Visit each entry a row with `col_forms_fn`'s values could satisfy,
+    /// for a caller that needs no set of them. An entry a value reaches
+    /// through two of its forms is visited twice.
+    pub(crate) fn candidates_point_visit<F, V>(&self, col_forms_fn: F, mut visit: V)
+    where
+        F: Fn(&str) -> ColumnForms,
+        V: FnMut(K),
+    {
         for (column_set, class) in &self.classes {
             let col_forms: ClassForms = column_set
                 .columns()
@@ -266,7 +279,7 @@ impl<K: IdHashable + Copy> ConstraintIndex<K> {
             } else if key_sets.iter().all(|ks| ks.iter().any(Option::is_some)) {
                 value_key_tuples(&key_sets, |tuple| {
                     if let Some(fps) = class.equality.get(tuple) {
-                        candidates.extend(fps.iter().copied().map(&project));
+                        fps.iter().copied().for_each(&mut visit);
                     }
                 });
             } else {
@@ -277,17 +290,15 @@ impl<K: IdHashable + Copy> ConstraintIndex<K> {
                         ks.iter().all(Option::is_none) || ks.iter().flatten().any(|k| k == t)
                     });
                     if matches {
-                        candidates.extend(fps.iter().copied().map(&project));
+                        fps.iter().copied().for_each(&mut visit);
                     }
                 }
             }
-            candidates.extend(
-                class
-                    .complex
-                    .candidates_point(&col_forms)
-                    .into_iter()
-                    .map(&project),
-            );
+            class
+                .complex
+                .candidates_point(&col_forms)
+                .into_iter()
+                .for_each(&mut visit);
         }
     }
 }

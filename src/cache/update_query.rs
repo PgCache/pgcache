@@ -61,6 +61,18 @@ pub enum UpdateEvalStrategy {
     PgEval,
 }
 
+/// Who decides whether a changed row belongs to an update query, and how
+/// many rows a decision takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MembershipEval {
+    /// The Rust evaluator, against the row.
+    Local,
+    /// The cache database, many rows to a statement (PGC-241).
+    Batched,
+    /// The cache database, a row at a time.
+    PerRow,
+}
+
 /// One ORDER BY key of a LIMIT-windowed query, resolved to a plain local
 /// column with PG's sort semantics made explicit (`Default` null ordering is
 /// resolved at construction: NULLs sort as larger than every value, so
@@ -224,6 +236,23 @@ impl Hash for UpdateQueryKey {
 
 impl_id_hashable!(UpdateQueryKey);
 
+/// An update query as its relation's eval index holds it: with how its
+/// membership is decided, so a row probe sorts its candidates without
+/// reading the queries themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EvalIndexKey {
+    pub(crate) update_query: UpdateQueryKey,
+    pub(crate) membership: MembershipEval,
+}
+
+impl Hash for EvalIndexKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.update_query.hash(state);
+    }
+}
+
+impl_id_hashable!(EvalIndexKey);
+
 /// `HashSet` of `UpdateQueryKey` with the passthrough hasher.
 #[cfg(feature = "proxy")]
 pub(crate) type UpdateQueryKeySet = HashSet<UpdateQueryKey, BuildIdHasher<UpdateQueryKey>>;
@@ -355,11 +384,26 @@ impl UpdateQuery {
         || (matches!(self.source, UpdateQuerySource::FromClause) && !self.is_single_table)
     }
 
+    pub fn membership_eval(&self) -> MembershipEval {
+        match (self.eval_strategy, self.pg_batchable) {
+            (UpdateEvalStrategy::LocalEval, _) => MembershipEval::Local,
+            (UpdateEvalStrategy::PgEval, true) => MembershipEval::Batched,
+            (UpdateEvalStrategy::PgEval, false) => MembershipEval::PerRow,
+        }
+    }
+
     /// Whether the segment's membership batch evaluates this query: its
     /// membership is the cache PG's to decide, and many rows can share one
     /// statement (PGC-241).
     pub fn pg_batched(&self) -> bool {
-        self.eval_strategy == UpdateEvalStrategy::PgEval && self.pg_batchable
+        self.membership_eval() == MembershipEval::Batched
+    }
+
+    fn eval_index_key(&self) -> EvalIndexKey {
+        EvalIndexKey {
+            update_query: self.key(),
+            membership: self.membership_eval(),
+        }
     }
 }
 
@@ -412,7 +456,7 @@ pub struct UpdateQueries {
     /// with no/partial extractable constraints land in the unconstrained class
     /// and are returned for every row, so narrowing never drops a true match
     /// (no stale reads).
-    eval_index: ConstraintIndex<UpdateQueryKey>,
+    eval_index: ConstraintIndex<EvalIndexKey>,
     /// ADR-045 invalidation carve-outs — queries that can invalidate even when
     /// the changed row is not in the `eval_index` candidate set, so the narrowed
     /// invalidation pass must always include them. `always_check`: Subquery /
@@ -500,7 +544,18 @@ impl UpdateQueries {
         F: Fn(&str) -> ColumnForms,
     {
         self.eval_index
-            .candidates_point_into(col_forms_fn, out, |key| key.fingerprint);
+            .candidates_point_into(col_forms_fn, out, |key| key.update_query.fingerprint);
+    }
+
+    /// Visit the update queries a row with `col_forms_fn`'s values could
+    /// satisfy. One a value reaches through two of its forms is visited
+    /// twice.
+    #[cfg(feature = "proxy")]
+    pub(crate) fn eval_candidates_visit<F>(&self, col_forms_fn: F, visit: impl FnMut(EvalIndexKey))
+    where
+        F: Fn(&str) -> ColumnForms,
+    {
+        self.eval_index.candidates_point_visit(col_forms_fn, visit);
     }
 
     /// The columns the eval index probes a row by.
@@ -689,8 +744,10 @@ impl UpdateQueries {
             update_query.ordinal = ordinal;
             // Each literal is its column's value, so the row probe and the
             // region probe match on value (PGC-478).
-            self.eval_index
-                .insert(update_query.key(), &update_query.predicates.ranges);
+            self.eval_index.insert(
+                update_query.eval_index_key(),
+                &update_query.predicates.ranges,
+            );
             self.change_dependent_account(update_query.change_dependent, true);
             if update_query.pg_batched() {
                 self.pg_batched_count += 1;
@@ -715,7 +772,7 @@ impl UpdateQueries {
         self.epoch += 1;
         for entry in &entries {
             self.subsumption.remove(entry.key());
-            self.eval_index.remove(entry.key());
+            self.eval_index.remove(entry.eval_index_key());
             self.change_dependent_account(entry.change_dependent, false);
             if entry.pg_batched() {
                 self.pg_batched_count = self.pg_batched_count.saturating_sub(1);
