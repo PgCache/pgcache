@@ -21,6 +21,7 @@ use tokio_util::{
 };
 use tracing::{debug, error, instrument, trace, warn};
 
+use super::extended_buffer::AwaitedReplies;
 use super::{
     ConnectionState, DESCRIBE_CACHE_CAPACITY, ExtendedPending, IsolationState, OriginIntercept,
     OriginReadHalf, OriginWriteHalf, QueryTelemetry, RawDecision, RawForwardCause,
@@ -133,7 +134,7 @@ pub(super) fn forward_lazy_parse_install(
     origin_write_buf.push_back(slices_concat(std::slice::from_ref(&parse_bytes)).freeze());
     // The prepended Parse's ParseComplete is swallowed by the LazyParseInline
     // intercept (which marks origin_prepared) — it is NOT a client-awaited
-    // response, so it must not be queued in pending_parse_statements.
+    // response, so it is not among the forward's awaited ParseCompletes.
     *origin_intercept = OriginIntercept::LazyParseInline {
         statement_name: stmt_name.into(),
     };
@@ -571,7 +572,7 @@ fn read_query_bound(msg: &CacheMessage) -> Option<SubstitutedQuery> {
 /// that falls back to origin is preceded by a NOTICE, so the consistency
 /// harness can tell origin-served reads from cache serves (PGC-483).
 #[cfg(feature = "fault-injection")]
-fn fault_forward_notice_push(egress: &mut EgressQueue<CacheMessage>) {
+fn fault_forward_notice_push(egress: &mut EgressQueue<CacheMessage, AwaitedReplies>) {
     static ENABLED: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("PGCACHE_FAULT_FORWARD_NOTICE").is_some());
     if !*ENABLED {
@@ -583,7 +584,7 @@ fn fault_forward_notice_push(egress: &mut EgressQueue<CacheMessage>) {
     }
 }
 #[cfg(not(feature = "fault-injection"))]
-fn fault_forward_notice_push(_egress: &mut EgressQueue<CacheMessage>) {}
+fn fault_forward_notice_push(_egress: &mut EgressQueue<CacheMessage, AwaitedReplies>) {}
 
 /// The message of the forward tag; the consistency harness matches it verbatim.
 #[cfg(feature = "fault-injection")]
@@ -728,9 +729,16 @@ impl ConnectionState {
     /// Push a Sync-terminated batch to origin, recording the forward in
     /// telemetry and reserving an ordered client-response slot so locally
     /// produced responses (synth, cache) can't jump ahead of this one.
-    pub(super) fn origin_dispatch(&mut self, bytes: BytesMut, timing: Option<QueryTiming>) {
+    /// `awaited` is what the response is read against: the batch's Parses and
+    /// statement Describes.
+    pub(super) fn origin_dispatch(
+        &mut self,
+        bytes: BytesMut,
+        timing: Option<QueryTiming>,
+        awaited: AwaitedReplies,
+    ) {
         self.telemetry.origin_forward(timing);
-        self.egress.origin_open();
+        self.egress.origin_open_awaiting(awaited);
         self.origin_write_buf.push_back(bytes.freeze());
     }
 
@@ -827,7 +835,7 @@ impl ConnectionState {
             // served stale, and a SET must still be tracked. Analyze
             // here (memoized) purely to classify.
             self.forwarded_statement_effects_apply(&msg.data).await;
-            self.origin_dispatch(msg.data, None);
+            self.origin_dispatch(msg.data, None, AwaitedReplies::default());
         }
     }
 
@@ -842,7 +850,7 @@ impl ConnectionState {
             Ok(Action::Forward(reason, effects)) => {
                 forward_reason_metric(reason);
                 self.forwarded_effects_apply(&effects);
-                self.origin_dispatch(msg.data, None);
+                self.origin_dispatch(msg.data, None, AwaitedReplies::default());
                 ProxyMode::Read
             }
             Ok(Action::CacheCheck(ast)) => {
@@ -870,7 +878,7 @@ impl ConnectionState {
                 // Unparseable: can't rule out a write — record
                 // connection-scoped so no read is served stale.
                 self.forwarded_effects_apply(&StatementEffects::unknown());
-                self.origin_dispatch(msg.data, None);
+                self.origin_dispatch(msg.data, None, AwaitedReplies::default());
                 ProxyMode::Read
             }
         }
@@ -934,28 +942,13 @@ impl ConnectionState {
         match msg.message_type {
             PgBackendMessageType::ParameterStatus => self.parameter_status_handle(&msg.data),
             PgBackendMessageType::ParameterDescription => {
-                self.extended
-                    .parameter_description_received(&msg.data, &mut self.prepared_statements);
+                self.parameter_description_received(&msg.data);
             }
             PgBackendMessageType::RowDescription => {
-                if let Some(name) = self
-                    .extended
-                    .row_description_received(&msg.data, &mut self.prepared_statements)
-                {
-                    self.describe_cache_populate(&name);
-                }
+                self.statement_description_received(Some(&msg.data));
             }
-            PgBackendMessageType::NoData => {
-                if let Some(name) = self
-                    .extended
-                    .no_data_received(&mut self.prepared_statements)
-                {
-                    self.describe_cache_populate(&name);
-                }
-            }
-            PgBackendMessageType::ParseComplete => {
-                self.extended.parse_complete(&mut self.prepared_statements);
-            }
+            PgBackendMessageType::NoData => self.statement_description_received(None),
+            PgBackendMessageType::ParseComplete => self.parse_complete_received(),
             PgBackendMessageType::Authentication => {
                 if authentication_type(&msg.data).is_some_and(|v| v == AUTHENTICATION_SASL) {
                     sasl_plus_mechanism_strip(&mut msg.data);
@@ -1045,8 +1038,8 @@ impl ConnectionState {
                 // flush. Origin saw nothing; lazy-Parse-on-forward catches up the
                 // next time we actually have to forward.
                 self.egress.cache_done();
-                self.extended.pending_parse_statements.clear();
-                self.extended.pending_describe_statements.clear();
+                self.extended.slot_parse_statement = None;
+                self.extended.slot_describe = None;
                 self.extended.pending_lazy_parse.take();
 
                 // Advance to the next batched execute, or finish.
@@ -1084,7 +1077,8 @@ impl ConnectionState {
     /// return to `Read`. Shared by every cache→origin fallback (miss/error,
     /// search_path-unknown, cache-unavailable).
     pub(super) fn forward_current_and_rest(&mut self, current_bytes: BytesMut) {
-        self.egress.cache_to_origin();
+        let awaited = self.batch_awaited_take();
+        self.egress.cache_to_origin(awaited);
         fault_forward_notice_push(&mut self.egress);
         if let Some(stmt_name) = self.extended.pending_lazy_parse.take() {
             forward_lazy_parse_install(

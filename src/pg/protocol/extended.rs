@@ -264,30 +264,18 @@ fn result_formats_read(buf: &mut &[u8]) -> ProtocolResult<ResultFormats> {
         read_i16(buf, "missing result format code count")?,
         "Bind result format count",
     )?;
-    let mut result_formats = ResultFormats::Implicit;
-    for index in 0..count {
-        let code = read_i16(buf, "missing result format code")?;
-        result_formats = result_format_push(result_formats, index, code);
-    }
+    let bytes = buf
+        .get(..count * 2)
+        .ok_or_else(|| truncated("missing result format code"))?;
+    let codes = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_be_bytes);
+    let result_formats = ResultFormats::from_codes(codes);
+    buf.advance(count * 2);
     Ok(result_formats)
-}
-
-/// Fold the `index`th result format code into the formats so far: uniform
-/// while every code matches, per-column from the first that differs.
-fn result_format_push(formats: ResultFormats, index: usize, code: i16) -> ResultFormats {
-    match formats {
-        ResultFormats::Implicit => ResultFormats::Uniform(code),
-        ResultFormats::Uniform(first) if first == code => ResultFormats::Uniform(first),
-        ResultFormats::Uniform(first) => {
-            let mut codes = vec![first; index];
-            codes.push(code);
-            ResultFormats::PerColumn(codes)
-        }
-        ResultFormats::PerColumn(mut codes) => {
-            codes.push(code);
-            ResultFormats::PerColumn(codes)
-        }
-    }
 }
 
 /// Parse an Execute message ('E')
@@ -443,7 +431,41 @@ mod tests {
         assert_eq!(result.parameter_formats, vec![0]);
         assert_eq!(result.parameter_values.len(), 1);
         assert_eq!(result.parameter_values[0], Some(Bytes::from_static(b"42")));
-        assert_eq!(result.result_formats, ResultFormats::Uniform(0));
+        assert_eq!(result.result_formats, ResultFormats::Implicit);
+    }
+
+    /// A Bind with no parameters and `codes` as its result format codes.
+    fn bind_with_result_formats(codes: &[i16]) -> BytesMut {
+        let mut body = vec![0, 0, 0, 0, 0, 0];
+        let count = i16::try_from(codes.len()).expect("test code count fits i16");
+        body.extend_from_slice(&count.to_be_bytes());
+        for code in codes {
+            body.extend_from_slice(&code.to_be_bytes());
+        }
+        frame(b'B', &body)
+    }
+
+    /// Result format codes collapse to what they ask for: all text however
+    /// it is spelled, one code for every column, or a mixed list kept whole.
+    #[test]
+    fn test_parse_bind_message_result_formats() {
+        let cases: [(&[i16], ResultFormats); 6] = [
+            (&[], ResultFormats::Implicit),
+            (&[0], ResultFormats::Implicit),
+            (&[0, 0, 0], ResultFormats::Implicit),
+            (&[1], ResultFormats::Uniform(1)),
+            (&[1, 1], ResultFormats::Uniform(1)),
+            (&[1, 0, 1], ResultFormats::PerColumn([1, 0, 1].into())),
+        ];
+        for (codes, expected) in cases {
+            let parsed = parse_bind_message(&bind_with_result_formats(codes)).expect("parse bind");
+            assert_eq!(parsed.result_formats, expected, "{codes:?}");
+            assert!(parsed.result_formats.codes_supported(), "{codes:?}");
+        }
+        for codes in [&[2][..], &[1, 2, 0], &[0, -1]] {
+            let parsed = parse_bind_message(&bind_with_result_formats(codes)).expect("parse bind");
+            assert!(!parsed.result_formats.codes_supported(), "{codes:?}");
+        }
     }
 
     #[test]

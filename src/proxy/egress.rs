@@ -88,12 +88,18 @@ pub(super) struct ProbeResult {
 }
 
 /// One pending client-bound response, in receive order. Generic over the cache
-/// payload `C` (the proxy uses `CacheMessage`); the queue treats it opaquely.
-enum EgressSlot<C> {
+/// payload `C` (the proxy uses `CacheMessage`) and over `A`, what the
+/// connection awaits in an origin response; the queue treats both opaquely.
+enum EgressSlot<C, A> {
     /// Response relayed from origin. `buf` accumulates relayed bytes; `sealed`
     /// is set when the request's `ReadyForQuery` has been relayed, meaning no
-    /// further bytes will be appended.
-    Origin { buf: VecDeque<Bytes>, sealed: bool },
+    /// further bytes will be appended. `awaited` belongs to this request
+    /// alone, so a reply is never read against another request's list.
+    Origin {
+        buf: VecDeque<Bytes>,
+        sealed: bool,
+        awaited: A,
+    },
     /// Locally synthesized response — complete the moment it is enqueued.
     Synth { buf: Bytes },
     /// Cacheable query served by the worker. The message is taken when the slot
@@ -110,9 +116,10 @@ enum EgressSlot<C> {
 }
 
 /// Ordered queue of pending client responses for one connection. Generic over
-/// the cache payload `C` so the abstraction is decoupled from `CacheMessage`.
-pub(super) struct EgressQueue<C> {
-    slots: VecDeque<EgressSlot<C>>,
+/// the cache payload `C` and the awaited-reply payload `A` so the abstraction
+/// is decoupled from the connection's types.
+pub(super) struct EgressQueue<C, A = ()> {
+    slots: VecDeque<EgressSlot<C, A>>,
     /// Buffers of removed `Origin` slots, kept for the next one opened so a
     /// forward in steady state allocates no queue.
     spare_buffers: Vec<VecDeque<Bytes>>,
@@ -121,7 +128,7 @@ pub(super) struct EgressQueue<C> {
 /// Spare origin buffers kept; a connection rarely has more open at once.
 const SPARE_BUFFERS: usize = 2;
 
-impl<C> EgressQueue<C> {
+impl<C, A: Default> EgressQueue<C, A> {
     pub(super) fn new() -> Self {
         Self {
             slots: VecDeque::new(),
@@ -214,10 +221,27 @@ impl<C> EgressQueue<C> {
     /// will be relayed to the client. A probe takes a `Probe` slot through
     /// [`Self::probe_push`] instead.
     pub(super) fn origin_open(&mut self) {
+        self.origin_open_awaiting(A::default());
+    }
+
+    /// [`Self::origin_open`] for a forward whose response the connection
+    /// reads against `awaited`.
+    pub(super) fn origin_open_awaiting(&mut self, awaited: A) {
         self.slots.push_back(EgressSlot::Origin {
             buf: self.spare_buffers.pop().unwrap_or_default(),
             sealed: false,
+            awaited,
         });
+    }
+
+    /// What the connection awaits in the response origin is sending now: the
+    /// oldest unsealed `Origin` slot's. `None` while origin answers a probe
+    /// or nothing is open.
+    pub(super) fn origin_reply_awaited(&mut self) -> Option<&mut A> {
+        match self.origin_reply_slot() {
+            Some(EgressSlot::Origin { awaited, .. }) => Some(awaited),
+            _ => None,
+        }
     }
 
     /// Append relayed origin bytes to the oldest unsealed `Origin` slot — the
@@ -265,7 +289,7 @@ impl<C> EgressQueue<C> {
         while let Some(idx) = self.client_head()
             && matches!(
                 self.slots.get(idx),
-                Some(EgressSlot::Origin { buf, sealed: true }) if buf.is_empty()
+                Some(EgressSlot::Origin { buf, sealed: true, .. }) if buf.is_empty()
             )
         {
             self.slot_remove(idx);
@@ -326,7 +350,7 @@ impl<C> EgressQueue<C> {
                 let _ = buf.split_to(take);
                 buf.is_empty()
             }
-            Some(EgressSlot::Origin { buf, sealed }) => {
+            Some(EgressSlot::Origin { buf, sealed, .. }) => {
                 while n > 0 {
                     let Some(chunk) = buf.front_mut() else { break };
                     let take = n.min(chunk.len());
@@ -382,12 +406,17 @@ impl<C> EgressQueue<C> {
     /// unavailable). The slot keeps its position so the forwarded response stays
     /// correctly ordered ahead of any later pipelined slots. The caller already
     /// holds the query message (taken by `cache_dispatch`), so it is not
-    /// returned. No-op if the head is not a cache slot.
-    pub(super) fn cache_to_origin(&mut self) {
+    /// returned. `awaited` is what the forwarded bytes' response is read
+    /// against. No-op if the head is not a cache slot.
+    pub(super) fn cache_to_origin(&mut self, awaited: A) {
         let buf = self.spare_buffers.pop().unwrap_or_default();
         match self.client_head_mut() {
             Some(slot @ EgressSlot::Cache { .. }) => {
-                *slot = EgressSlot::Origin { buf, sealed: false };
+                *slot = EgressSlot::Origin {
+                    buf,
+                    sealed: false,
+                    awaited,
+                };
             }
             _ => self.spare_buffers.push(buf),
         }
@@ -416,7 +445,7 @@ impl<C> EgressQueue<C> {
         self.slots.remove(idx);
     }
 
-    fn client_head_mut(&mut self) -> Option<&mut EgressSlot<C>> {
+    fn client_head_mut(&mut self) -> Option<&mut EgressSlot<C, A>> {
         let idx = self.client_head()?;
         self.slots.get_mut(idx)
     }
@@ -432,7 +461,7 @@ impl<C> EgressQueue<C> {
         })
     }
 
-    fn origin_reply_slot(&mut self) -> Option<&mut EgressSlot<C>> {
+    fn origin_reply_slot(&mut self) -> Option<&mut EgressSlot<C, A>> {
         let idx = self.origin_reply_index()?;
         self.slots.get_mut(idx)
     }
@@ -593,7 +622,7 @@ mod tests {
 
         // The cache slot still dispatches past the probe, then falls back.
         assert_eq!(q.cache_dispatch(), Some("q1"));
-        q.cache_to_origin();
+        q.cache_to_origin(());
         // Probe reply first (it was written to origin first).
         assert!(q.origin_reply_is_probe());
         q.probe_row(smallvec![Some("0/1".into())]);

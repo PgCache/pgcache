@@ -46,10 +46,48 @@ pub enum PipelineDescribe {
     /// No Describe in the pipeline
     #[default]
     None,
-    /// Describe('S') — serve path should include ParameterDescription + RowDescription
-    Statement,
+    /// Describe('S'), and whether it came before the Bind: origin answers in
+    /// message order, so the two orders are different reply bytes.
+    Statement { before_bind: bool },
     /// Describe('P') — serve path should include RowDescription only
     Portal,
+}
+
+/// Origin's answer to a statement Describe, as it was relayed when the
+/// statement was first described. A statement's description names no portal,
+/// so its RowDescription carries format zero whatever a Bind asks for.
+#[derive(Debug, Clone)]
+pub struct StatementDescription {
+    pub parameter_description: Bytes,
+    pub row_description: Bytes,
+}
+
+/// A pipeline's Describe with what a cache hit answers it from.
+#[derive(Debug, Clone, Default)]
+pub enum DescribeReply {
+    /// No Describe in the pipeline.
+    #[default]
+    None,
+    /// Describe('S'): origin's stored description, replayed.
+    Statement {
+        description: StatementDescription,
+        before_bind: bool,
+    },
+    /// Describe('P'): the cache database describes its own portal.
+    Portal,
+}
+
+impl DescribeReply {
+    /// Which Describe this answers.
+    pub fn kind(&self) -> PipelineDescribe {
+        match self {
+            Self::None => PipelineDescribe::None,
+            Self::Statement { before_bind, .. } => PipelineDescribe::Statement {
+                before_bind: *before_bind,
+            },
+            Self::Portal => PipelineDescribe::Portal,
+        }
+    }
 }
 
 /// Buffered extended-protocol message slices (Parse/Bind/Describe/Execute), one
@@ -77,10 +115,8 @@ pub struct PipelineContext {
     /// slice per message in order. Concatenated and forwarded to origin only on
     /// cache miss (Forward reply); dropped untouched on a hit.
     pub buffered_bytes: MessageSlices,
-    /// Whether the pipeline includes a Describe message.
-    pub describe: PipelineDescribe,
-    /// Stored ParameterDescription bytes for Describe('S') responses.
-    pub parameter_description: Option<Bytes>,
+    /// The pipeline's Describe, and what a hit answers it from.
+    pub describe: DescribeReply,
     /// Whether Parse was buffered in this pipeline.
     /// False for Bind-only pipelines (named statement re-execution without Parse).
     pub has_parse: bool,

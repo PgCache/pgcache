@@ -151,6 +151,24 @@ impl ResolvedQuery {
         names
     }
 
+    /// How many columns `query` returns, with stars expanded; `None` when
+    /// the tree does not say. A set operation's are its leftmost branch's.
+    pub fn output_count(&self, query: Query<'_>) -> Option<usize> {
+        let select = match query.body() {
+            Body::Select(select) => select,
+            Body::SetOp(set_op) => return self.output_count(set_op.left()),
+            Body::Values(_) => return None,
+        };
+        let bindings = self.bindings();
+        select
+            .items()?
+            .map(|item| match item {
+                SelectItem::Expr(_) => Some(1),
+                SelectItem::Star(star) => bindings.star_by_id(star.id()).map(<[_]>::len),
+            })
+            .sum()
+    }
+
     /// The name PostgreSQL gives an unaliased output: the column name of a
     /// column reference (a merged outer-join column is `coalesce`, which has
     /// none); nothing for any other expression.

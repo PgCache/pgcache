@@ -17,7 +17,6 @@ use super::fault;
 use super::response_state::ServeResponseState;
 use super::sqlstate::sqlstate_extract;
 use crate::cache::memo::MemoCapture;
-use crate::cache::messages::PipelineDescribe;
 use crate::cache::runtime::serve_pool::ConnectionGuard;
 use crate::cache::types::CacheStateView;
 use crate::cache::write_queue::WriteQueue;
@@ -157,13 +156,10 @@ pub(super) struct Relay {
     pub(super) broadcast: Option<BroadcastState>,
     /// In-flight memo capture (`None` when this serve isn't being memoized).
     pub(super) memo_capture: Option<MemoCapture>,
-    /// Pending Describe('S') ParameterDescription, relayed before RowDescription.
-    pub(super) parameter_description: Option<Bytes>,
     pub(super) bytes_served: usize,
     // Read-only for the relay's duration:
     pub(super) prepare: PrepareOutcome,
     pub(super) include_describe: bool,
-    pub(super) pipeline_describe: PipelineDescribe,
     pub(super) diagnostics: ServeDiagnostics,
 }
 
@@ -276,18 +272,8 @@ impl Relay {
         None
     }
 
-    /// Relay the RowDescription, preceded by the pending ParameterDescription
-    /// when the pipeline described the statement.
+    /// Relay the cache portal's RowDescription.
     fn row_description_relay(&mut self, data: BytesMut, write_queue: &mut WriteQueue) {
-        if self.pipeline_describe == PipelineDescribe::Statement
-            && let Some(param_desc) = self.parameter_description.take()
-        {
-            trace!(
-                "net: cache→client ParameterDescription (serve, {} bytes)",
-                param_desc.len()
-            );
-            push_and_broadcast(write_queue, &self.broadcast, param_desc);
-        }
         trace!(
             "net: cache→client RowDescription (serve, {} bytes)",
             data.len()

@@ -77,6 +77,7 @@ use dashmap::mapref::one::RefMut;
 use crate::cache::output_settings::OutputProfile;
 use crate::cache::query::RowLimit;
 use crate::oid::Oid;
+use crate::pg::protocol::session::ResultFormats;
 use crate::query::{Fingerprint, FingerprintDashMap};
 use crate::settings::DynamicConfigHandle;
 
@@ -124,11 +125,11 @@ pub enum SlotKey {
 
 /// Identity of a memoized result. A query is materialized in at most one memo
 /// per `(result format, limit, profile)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MemoKey {
     pub fingerprint: Fingerprint,
-    /// Result format negotiated at Bind: text (`false`) vs binary (`true`).
-    pub binary: bool,
+    /// The result format codes of the Bind the bytes answer.
+    pub result_formats: ResultFormats,
     /// The exact LIMIT and OFFSET captured: slicing one result to answer
     /// another is unsafe without `ORDER BY`.
     pub limit: RowLimit,
@@ -412,7 +413,7 @@ impl ResultMemo {
                 } else {
                     0
                 };
-                (value < newcomer_value).then(|| (*e.key(), value, e.size()))
+                (value < newcomer_value).then(|| (e.key().clone(), value, e.size()))
             })
             .collect();
         if candidates.iter().map(|&(_, _, size)| size).sum::<usize>() < needed {
@@ -492,7 +493,7 @@ impl ResultMemo {
             .entries
             .iter()
             .filter(|e| !self.entry_live(e.key(), e.value()))
-            .map(|e| *e.key())
+            .map(|e| e.key().clone())
             .collect();
         for key in stale {
             self.remove(&key);
@@ -730,7 +731,7 @@ mod tests {
     fn key(fp: u64) -> MemoKey {
         MemoKey {
             fingerprint: Fingerprint::from_raw(fp),
-            binary: false,
+            result_formats: ResultFormats::Implicit,
             limit: RowLimit::default(),
             profile: OutputProfile::default(),
         }
@@ -747,7 +748,7 @@ mod tests {
         let oid = Oid::from_raw(10);
         let k = key(7);
 
-        let mut cap = MemoCapture::begin(&m, k, &[oid], 1).expect("capture begins");
+        let mut cap = MemoCapture::begin(&m, k.clone(), &[oid], 1).expect("capture begins");
         cap.row_description_push(b"rd");
         cap.command_complete_push(b"cc");
         assert!(cap.finish_at(&m, Instant::now()), "capture finishes");
@@ -773,7 +774,7 @@ mod tests {
         let k = key(7);
         let slot = SlotKey::Memo(k.fingerprint);
 
-        let mut cap = MemoCapture::begin(&m, k, &[oid], 1).expect("capture begins");
+        let mut cap = MemoCapture::begin(&m, k.clone(), &[oid], 1).expect("capture begins");
         cap.row_description_push(b"rd");
         cap.command_complete_push(b"cc");
         assert!(
@@ -802,7 +803,7 @@ mod tests {
         m.slot_dirty_begin(slot);
         m.slot_dirty_end(slot);
         assert!(
-            m.insert(k, entry(b"stale", version)),
+            m.insert(k.clone(), entry(b"stale", version)),
             "insert itself succeeds"
         );
         assert!(m.get(&k, false).is_none(), "the entry predates the bump");
@@ -857,7 +858,7 @@ mod tests {
         let oid = Oid::from_raw(10);
         let k = key(7);
 
-        let mut cap = MemoCapture::begin(&m, k, &[oid], 1).expect("capture begins");
+        let mut cap = MemoCapture::begin(&m, k.clone(), &[oid], 1).expect("capture begins");
         cap.row_description_push(b"rd");
         cap.command_complete_push(b"cc");
 
@@ -938,7 +939,7 @@ mod tests {
         // instant the writer enters the pending phase, before COMMIT visibility.
         let m = memo(1 << 20);
         let k = key(1);
-        m.insert(k, live_entry(&m, &k, b"snapshot"));
+        m.insert(k.clone(), live_entry(&m, &k, b"snapshot"));
         m.slot_dirty_begin(SlotKey::Memo(k.fingerprint)); // pre-commit, not yet ended
         assert!(
             m.get(&k, false).is_none(),
@@ -950,7 +951,7 @@ mod tests {
     fn test_insert_get_roundtrip() {
         let m = memo(1 << 20);
         let k = key(1);
-        assert!(m.insert(k, live_entry(&m, &k, b"core-bytes")));
+        assert!(m.insert(k.clone(), live_entry(&m, &k, b"core-bytes")));
         let hit = m.get(&k, false).expect("present and live");
         assert_eq!(&hit.core[..], b"core-bytes");
         assert_eq!(m.total_bytes(), b"core-bytes".len());
@@ -960,7 +961,7 @@ mod tests {
     fn test_get_evicts_after_dirty_cycle() {
         let m = memo(1 << 20);
         let k = key(1);
-        m.insert(k, live_entry(&m, &k, b"snapshot"));
+        m.insert(k.clone(), live_entry(&m, &k, b"snapshot"));
         m.slot_dirty_begin(SlotKey::Memo(k.fingerprint));
         m.slot_dirty_end(SlotKey::Memo(k.fingerprint));
         assert!(m.get(&k, false).is_none(), "stale entry not served");
@@ -1064,7 +1065,7 @@ mod tests {
     fn test_hit_increments_entry_hits() {
         let m = memo(1 << 20);
         let k = key(1);
-        assert!(m.insert(k, entry(b"x", 0)));
+        assert!(m.insert(k.clone(), entry(b"x", 0)));
         assert!(m.get(&k, false).is_some());
         assert!(m.get(&k, false).is_some());
         assert_eq!(m.entries.get(&k).expect("stored").hits(), 3);
@@ -1074,9 +1075,9 @@ mod tests {
     fn test_recapture_takes_the_newcomers_demand() {
         let m = memo(1 << 20);
         let k = key(1);
-        assert!(m.insert(k, entry_valued(b"x", MS, 10)));
+        assert!(m.insert(k.clone(), entry_valued(b"x", MS, 10)));
         assert!(
-            m.insert(k, entry_valued(b"xy", MS, 3)),
+            m.insert(k.clone(), entry_valued(b"xy", MS, 3)),
             "re-capture replaces the key"
         );
         assert_eq!(m.entries.get(&k).expect("stored").hits(), 3);
@@ -1087,14 +1088,14 @@ mod tests {
         let m = memo(1 << 20);
         m.memo_slot_create(Fingerprint::from_raw(1));
         let k = key(1);
-        let cap = MemoCapture::begin(&m, k, &[Oid::from_raw(10)], 7).expect("enabled");
+        let cap = MemoCapture::begin(&m, k.clone(), &[Oid::from_raw(10)], 7).expect("enabled");
         assert!(cap.finish_at(&m, Instant::now()));
         assert_eq!(
             m.entries.get(&k).expect("stored").hits(),
             7,
             "demand is the fingerprint's hit count"
         );
-        let cap = MemoCapture::begin(&m, k, &[Oid::from_raw(10)], 0).expect("enabled");
+        let cap = MemoCapture::begin(&m, k.clone(), &[Oid::from_raw(10)], 0).expect("enabled");
         assert!(cap.finish_at(&m, Instant::now()));
         assert_eq!(
             m.entries.get(&k).expect("stored").hits(),
@@ -1107,7 +1108,7 @@ mod tests {
     fn test_get_wanting_a_row_description_skips_a_headless_entry() {
         let m = memo(1 << 20);
         let k = key(1);
-        assert!(m.insert(k, entry(b"rows", 0)));
+        assert!(m.insert(k.clone(), entry(b"rows", 0)));
         assert!(m.get(&k, true).is_none(), "no RowDescription to serve");
         assert_eq!(
             m.entries.get(&k).expect("stored").hits(),
@@ -1125,7 +1126,7 @@ mod tests {
         let mut stale = live_entry(&m, &hot, &[0u8; 8]);
         stale.serve_cost = MS;
         stale.hits = AtomicU64::new(1000);
-        assert!(m.insert(hot, stale));
+        assert!(m.insert(hot.clone(), stale));
         m.slot_dirty_begin(SlotKey::Memo(hot.fingerprint));
         m.slot_dirty_end(SlotKey::Memo(hot.fingerprint));
         let mut cheap = live_entry(&m, &key(2), &[0u8; 8]);
@@ -1184,11 +1185,11 @@ mod tests {
         let m = memo(1 << 20);
         let k = key(1);
         // Entry stamped at the current version, then the slot advances → stale.
-        m.insert(k, live_entry(&m, &k, b"old"));
+        m.insert(k.clone(), live_entry(&m, &k, b"old"));
         m.slot_dirty_begin(SlotKey::Memo(k.fingerprint));
         m.slot_dirty_end(SlotKey::Memo(k.fingerprint));
         // A capture re-inserts a fresh entry for the same key at the new version.
-        m.insert(k, live_entry(&m, &k, b"new"));
+        m.insert(k.clone(), live_entry(&m, &k, b"new"));
         // get serves the fresh entry and does not evict it.
         assert_eq!(&m.get(&k, false).expect("fresh served").core[..], b"new");
         assert!(
@@ -1318,7 +1319,7 @@ mod tests {
         let mut capture = MemoCapture::begin(
             &m,
             MemoKey {
-                binary: true,
+                result_formats: ResultFormats::Uniform(1),
                 ..key(1)
             },
             &[Oid::from_raw(10)],
@@ -1453,7 +1454,7 @@ mod tests {
         let m = memo(1 << 20);
         m.memo_slot_create(Fingerprint::from_raw(1));
         let k = key(1);
-        let cap = MemoCapture::begin(&m, k, &[Oid::from_raw(10)], 1).expect("enabled");
+        let cap = MemoCapture::begin(&m, k.clone(), &[Oid::from_raw(10)], 1).expect("enabled");
         let began = cap.began;
         assert!(cap.finish_at(&m, began + 5 * MS), "capture stored");
         let stored = m.entries.get(&k).expect("stored");

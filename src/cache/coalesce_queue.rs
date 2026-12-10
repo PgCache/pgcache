@@ -75,7 +75,7 @@ impl CoalesceKey {
     /// Build a CoalesceKey from a QueryRequest's pipeline context.
     pub(super) fn from_request(msg: &QueryRequest) -> CoalesceKey {
         let (emit_rfq, has_parse, has_bind, pipeline_describe) = match &msg.pipeline {
-            Some(p) => (p.emit_rfq, p.has_parse, p.has_bind, p.describe),
+            Some(p) => (p.emit_rfq, p.has_parse, p.has_bind, p.describe.kind()),
             None => (false, false, false, PipelineDescribe::None),
         };
         CoalesceKey {

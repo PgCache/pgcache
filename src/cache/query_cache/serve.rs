@@ -10,13 +10,14 @@ use super::{CacheDispatch, CoalescedClient, QueryRequest, QueryType, ServeJob, S
 use crate::cache::Generation;
 use crate::cache::fast_path::{self, MvDecision};
 use crate::cache::memo::{MemoHit, MemoKey};
-use crate::cache::messages::{CacheOutcome, CacheReply, PipelineDescribe, slices_concat};
+use crate::cache::messages::{CacheOutcome, CacheReply, DescribeReply, slices_concat};
 use crate::cache::mv::MvServe;
 use crate::cache::types::{SharedQueryShape, SharedResolvedQuery};
 use crate::cache::write_queue::WriteQueue;
 use crate::cache::{CacheError, CacheResult};
 use crate::pg::protocol::backend::TransactionStatus;
 use crate::pg::protocol::encode::{BIND_COMPLETE_MSG, PARSE_COMPLETE_MSG};
+use crate::pg::protocol::session::ResultFormats;
 use crate::query::Fingerprint;
 
 /// A pre-checked plan to serve a request from an in-process memo snapshot: the
@@ -77,9 +78,9 @@ impl CacheDispatch {
 
     /// Build a plan to serve this Ready hit from an in-process memo, or `None`
     /// to fall through to the serve pool. Returns `None` for: memoization disabled,
-    /// cold-path extended (no pipeline), a
-    /// `Describe('S')` that needs a regenerated `ParameterDescription` (v1
-    /// skips), a memo miss, or a stale snapshot (dropped by `get`).
+    /// cold-path extended (no pipeline), a pipeline that describes its
+    /// statement (the serve pool replays that reply), a memo miss, or a stale
+    /// snapshot (dropped by `get`).
     fn memo_serve_plan(&self, fingerprint: Fingerprint, msg: &QueryRequest) -> Option<MemoServe> {
         if !self.state_view.memo.enabled() {
             return None;
@@ -89,9 +90,9 @@ impl CacheDispatch {
             QueryType::Extended => {
                 let pipeline = msg.pipeline.as_ref()?;
                 let wants_rd = match pipeline.describe {
-                    PipelineDescribe::Statement => return None,
-                    PipelineDescribe::Portal => true,
-                    PipelineDescribe::None => false,
+                    DescribeReply::Statement { .. } => return None,
+                    DescribeReply::Portal => true,
+                    DescribeReply::None => false,
                 };
                 (
                     pipeline.has_parse,
@@ -101,10 +102,9 @@ impl CacheDispatch {
                 )
             }
         };
-        let binary = msg.result_formats.is_binary();
         let key = MemoKey {
             fingerprint,
-            binary,
+            result_formats: msg.result_formats.clone(),
             limit: msg.limit,
             profile: msg.output_settings.profile(),
         };
@@ -223,26 +223,33 @@ impl CacheDispatch {
         mv: MvServe,
         coalesced: Vec<CoalescedClient>,
     ) -> CacheResult<()> {
+        // Origin refuses a Bind whose per-column codes are not one per result
+        // column. So would the cache database, at the cost of its connection.
+        if let ResultFormats::PerColumn(codes) = &msg.result_formats
+            && bound
+                .output_count(bound.tree().root())
+                .is_some_and(|column_count| column_count != codes.len())
+        {
+            debug!("result format count is not the column count; forwarding {fingerprint}");
+            msg.forward()?;
+            for c in coalesced {
+                let _ = reply_forward(c.reply_tx, c.client_socket, c.data, c.timing);
+            }
+            return Ok(());
+        }
+
         // `lookup_complete_at` is stamped earlier in `query_dispatch` (and
         // copied through coalesce drains), so it's already set on
         // `msg.timing` at this point.
-        let (
-            emit_rfq,
-            has_parse,
-            has_bind,
-            pipeline_describe,
-            parameter_description,
-            forward_bytes,
-        ) = match msg.pipeline {
+        let (emit_rfq, has_parse, has_bind, describe, forward_bytes) = match msg.pipeline {
             Some(pipeline) => (
                 pipeline.emit_rfq,
                 pipeline.has_parse,
                 pipeline.has_bind,
                 pipeline.describe,
-                pipeline.parameter_description,
                 Some(pipeline.buffered_bytes),
             ),
-            None => (false, false, false, PipelineDescribe::None, None, None),
+            None => (false, false, false, DescribeReply::None, None),
         };
 
         if let Err(SendError(job)) = self.serve_tx.send(ServeJob::Query(ServeRequest {
@@ -263,8 +270,7 @@ impl CacheDispatch {
             transaction_status: msg.transaction_status,
             has_parse,
             has_bind,
-            pipeline_describe,
-            parameter_description,
+            describe,
             forward_bytes,
             coalesced,
         })) {

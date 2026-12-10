@@ -2,18 +2,16 @@
 //! the per-execute snapshots it seals, and the origin-response bookkeeping
 //! for what it forwards.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use ecow::EcoString;
 use smallvec::SmallVec;
 use tokio_util::bytes::{Bytes, BytesMut};
-use tracing::{debug, trace};
 
-use crate::cache::messages::{MessageSlices, PipelineContext, PipelineDescribe};
+use crate::cache::messages::{DescribeReply, MessageSlices, PipelineContext, PipelineDescribe};
 use crate::cache::query::DigestedQuery;
 use crate::cache::{CacheMessage, QueryParameters};
-use crate::pg::protocol::extended::parse_parameter_description;
-use crate::pg::protocol::session::{PreparedStatement, ResultFormats};
+use crate::pg::protocol::session::ResultFormats;
 use crate::query::write::StatementEffects;
 
 /// Each Execute's effects snapshot, in batch order, for a forwarded buffer.
@@ -38,8 +36,8 @@ pub(super) struct CacheCandidate {
     pub(super) cacheable_query: DigestedQuery,
     pub(super) parameters: QueryParameters,
     pub(super) result_formats: ResultFormats,
-    /// ParameterDescription bytes, present only for a Describe('S') entry.
-    pub(super) parameter_description: Option<Bytes>,
+    /// The segment's Describe, and what a hit answers it from.
+    pub(super) describe: DescribeReply,
     /// Target statement name (for the lazy-Parse-on-forward decision).
     pub(super) statement_name: EcoString,
     /// Whether origin already knows the statement (no lazy Parse needed).
@@ -52,6 +50,38 @@ impl CacheCandidate {
     /// statement). Combine with the entry's `has_parse` at the call site.
     pub(super) fn lazy_parse_needed(&self) -> bool {
         !self.origin_prepared && !self.statement_name.is_empty()
+    }
+}
+
+/// A Describe('S') whose reply origin owes.
+pub(super) struct AwaitedDescribe {
+    pub(super) statement_name: EcoString,
+    /// The described statement's Parse frame. A later Parse under the same
+    /// name is a different frame, so the reply is not stored on it.
+    pub(super) parse_bytes: Option<Bytes>,
+    /// Whether the reply belongs in the describe cache.
+    pub(super) cacheable: bool,
+    /// Origin's ParameterDescription, held until the RowDescription or NoData
+    /// that completes the reply.
+    pub(super) parameter_description: Option<Bytes>,
+}
+
+/// What origin owes one forwarded request, in wire order. It lives on the
+/// request's egress slot, so a request forwarded while an earlier one is
+/// still being answered cannot take its replies.
+#[derive(Default)]
+pub(super) struct AwaitedReplies {
+    /// Statement name per forwarded Parse; each ParseComplete takes the front.
+    pub(super) parses: VecDeque<EcoString>,
+    /// One per forwarded Describe('S'); the reply's RowDescription or NoData
+    /// takes the front.
+    pub(super) describes: VecDeque<AwaitedDescribe>,
+}
+
+impl AwaitedReplies {
+    pub(super) fn append(&mut self, mut later: AwaitedReplies) {
+        self.parses.append(&mut later.parses);
+        self.describes.append(&mut later.describes);
     }
 }
 
@@ -72,10 +102,10 @@ pub(super) struct Segment {
     /// Whether/what Describe was buffered in this segment.
     pub(super) describe: PipelineDescribe,
     /// Statement name of each Parse in this segment, in order. One per Parse —
-    /// a dirty segment has several. Drives `pending_parse_statements` on forward.
+    /// a dirty segment has several. Becomes the awaited ParseCompletes on forward.
     pub(super) parse_statement_names: SmallVec<[EcoString; 1]>,
-    /// Statement name of each Describe('S') in this segment, in order.
-    pub(super) describe_statement_names: SmallVec<[EcoString; 1]>,
+    /// Each Describe('S') in this segment, in order.
+    pub(super) describes: SmallVec<[AwaitedDescribe; 1]>,
     /// True once the segment holds more than one of any Parse/Bind/Describe —
     /// i.e. more than one executable's worth of prep. Such a segment can't be
     /// served from cache (the worker synthesizes exactly one ParseComplete /
@@ -173,21 +203,23 @@ impl ExtendedBuffer {
             .chain(std::iter::once(&self.pending))
     }
 
-    /// Every Parse statement name across the window in wire order (entries then
-    /// the trailing pending segment) — one per Parse. Drives the ordered
-    /// `pending_parse_statements` queue so each origin ParseComplete marks the
-    /// right statement `origin_prepared`.
-    pub(super) fn parse_statements_all(&self) -> impl Iterator<Item = &str> {
-        self.segments()
-            .flat_map(|s| s.parse_statement_names.iter())
-            .map(EcoString::as_str)
-    }
-
-    /// Every Describe('S') statement name across the window in wire order.
-    pub(super) fn describe_statements_all(&self) -> impl Iterator<Item = &str> {
-        self.segments()
-            .flat_map(|s| s.describe_statement_names.iter())
-            .map(EcoString::as_str)
+    /// Take every Parse and Describe('S') across the window, in wire order
+    /// (entries then the trailing pending segment), as what origin owes once
+    /// the window is forwarded.
+    pub(super) fn awaited_take(&mut self) -> AwaitedReplies {
+        let mut awaited = AwaitedReplies::default();
+        let segments = self
+            .entries
+            .iter_mut()
+            .map(|e| &mut e.prep)
+            .chain(std::iter::once(&mut self.pending));
+        for segment in segments {
+            awaited
+                .parses
+                .extend(segment.parse_statement_names.drain(..));
+            awaited.describes.extend(segment.describes.drain(..));
+        }
+        awaited
     }
 
     /// Concatenate all buffered bytes (entries in order, then the trailing
@@ -211,15 +243,17 @@ impl ExtendedBuffer {
 /// Accumulates messages until Sync/Flush, then tracks pending origin responses
 /// and pipeline context for cache dispatch.
 pub(super) struct ExtendedPending {
-    /// Statement names whose ParseCompletes we're awaiting from origin, in wire
-    /// order — one per forwarded Parse. Each origin ParseComplete pops the front
-    /// and marks that statement `origin_prepared`.
-    pub(super) pending_parse_statements: VecDeque<EcoString>,
+    /// The Parse of the cache slot in flight, awaited from origin if the slot
+    /// falls back to a forward.
+    pub(super) slot_parse_statement: Option<EcoString>,
 
-    /// Statement names being described, in wire order — one per forwarded
-    /// Describe('S'). ParameterDescription peeks the front; RowDescription/NoData
-    /// pops it.
-    pub(super) pending_describe_statements: VecDeque<EcoString>,
+    /// The Describe('S') of the cache slot in flight, likewise.
+    pub(super) slot_describe: Option<AwaitedDescribe>,
+
+    /// What origin owes for bytes this Sync group has already sent it with no
+    /// egress slot opened (a buffer flushed ahead of a forwarded Close). The
+    /// group's slot takes it when it opens.
+    pub(super) group_awaited: AwaitedReplies,
 
     /// Statement name to lazily Parse on the next origin forward. Set at Sync
     /// time for Bind-without-Parse batches against statements origin doesn't
@@ -270,7 +304,7 @@ pub(super) struct DispatchContext {
     pub(super) pipeline: PipelineContext,
     pub(super) lazy_parse: Option<EcoString>,
     pub(super) parse_statement: Option<EcoString>,
-    pub(super) describe_statement: Option<EcoString>,
+    pub(super) describe: Option<AwaitedDescribe>,
 }
 
 impl DispatchContext {
@@ -282,8 +316,7 @@ impl DispatchContext {
             .then(|| candidate.statement_name.clone());
         let pipeline = PipelineContext {
             buffered_bytes: prep.bytes,
-            describe: prep.describe,
-            parameter_description: candidate.parameter_description,
+            describe: candidate.describe,
             has_parse: prep.has_parse,
             has_bind: prep.has_bind,
             emit_rfq: is_last,
@@ -304,7 +337,7 @@ impl DispatchContext {
             } else {
                 None
             },
-            describe_statement: prep.describe_statement_names.into_iter().next(),
+            describe: prep.describes.into_iter().next(),
         }
     }
 }
@@ -312,8 +345,9 @@ impl DispatchContext {
 impl ExtendedPending {
     pub(super) fn new() -> Self {
         Self {
-            pending_parse_statements: VecDeque::new(),
-            pending_describe_statements: VecDeque::new(),
+            slot_parse_statement: None,
+            slot_describe: None,
+            group_awaited: AwaitedReplies::default(),
             pending_lazy_parse: None,
             buffer: None,
             pipeline_context: None,
@@ -339,103 +373,22 @@ impl ExtendedPending {
         self.buffer.as_ref()
     }
 
-    /// Capture every forwarded Parse/Describe('S') statement name, in wire
-    /// order, into the pending origin-response queues (shared by the flush and
-    /// forward paths). Replaces any prior contents — this forwards a whole
-    /// buffer, so the queues describe exactly its responses.
-    pub(super) fn pending_statements_capture(&mut self, buffer: &ExtendedBuffer) {
-        self.pending_parse_statements =
-            buffer.parse_statements_all().map(EcoString::from).collect();
-        self.pending_describe_statements = buffer
-            .describe_statements_all()
-            .map(EcoString::from)
-            .collect();
+    /// What origin owes for `buffer`, behind whatever this Sync group has
+    /// already sent it.
+    pub(super) fn awaited_take(&mut self, buffer: &mut ExtendedBuffer) -> AwaitedReplies {
+        let mut awaited = std::mem::take(&mut self.group_awaited);
+        awaited.append(buffer.awaited_take());
+        awaited
     }
 
-    /// Flush any buffered extended protocol messages.
-    /// Extracts pending statement names from buffer metadata.
-    /// Returns the buffer's bytes for the caller to push to origin.
+    /// Flush any buffered extended protocol messages ahead of a message that
+    /// is forwarded on its own. No egress slot opens here, so what origin
+    /// owes for them waits in `group_awaited`. Returns the buffer's bytes for
+    /// the caller to push to origin.
     pub(super) fn buffer_flush(&mut self) -> Option<BytesMut> {
-        let buffer = self.buffer.take()?;
-        self.pending_statements_capture(&buffer);
+        let mut buffer = self.buffer.take()?;
+        self.group_awaited.append(buffer.awaited_take());
         Some(buffer.bytes_concat())
-    }
-
-    /// Forward buffer to origin with trailing bytes (Sync or Flush).
-    /// Extracts pending statement names from buffer metadata.
-    /// Returns bytes to push to origin.
-    pub(super) fn buffer_forward(
-        &mut self,
-        buffer: ExtendedBuffer,
-        trailing_bytes: &[u8],
-    ) -> BytesMut {
-        self.pending_statements_capture(&buffer);
-        let mut bytes = buffer.bytes_concat();
-        bytes.extend_from_slice(trailing_bytes);
-        bytes
-    }
-
-    /// Handle ParseComplete from origin: mark the next awaited statement as
-    /// origin_prepared (one ParseComplete per forwarded Parse, in order).
-    pub(super) fn parse_complete(
-        &mut self,
-        prepared_statements: &mut HashMap<EcoString, PreparedStatement>,
-    ) {
-        if let Some(stmt_name) = self.pending_parse_statements.pop_front()
-            && let Some(stmt) = prepared_statements.get_mut(stmt_name.as_str())
-        {
-            stmt.origin_prepared = true;
-            trace!("origin_prepared set for statement '{}'", stmt_name);
-        }
-    }
-
-    /// Update the front pending statement's parameter OIDs. Peeks (does not pop)
-    /// the queue; the following `RowDescription` or `NoData` pops it.
-    pub(super) fn parameter_description_received(
-        &mut self,
-        msg_data: &BytesMut,
-        prepared_statements: &mut HashMap<EcoString, PreparedStatement>,
-    ) {
-        if let Some(stmt_name) = self.pending_describe_statements.front()
-            && let Ok(parsed) = parse_parameter_description(msg_data)
-            && let Some(stmt) = prepared_statements.get_mut(stmt_name.as_str())
-        {
-            debug!(
-                "updated statement '{}' with parameter OIDs {:?}",
-                stmt_name, parsed.parameter_oids
-            );
-            stmt.parameter_oids = parsed.parameter_oids;
-            stmt.parameter_description = Some(Bytes::copy_from_slice(msg_data));
-        }
-    }
-
-    /// Store the raw RowDescription on the front pending statement and pop it.
-    /// Returns the statement name so the caller can populate the per-connection
-    /// describe cache.
-    pub(super) fn row_description_received(
-        &mut self,
-        msg_data: &BytesMut,
-        prepared_statements: &mut HashMap<EcoString, PreparedStatement>,
-    ) -> Option<EcoString> {
-        let stmt_name = self.pending_describe_statements.pop_front()?;
-        let stmt = prepared_statements.get_mut(stmt_name.as_str())?;
-        stmt.row_description = Some(Bytes::copy_from_slice(msg_data));
-        stmt.describe_no_data = false;
-        Some(stmt_name)
-    }
-
-    /// Record NoData (statement has no result columns, e.g. INSERT without
-    /// RETURNING) on the front pending statement and pop it. Returns the
-    /// statement name so the caller can populate the per-connection describe cache.
-    pub(super) fn no_data_received(
-        &mut self,
-        prepared_statements: &mut HashMap<EcoString, PreparedStatement>,
-    ) -> Option<EcoString> {
-        let stmt_name = self.pending_describe_statements.pop_front()?;
-        let stmt = prepared_statements.get_mut(stmt_name.as_str())?;
-        stmt.row_description = None;
-        stmt.describe_no_data = true;
-        Some(stmt_name)
     }
 
     /// Take pipeline context (for origin fallback or cache dispatch).

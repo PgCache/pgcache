@@ -16,6 +16,7 @@ use super::protocol::frontend_encode::{
     INT8_OID, SETGEN_SQL, SETGEN_STATEMENT_NAME, SETOUT_STATEMENT_NAME, TEXT_OID,
     extended_query_build, frontend_msg_append, startup_message_build, statement_name_bytes,
 };
+use super::protocol::session::ResultFormats;
 use crate::cache::Generation;
 use crate::cache::output_settings::{OUTPUT_GUCS, OutputProfile, OutputSettings, SETOUT_SQL};
 use crate::cache::{CacheError, CacheResult, MapIntoReport};
@@ -152,7 +153,8 @@ pub(crate) struct NamedQuerySend<'a> {
     pub(crate) limit_text: Option<&'a str>,
     pub(crate) offset_text: Option<&'a str>,
     pub(crate) include_describe: bool,
-    pub(crate) binary_results: bool,
+    /// The client's result format codes, bound as given.
+    pub(crate) result_formats: &'a ResultFormats,
 }
 
 impl CacheConnection {
@@ -354,7 +356,7 @@ impl CacheConnection {
             &[INT8_OID, INT8_OID],
             &[query.limit_text, query.offset_text],
             query.include_describe,
-            query.binary_results,
+            query.result_formats,
             true, // single trailing Sync for the whole pipeline
         )?;
 
@@ -390,9 +392,9 @@ impl CacheConnection {
             &[],
             &[TEXT_OID],
             &[Some(gen_text)],
-            false, // no Describe
-            false, // text result (consumed)
-            false, // no Sync — shared with the SELECT
+            false,                    // no Describe
+            &ResultFormats::Implicit, // text result (consumed)
+            false,                    // no Sync — shared with the SELECT
         )?;
         Ok(send_setgen_parse)
     }
@@ -429,9 +431,9 @@ impl CacheConnection {
             &[],
             &[TEXT_OID; OUTPUT_GUCS.len()],
             &values,
-            false, // no Describe
-            false, // text result (consumed)
-            false, // no Sync — shared with what follows
+            false,                    // no Describe
+            &ResultFormats::Implicit, // text result (consumed)
+            false,                    // no Sync — shared with what follows
         )?;
         self.setout_parsed = true;
         self.applied_output = Some(profile);
@@ -450,7 +452,7 @@ impl CacheConnection {
         &mut self,
         output: &OutputSettings,
         include_describe: bool,
-        binary_results: bool,
+        result_formats: &ResultFormats,
     ) -> CacheResult<PrepareOutcome> {
         self.write_buf.clear();
         let (sent_setout, sent_setout_parse) = self.output_settings_append(output)?;
@@ -463,7 +465,7 @@ impl CacheConnection {
             &[],
             &[],
             include_describe,
-            binary_results,
+            result_formats,
             true, // MV path is standalone — terminate with its own Sync
         )?;
         self.stream
@@ -528,9 +530,9 @@ impl CacheConnection {
             literals,
             &[],
             &[],
-            true,  // Describe('P'): the plan's RowDescription is returned, then consumed here
-            false, // text results
-            true,  // standalone Sync
+            true, // Describe('P'): the plan's RowDescription is returned, then consumed here
+            &ResultFormats::Implicit, // text results
+            true, // standalone Sync
         )?;
         self.stream
             .write_all(&self.write_buf)

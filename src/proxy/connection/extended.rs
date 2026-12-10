@@ -5,12 +5,13 @@ use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use tracing::{debug, trace};
 
 use super::ConnectionState;
+use super::describe_cache::describe_cache_get;
 use super::extended_buffer::{
-    CacheCandidate, ExecuteEntry, ExecuteSnapshot, ExtendedBuffer, buffer_effects,
+    AwaitedDescribe, CacheCandidate, ExecuteEntry, ExecuteSnapshot, ExtendedBuffer, buffer_effects,
 };
 use super::forward_lazy_parse_install;
 use crate::cache::QueryParameters;
-use crate::cache::messages::PipelineDescribe;
+use crate::cache::messages::{DescribeReply, PipelineDescribe, StatementDescription};
 use crate::pg::protocol::backend::TransactionStatus;
 use crate::pg::protocol::encode::CLOSE_COMPLETE_MSG;
 use crate::pg::protocol::extended::{
@@ -18,7 +19,7 @@ use crate::pg::protocol::extended::{
     parse_close_message, parse_describe_message, parse_execute_message, parse_parse_message,
 };
 use crate::pg::protocol::frontend::PgFrontendMessage;
-use crate::pg::protocol::session::{Portal, PreparedStatement, ResultFormats, StatementType};
+use crate::pg::protocol::session::{Portal, PreparedStatement, StatementType};
 use crate::proxy::query::{Action, ForwardReason, analyze};
 use crate::query::ast::LiteralValue;
 use crate::query::transform::{
@@ -132,7 +133,7 @@ impl ConnectionState {
     /// Records metrics for any Execute in the buffer.
     pub(super) fn extended_buffer_forward_to_origin(
         &mut self,
-        buffer: ExtendedBuffer,
+        mut buffer: ExtendedBuffer,
         trailing_bytes: &[u8],
     ) {
         if let Some(first) = buffer.entries.first() {
@@ -151,8 +152,10 @@ impl ConnectionState {
             self.forwarded_effects_apply(&entry_effects);
         }
 
-        let bytes = self.extended.buffer_forward(buffer, trailing_bytes);
-        self.origin_dispatch(bytes, None);
+        let awaited = self.extended.awaited_take(&mut buffer);
+        let mut bytes = buffer.bytes_concat();
+        bytes.extend_from_slice(trailing_bytes);
+        self.origin_dispatch(bytes, None, awaited);
     }
 
     /// Count a forwarded batch by its first Execute.
@@ -285,7 +288,7 @@ impl ConnectionState {
         // Snapshot the cache candidate now, while the portal/statement still
         // reflect this execute's Bind/Parse (a later execute may rebind the
         // same — usually unnamed — portal). The current segment's Describe
-        // governs the ParameterDescription requirement.
+        // decides whether the statement's stored description is required.
         let describe = self
             .extended
             .buffer
@@ -328,18 +331,21 @@ impl ConnectionState {
 
     /// Snapshot a cacheable-query candidate for the portal an Execute targets.
     /// Returns None when the portal/statement doesn't resolve to a cacheable
-    /// SELECT with uniform result formats (and, for Describe('S'), a cached
-    /// ParameterDescription). Global cache gating is checked separately at Sync.
+    /// SELECT bound with result formats origin serves (and, for Describe('S'),
+    /// origin's description of the statement). Global cache gating is checked
+    /// separately at Sync.
     pub(super) fn execute_cache_candidate(
-        &self,
+        &mut self,
         portal_name: Option<&str>,
         describe: PipelineDescribe,
     ) -> Option<CacheCandidate> {
-        let (portal, stmt) = self.portal_statement(portal_name?)?;
+        let portal = self.portals.get(portal_name?)?;
+        let stmt = self.prepared_statements.get_mut(&portal.statement_name)?;
 
-        // Only handle implicit or uniform result formats
-        if let ResultFormats::PerColumn(_) = portal.result_formats {
-            trace!("result format is not implicit or uniform");
+        // Origin fails the Execute of a portal bound with a code that is
+        // neither text nor binary.
+        if !portal.result_formats.codes_supported() {
+            trace!("result format code is neither text nor binary");
             return None;
         }
 
@@ -350,10 +356,26 @@ impl ConnectionState {
             | StatementType::ParseError => return None,
         };
 
-        // Describe('S'): require a cached parameter_description
-        if describe == PipelineDescribe::Statement && stmt.parameter_description.is_none() {
-            return None;
-        }
+        let describe = match describe {
+            PipelineDescribe::None => DescribeReply::None,
+            PipelineDescribe::Portal => DescribeReply::Portal,
+            PipelineDescribe::Statement { before_bind } => {
+                // A statement parsed again since origin described its text
+                // (the unnamed one, in every batch) holds no description.
+                if stmt.parameter_description.is_none() {
+                    describe_cache_get(&mut self.describe_cache, stmt)?
+                        .described
+                        .statement_apply(stmt);
+                }
+                DescribeReply::Statement {
+                    description: StatementDescription {
+                        parameter_description: stmt.parameter_description.clone()?,
+                        row_description: stmt.row_description.clone()?,
+                    },
+                    before_bind,
+                }
+            }
+        };
 
         Some(CacheCandidate {
             cacheable_query,
@@ -363,11 +385,7 @@ impl ConnectionState {
                 oids: stmt.parameter_oids.clone(),
             },
             result_formats: portal.result_formats.clone(),
-            parameter_description: if describe == PipelineDescribe::Statement {
-                stmt.parameter_description.clone()
-            } else {
-                None
-            },
+            describe,
             statement_name: portal.statement_name.clone(),
             origin_prepared: stmt.origin_prepared,
         })
@@ -383,8 +401,18 @@ impl ConnectionState {
 
             match parsed.describe_type {
                 b'S' => {
-                    seg.describe = PipelineDescribe::Statement;
-                    seg.describe_statement_names.push(parsed.name);
+                    seg.describe = PipelineDescribe::Statement {
+                        before_bind: !seg.has_bind,
+                    };
+                    let stmt = self.prepared_statements.get(&parsed.name);
+                    seg.describes.push(AwaitedDescribe {
+                        parse_bytes: stmt.and_then(|stmt| stmt.parse_bytes.clone()),
+                        cacheable: stmt.is_some_and(|stmt| {
+                            matches!(stmt.sql_type, StatementType::Cacheable(_))
+                        }),
+                        statement_name: parsed.name,
+                        parameter_description: None,
+                    });
                 }
                 b'P' => {
                     seg.describe = PipelineDescribe::Portal;
@@ -483,13 +511,20 @@ impl ConnectionState {
                 ));
             } else {
                 trace!("net: proxy→origin Sync (no buffer)");
-                self.egress.origin_open();
+                let awaited = std::mem::take(&mut self.extended.group_awaited);
+                self.egress.origin_open_awaiting(awaited);
                 self.origin_write_buf.push_back(msg.data.freeze());
             }
             return;
         };
 
-        if self.cache_batch_eligible(&buffer) {
+        // Origin holds whatever this group already sent it (a flushed Parse's
+        // transaction and locks, a Close's reply) until a Sync reaches it, so
+        // the rest of the group goes to origin too.
+        if group_origin_forwarded {
+            self.extended_buffer_forward_to_origin(buffer, &msg.data);
+            trace!("net: Sync → origin (group already forwarded)");
+        } else if self.cache_batch_eligible(&buffer) {
             let entries = buffer.entries;
             trace!("net: Sync → cache batch ({} executes)", entries.len());
             self.cache_batch_dispatch(entries);

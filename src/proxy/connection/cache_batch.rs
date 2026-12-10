@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 use tokio_util::bytes::Bytes;
 
 use super::ConnectionState;
-use super::extended_buffer::{DispatchContext, ExecuteEntry, ExtendedBuffer};
+use super::extended_buffer::{AwaitedReplies, DispatchContext, ExecuteEntry, ExtendedBuffer};
 use super::forward_lazy_parse_install;
 use crate::cache::messages::slices_concat;
 use crate::proxy::{ProxyMode, ProxyStatus};
@@ -81,16 +81,8 @@ impl ConnectionState {
         self.telemetry.cache_timing_start();
         self.extended.dispatch_is_extended = true;
         self.extended.pipeline_context = Some(ctx.pipeline);
-        // Reset the awaited-response queues to just this slot's statement(s);
-        // on a miss `batch_remaining_forward` appends the rest in order.
-        self.extended.pending_parse_statements.clear();
-        self.extended
-            .pending_parse_statements
-            .extend(ctx.parse_statement);
-        self.extended.pending_describe_statements.clear();
-        self.extended
-            .pending_describe_statements
-            .extend(ctx.describe_statement);
+        self.extended.slot_parse_statement = ctx.parse_statement;
+        self.extended.slot_describe = ctx.describe;
         self.extended.pending_lazy_parse = ctx.lazy_parse;
         self.egress.cache_push(ctx.msg);
     }
@@ -104,6 +96,22 @@ impl ConnectionState {
         } else {
             self.proxy_mode = ProxyMode::Read;
         }
+    }
+
+    /// What origin owes when the cache slot in flight and the batch entries
+    /// behind it are forwarded as one run: each one's Parse and Describe('S'),
+    /// in wire order.
+    pub(super) fn batch_awaited_take(&mut self) -> AwaitedReplies {
+        let mut awaited = AwaitedReplies::default();
+        awaited
+            .parses
+            .extend(self.extended.slot_parse_statement.take());
+        awaited.describes.extend(self.extended.slot_describe.take());
+        for next in &mut self.extended.batch {
+            awaited.parses.extend(next.parse_statement.take());
+            awaited.describes.extend(next.describe.take());
+        }
+        awaited
     }
 
     /// Forward the remaining batch entries (each without a Sync) followed by one
@@ -120,14 +128,6 @@ impl ConnectionState {
                     &mut self.origin_intercept,
                 );
             }
-            // Track this entry's awaited ParseComplete / Describe responses so
-            // they mark the right statement origin_prepared, in order.
-            self.extended
-                .pending_parse_statements
-                .extend(next.parse_statement);
-            self.extended
-                .pending_describe_statements
-                .extend(next.describe_statement);
             self.origin_write_buf
                 .push_back(slices_concat(&next.pipeline.buffered_bytes).freeze());
         }

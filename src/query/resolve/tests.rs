@@ -345,6 +345,30 @@ fn test_star_expansion_render_cases() {
     }
 }
 
+/// The output column count counts a star as the columns it expands to, and
+/// a set operation as its leftmost branch.
+#[test]
+fn test_output_count_expands_stars() {
+    let tables = catalog(&["users", "orders"]);
+    let cases = [
+        ("SELECT id FROM users", 1),
+        ("SELECT * FROM users", 2),
+        ("SELECT *, name FROM users", 3),
+        (
+            "SELECT u.*, o.name FROM users u JOIN orders o ON o.id = u.id",
+            3,
+        ),
+        ("SELECT * FROM users u JOIN orders o USING (id)", 3),
+        ("SELECT id FROM users UNION SELECT id FROM orders", 1),
+    ];
+    for (sql, expected) in cases {
+        let bound = bound(sql, &tables);
+        let root = bound.tree().root();
+        assert_eq!(bound.output_count(root), Some(expected), "{sql}");
+        assert_eq!(bound.output_names(root).len(), expected, "{sql}");
+    }
+}
+
 #[test]
 fn test_join_bind_cases() {
     let tables = catalog(&["users", "orders"]);

@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use ecow::EcoString;
 use tokio_util::bytes::{BufMut, BytesMut};
 
+use super::session::ResultFormats;
 use crate::cache::{CacheError, CacheResult};
 use crate::oid::TypeOid;
 use crate::query::ShapeKey;
@@ -125,7 +126,7 @@ pub(crate) fn bind_value_write(buf: &mut BytesMut, literal: &LiteralValue) -> Ca
 /// rendered inline as text with type OID 0 — inferred from context) followed by
 /// `tail_params` (text, None = NULL) typed by `tail_param_oids` — kept as
 /// borrowed slices so the serve hot path allocates nothing per hit. The result
-/// format is binary when `binary_results`, else all-text.
+/// columns come back in `result_formats`, the serving client's own codes.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub(crate) fn extended_query_build(
     buf: &mut BytesMut,
@@ -136,7 +137,7 @@ pub(crate) fn extended_query_build(
     tail_param_oids: &[TypeOid],
     tail_params: &[Option<&str>],
     include_describe: bool,
-    binary_results: bool,
+    result_formats: &ResultFormats,
     include_sync: bool,
 ) -> CacheResult<()> {
     let param_count = literal_params.len() + tail_params.len();
@@ -172,11 +173,10 @@ pub(crate) fn extended_query_build(
                 None => b.put_i32(-1), // NULL
             }
         }
-        if binary_results {
-            b.put_i16(1); // one result format code
-            b.put_i16(1); // binary
-        } else {
-            b.put_i16(0); // zero result format codes → all columns text
+        let codes = result_formats.codes();
+        b.put_i16(i16::try_from(codes.len()).map_err(|_| CacheError::InvalidMessage)?);
+        for &code in codes {
+            b.put_i16(code);
         }
         Ok(())
     })?;
@@ -236,6 +236,39 @@ mod tests {
                 expected,
                 "shape key {key:#x}"
             );
+        }
+    }
+
+    /// The Bind ends in the client's result format codes as given: none, one
+    /// for every column, or one per column.
+    #[test]
+    fn test_extended_query_build_binds_result_formats() {
+        let cases: [(ResultFormats, &[u8]); 3] = [
+            (ResultFormats::Implicit, &[0, 0]),
+            (ResultFormats::Uniform(1), &[0, 1, 0, 1]),
+            (
+                ResultFormats::from_codes([1, 0, 1].into_iter()),
+                &[0, 3, 0, 1, 0, 0, 0, 1],
+            ),
+        ];
+        for (result_formats, bind_tail) in cases {
+            let mut buf = BytesMut::new();
+            extended_query_build(
+                &mut buf,
+                b"s",
+                "select 1",
+                false,
+                &[],
+                &[],
+                &[],
+                false,
+                &result_formats,
+                false,
+            )
+            .expect("build bind and execute");
+            // Bind, then the 10-byte Execute of the unnamed portal.
+            let bind = buf.get(..buf.len() - 10).expect("bind before execute");
+            assert!(bind.ends_with(bind_tail), "{result_formats:?}: {bind:?}");
         }
     }
 }

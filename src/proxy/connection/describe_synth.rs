@@ -1,11 +1,11 @@
 //! Answering a Parse-only (or Parse + Describe('S')) batch from the
 //! per-connection describe cache, without an origin round-trip.
 
-use ecow::EcoString;
 use tokio_util::bytes::Bytes;
 
+use super::ConnectionState;
+use super::describe_cache::describe_cache_get;
 use super::extended_buffer::ExtendedBuffer;
-use super::{ConnectionState, DescribeKey};
 use crate::cache::messages::PipelineDescribe;
 use crate::pg::protocol::session::StatementType;
 
@@ -42,43 +42,18 @@ impl ConnectionState {
         let Some(stmt_name) = self.synth_eligible(buffer) else {
             return false;
         };
-        // synth_eligible already verified the statement exists.
-        let Some(stmt) = self.prepared_statements.get(stmt_name) else {
+        let Some(stmt) = self.prepared_statements.get_mut(stmt_name) else {
             return false;
         };
-        let key = DescribeKey {
-            sql: stmt.sql.clone(),
-            parameter_oids: stmt.client_parameter_oids.clone(),
-        };
-        let Some(entry) = self.describe_cache.get(&key) else {
-            crate::metrics::handles().conn.describe_misses.increment(1);
+        let Some(entry) = describe_cache_get(&mut self.describe_cache, stmt) else {
             return false;
         };
-        // Cheap (refcount) clones now that the describe metadata is `Bytes`.
-        let parameter_description = entry.parameter_description.clone();
-        let row_description = entry.row_description.clone();
-        let parameter_oids = entry.parameter_oids.clone();
+        // A later Bind + Execute of the statement is then typed without an
+        // origin round-trip.
+        entry.described.statement_apply(stmt);
         let describe_response = entry.describe_response.clone();
-        // `stmt_name` borrows `buffer` (aliases `self.extended`); detach it as an
-        // EcoString (inline for the short statement names clients use) so the
-        // `&mut self` populate below doesn't conflict with that borrow.
-        let stmt_name = EcoString::from(stmt_name);
 
-        // Populate the freshly-Parsed statement with the cached Describe
-        // metadata so a subsequent Bind+Execute can build a parameterized
-        // cache message without an origin round-trip.
-        if let Some(stmt_mut) = self.prepared_statements.get_mut(stmt_name.as_str()) {
-            if let Some(oids) = parameter_oids {
-                stmt_mut.parameter_oids = oids;
-            }
-            stmt_mut.parameter_description = Some(parameter_description);
-            stmt_mut.describe_no_data = row_description.is_none();
-            stmt_mut.row_description = row_description;
-        }
-
-        crate::metrics::handles().conn.describe_hits.increment(1);
-
-        let out = if buffer.pending.describe == PipelineDescribe::Statement {
+        let out = if matches!(buffer.pending.describe, PipelineDescribe::Statement { .. }) {
             describe_response
         } else {
             Bytes::from_static(PARSE_COMPLETE_RFQ_IDLE)

@@ -5,6 +5,8 @@
 //! stateless wire parsers in [`extended`](super::extended), which only decode a
 //! frame into a DTO.
 
+use std::sync::Arc;
+
 use ecow::EcoString;
 use tokio_util::bytes::Bytes;
 
@@ -68,27 +70,49 @@ pub(crate) struct PreparedStatement {
 /// Result-column format codes from a Bind message, collapsed to intent.
 ///
 /// Per the protocol, zero codes means all-text, one code applies to every
-/// column, and N codes are per-column. N identical codes are collapsed to
-/// `Uniform` at parse time — they are wire-equivalent to a single code, and
-/// the collapse makes "is this uniform?" a variant check while keeping the
-/// common cases allocation-free.
+/// column, and N codes are per-column. N identical codes are collapsed at
+/// parse time — they are wire-equivalent to a single code — and all-text is
+/// always `Implicit`, so each intent has one value and the common cases stay
+/// allocation-free.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum ResultFormats {
-    /// No format codes: all columns default to text.
+    /// Every column as text: no format codes, or only zeros.
     #[default]
     Implicit,
-    /// One format code for all columns (0 = text, 1 = binary).
+    /// One non-text format code for all columns (1 = binary).
     Uniform(i16),
-    /// Genuinely mixed per-column format codes.
-    PerColumn(Vec<i16>),
+    /// Genuinely mixed per-column format codes. Refcounted: a read clones
+    /// the list into its cache message and its memo key.
+    PerColumn(Arc<[i16]>),
 }
 
 impl ResultFormats {
-    /// Whether results were requested in binary format. `PerColumn` (mixed)
-    /// formats never reach the serve path — they disqualify the cache
-    /// candidate — so only `Uniform` can be binary.
-    pub fn is_binary(&self) -> bool {
-        matches!(self, Self::Uniform(code) if *code != 0)
+    /// The formats a Bind's code list asks for. Only a mixed list allocates.
+    pub(crate) fn from_codes(codes: impl Iterator<Item = i16> + Clone) -> Self {
+        let Some(first) = codes.clone().next() else {
+            return Self::Implicit;
+        };
+        if codes.clone().any(|code| code != first) {
+            return Self::PerColumn(codes.collect());
+        }
+        match first {
+            0 => Self::Implicit,
+            code => Self::Uniform(code),
+        }
+    }
+
+    /// The codes as a Bind carries them.
+    pub(crate) fn codes(&self) -> &[i16] {
+        match self {
+            Self::Implicit => &[],
+            Self::Uniform(code) => std::slice::from_ref(code),
+            Self::PerColumn(codes) => codes,
+        }
+    }
+
+    /// Whether every code is a format PostgreSQL has: text (0) or binary (1).
+    pub(crate) fn codes_supported(&self) -> bool {
+        self.codes().iter().all(|code| matches!(code, 0 | 1))
     }
 }
 

@@ -15,7 +15,7 @@ use super::{
     types::CacheStateView,
     write_queue::WriteQueue,
 };
-use crate::cache::messages::PipelineDescribe;
+use crate::cache::messages::DescribeReply;
 use crate::pg::cache_connection::{CacheConnection, NamedQuerySend, PrepareOutcome};
 use crate::pg::protocol::backend::TransactionStatus;
 use crate::pg::protocol::encode::{BIND_COMPLETE_MSG, PARSE_COMPLETE_MSG};
@@ -27,7 +27,7 @@ mod sqlstate;
 
 use super::runtime::serve_pool::ConnectionGuard;
 pub(super) use coalesce::CoalescedOutcome;
-use coalesce::{broadcast_setup, push_and_broadcast};
+use coalesce::{BroadcastState, broadcast_setup, push_and_broadcast};
 use relay::{Relay, ServeClient, ServeDiagnostics};
 use response_state::ServeResponseState;
 
@@ -53,11 +53,7 @@ const SERVE_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// a RowDescription — i.e. the same reused-prepared-statement path the demo runs
 /// exclusively. Requests that *do* want a RowDescription fall through unless a
 /// later RowDescription-bearing serve upgrades the entry (see `memo_serve_plan`).
-fn memo_capture_begin(
-    state_view: &CacheStateView,
-    msg: &ServeRequest,
-    binary: bool,
-) -> Option<MemoCapture> {
+fn memo_capture_begin(state_view: &CacheStateView, msg: &ServeRequest) -> Option<MemoCapture> {
     // Only source-row serves are memoized (MV-eligible queries stay in q_<fp>).
     if !matches!(msg.mv, MvServe::SourceRow) {
         return None;
@@ -93,7 +89,7 @@ fn memo_capture_begin(
     }
     let key = MemoKey {
         fingerprint: msg.fingerprint,
-        binary,
+        result_formats: msg.result_formats.clone(),
         limit: msg.limit,
         profile: msg.output_settings.profile(),
     };
@@ -183,14 +179,17 @@ async fn serve_query_send(
     conn: &mut CacheConnection,
     msg: &ServeRequest,
     include_describe: bool,
-    binary_results: bool,
 ) -> CacheResult<PrepareOutcome> {
     if let MvServe::Mv(plan) = &msg.mv {
         // Render into the connection's recycled SQL buffer rather than a fresh
         // String.
         mv_serve_sql_into(&mut conn.sql_buf, plan, msg.limit);
         return conn
-            .extended_query_unnamed_send(&msg.output_settings, include_describe, binary_results)
+            .extended_query_unnamed_send(
+                &msg.output_settings,
+                include_describe,
+                &msg.result_formats,
+            )
             .await;
     }
 
@@ -224,9 +223,41 @@ async fn serve_query_send(
         limit_text,
         offset_text,
         include_describe,
-        binary_results,
+        result_formats: &msg.result_formats,
     })
     .await
+}
+
+/// Queue the replies a serve owes before its first row, in the order origin
+/// sends them: ParseComplete, BindComplete, and a statement Describe's stored
+/// reply on the side of BindComplete its Describe was sent on.
+fn leading_replies_push(
+    msg: &ServeRequest,
+    write_queue: &mut WriteQueue,
+    broadcast: &Option<BroadcastState>,
+) {
+    let parse_complete = msg
+        .has_parse
+        .then(|| Bytes::from_static(PARSE_COMPLETE_MSG));
+    let bind_complete = msg.has_bind.then(|| Bytes::from_static(BIND_COMPLETE_MSG));
+    let replies = match &msg.describe {
+        DescribeReply::Statement {
+            description,
+            before_bind,
+        } => {
+            let parameters = Some(description.parameter_description.clone());
+            let row = Some(description.row_description.clone());
+            if *before_bind {
+                [parse_complete, parameters, row, bind_complete]
+            } else {
+                [parse_complete, bind_complete, parameters, row]
+            }
+        }
+        DescribeReply::None | DescribeReply::Portal => [parse_complete, bind_complete, None, None],
+    };
+    for reply in replies.into_iter().flatten() {
+        push_and_broadcast(write_queue, broadcast, reply);
+    }
 }
 
 /// Serve a cache hit: execute the cached query on a pooled cache-DB connection
@@ -257,20 +288,19 @@ pub(super) async fn handle_cached_query(
 
     let mut conn = guard.conn.take().ok_or(CacheError::NoConnection)?;
 
-    // Serve in the client's result format (text/binary). Simple-query clients
-    // always expect a RowDescription, so request Describe from the cache DB even
-    // when no Describe message was pipelined.
-    let binary_results = msg.result_formats.is_binary();
+    // Simple-query clients always expect a RowDescription, so request Describe
+    // from the cache DB even when no Describe message was pipelined. A statement
+    // Describe is answered from origin's stored description instead.
     let include_describe =
-        msg.query_type == QueryType::Simple || msg.pipeline_describe != PipelineDescribe::None;
+        msg.query_type == QueryType::Simple || matches!(msg.describe, DescribeReply::Portal);
 
     // Begin a result-memo capture for hot source-row serves. Stamps read-relation
     // versions now, before the serve query is issued (capture ordering invariant).
-    let memo_capture = memo_capture_begin(state_view, msg, binary_results);
+    let memo_capture = memo_capture_begin(state_view, msg);
 
     // Issue the query on the cache-DB connection; `prepare` records what was sent
     // so the response state machine knows which completions to expect.
-    let prepare = serve_query_send(&mut conn, msg, include_describe, binary_results)
+    let prepare = serve_query_send(&mut conn, msg, include_describe)
         .await
         .inspect_err(|_| {
             guard.poisoned = true;
@@ -295,11 +325,9 @@ pub(super) async fn handle_cached_query(
         guard,
         broadcast,
         memo_capture,
-        parameter_description: msg.parameter_description.take(),
         bytes_served: 0,
         prepare,
         include_describe,
-        pipeline_describe: msg.pipeline_describe,
         diagnostics: ServeDiagnostics {
             fingerprint: msg.fingerprint,
             has_parse: msg.has_parse,
@@ -307,32 +335,19 @@ pub(super) async fn handle_cached_query(
             mv: matches!(msg.mv, MvServe::Mv(_)),
         },
     };
+    let mut write_queue = WriteQueue::new();
+    leading_replies_push(msg, &mut write_queue, &relay.broadcast);
     let mut client = ServeClient {
         // Captured before the `client_socket` borrow so the post-commit error
         // path (PGC-291) can decide whether to append a ReadyForQuery.
         trailing_rfq: msg.trailing_rfq(),
         in_block: msg.transaction_status == TransactionStatus::InTransaction,
         socket: &mut msg.client_socket,
-        write_queue: WriteQueue::new(),
+        write_queue,
         committed: false,
         bytes_sent: false,
         gone: false,
     };
-
-    if relay.diagnostics.has_parse {
-        push_and_broadcast(
-            &mut client.write_queue,
-            &relay.broadcast,
-            Bytes::from_static(PARSE_COMPLETE_MSG),
-        );
-    }
-    if relay.diagnostics.has_bind {
-        push_and_broadcast(
-            &mut client.write_queue,
-            &relay.broadcast,
-            Bytes::from_static(BIND_COMPLETE_MSG),
-        );
-    }
 
     // PGC-278: bound the whole serve. The primary read arm (`framed.next()`) has
     // no per-read timeout, so a stalled cache-DB connection or a response desync

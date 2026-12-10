@@ -3,11 +3,11 @@ use std::sync::atomic::AtomicBool;
 
 use ecow::EcoString;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio_util::bytes::{Bytes, BytesMut};
+use tokio_util::bytes::BytesMut;
 
 use super::coalesce_queue::CoalesceQueue;
 use super::explain::ExplainJob;
-use super::messages::{CacheReply, MessageSlices, PipelineContext, PipelineDescribe, QueryCommand};
+use super::messages::{CacheReply, DescribeReply, MessageSlices, PipelineContext, QueryCommand};
 use super::mv::MvServe;
 use super::output_settings::OutputSettings;
 use super::query::{RequestQuery, RowLimit};
@@ -109,10 +109,8 @@ pub struct ServeRequest {
     /// Whether Bind was buffered in the pipeline.
     /// False when Bind was flushed separately (e.g., JDBC Parse/Bind/Describe/Flush then Execute/Sync).
     pub has_bind: bool,
-    /// Whether the pipeline includes a Describe message and which type.
-    pub pipeline_describe: PipelineDescribe,
-    /// Stored ParameterDescription bytes for Describe('S') responses in the pipeline.
-    pub parameter_description: Option<Bytes>,
+    /// The pipeline's Describe, and what the serve answers it from.
+    pub describe: DescribeReply,
     /// Buffered message slices for origin fallback on serve error. Concatenated
     /// only on that (cold) path; a successful serve drops them untouched.
     pub forward_bytes: Option<MessageSlices>,

@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// One backend message: its tag byte and body (excluding the length field).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WireMessage {
     pub tag: u8,
     pub body: Vec<u8>,
@@ -68,6 +68,36 @@ impl WireResponse {
                 Some(String::from_utf8_lossy(value).into_owned())
             })
             .collect()
+    }
+
+    /// The tag of every message, in order.
+    pub(crate) fn tags(&self) -> Vec<char> {
+        self.messages.iter().map(|m| char::from(m.tag)).collect()
+    }
+
+    /// The body of every `DataRow`, in order.
+    pub(crate) fn data_rows(&self) -> Vec<&[u8]> {
+        self.messages
+            .iter()
+            .filter(|m| m.tag == b'D')
+            .map(|m| m.body.as_slice())
+            .collect()
+    }
+
+    /// The format code of each field of the first `RowDescription`, if any.
+    pub(crate) fn row_description_formats(&self) -> Option<Vec<i16>> {
+        let description = self.messages.iter().find(|m| m.tag == b'T')?;
+        let count = u16::from_be_bytes(description.body.get(..2)?.try_into().ok()?);
+        let mut rest = description.body.get(2..)?;
+        let mut formats = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            // Field: name, NUL, then 18 fixed bytes ending in the format code.
+            let name_len = rest.iter().position(|b| *b == 0)?;
+            let fixed = rest.get(name_len + 1..name_len + 19)?;
+            formats.push(i16::from_be_bytes(fixed.get(16..)?.try_into().ok()?));
+            rest = rest.get(name_len + 19..)?;
+        }
+        Some(formats)
     }
 
     /// The SQLSTATE of the first `ErrorResponse`, if any.
@@ -133,14 +163,10 @@ impl WireClient {
     pub(crate) async fn response_read(&mut self) -> Result<WireResponse, Error> {
         let mut messages = Vec::new();
         loop {
-            let mut header = [0u8; 5];
-            self.stream.read_exact(&mut header).await?;
-            let tag = header[0];
-            let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-            let mut body = vec![0u8; len.saturating_sub(4)];
-            self.stream.read_exact(&mut body).await?;
-            messages.push(WireMessage { tag, body });
-            if tag == b'Z' {
+            let message = self.message_read().await?;
+            let last = message.tag == b'Z';
+            messages.push(message);
+            if last {
                 return Ok(WireResponse { messages });
             }
         }
@@ -156,45 +182,61 @@ impl WireClient {
         sql: &str,
         parameters: &[(u32, &str)],
     ) -> Result<WireResponse, Error> {
-        let count = u16::try_from(parameters.len()).map_err(Error::other)?;
-
-        let mut parse = vec![0];
-        parse.extend_from_slice(sql.as_bytes());
-        parse.push(0);
-        parse.extend_from_slice(&count.to_be_bytes());
-        for (oid, _) in parameters {
-            parse.extend_from_slice(&oid.to_be_bytes());
-        }
-
+        let oids: Vec<u32> = parameters.iter().map(|(oid, _)| *oid).collect();
+        let values: Vec<&[u8]> = parameters
+            .iter()
+            .map(|(_, value)| value.as_bytes())
+            .collect();
         // No format codes: every parameter and result column is text.
-        let mut bind = vec![0, 0];
-        bind.extend_from_slice(&0u16.to_be_bytes());
-        bind.extend_from_slice(&count.to_be_bytes());
-        for (_, value) in parameters {
-            let len = u32::try_from(value.len()).map_err(Error::other)?;
-            bind.extend_from_slice(&len.to_be_bytes());
-            bind.extend_from_slice(value.as_bytes());
-        }
-        bind.extend_from_slice(&0u16.to_be_bytes());
+        self.messages_send(&[
+            parse_message_build("", sql, &oids)?,
+            bind_message_build("", &[], &values, &[])?,
+            execute_message_build()?,
+            sync_message_build()?,
+        ])
+        .await
+    }
 
-        let mut execute = vec![0];
-        execute.extend_from_slice(&0u32.to_be_bytes());
-
-        let mut bytes = Vec::new();
-        for (tag, body) in [
-            (b'P', parse),
-            (b'B', bind),
-            (b'E', execute),
-            (b'S', Vec::new()),
-        ] {
-            let len = u32::try_from(body.len() + 4).map_err(Error::other)?;
-            bytes.push(tag);
-            bytes.extend_from_slice(&len.to_be_bytes());
-            bytes.extend_from_slice(&body);
-        }
-        self.stream.write_all(&bytes).await?;
+    /// Write `messages` in one flush and read through the next
+    /// `ReadyForQuery`: one extended-protocol batch ending in a `Sync`.
+    pub(crate) async fn messages_send(
+        &mut self,
+        messages: &[Vec<u8>],
+    ) -> Result<WireResponse, Error> {
+        self.stream.write_all(&messages.concat()).await?;
         self.stream.flush().await?;
         self.response_read().await
+    }
+
+    /// Write `messages` in one flush without reading anything back.
+    pub(crate) async fn messages_write(&mut self, messages: &[Vec<u8>]) -> Result<(), Error> {
+        self.stream.write_all(&messages.concat()).await?;
+        self.stream.flush().await
+    }
+
+    /// Read the reply to a statement Describe sent ahead of a `Flush`: every
+    /// message through the `RowDescription`, `NoData` or `ErrorResponse` that
+    /// ends it. No `ReadyForQuery` follows a `Flush`.
+    pub(crate) async fn describe_reply_read(&mut self) -> Result<WireResponse, Error> {
+        let mut messages = Vec::new();
+        loop {
+            let message = self.message_read().await?;
+            let last = matches!(message.tag, b'T' | b'n' | b'E');
+            messages.push(message);
+            if last {
+                return Ok(WireResponse { messages });
+            }
+        }
+    }
+
+    async fn message_read(&mut self) -> Result<WireMessage, Error> {
+        let mut header = [0u8; 5];
+        self.stream.read_exact(&mut header).await?;
+        let tag = header[0];
+        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let mut body = vec![0u8; len.saturating_sub(4)];
+        self.stream.read_exact(&mut body).await?;
+        Ok(WireMessage { tag, body })
     }
 
     /// Send one simple query and read its full response.
@@ -230,4 +272,89 @@ fn query_message_build(sql: &str) -> Result<Vec<u8>, Error> {
     out.extend_from_slice(sql.as_bytes());
     out.push(0);
     Ok(out)
+}
+
+/// A frontend message: `tag`, the length word (counting itself), `body`.
+fn frontend_message_build(tag: u8, body: &[u8]) -> Result<Vec<u8>, Error> {
+    let len = u32::try_from(body.len() + 4).map_err(Error::other)?;
+    let mut out = Vec::with_capacity(body.len() + 5);
+    out.push(tag);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// A `Parse` of `sql` as `statement` (empty for the unnamed one), declaring
+/// `parameter_oids`.
+pub(crate) fn parse_message_build(
+    statement: &str,
+    sql: &str,
+    parameter_oids: &[u32],
+) -> Result<Vec<u8>, Error> {
+    let count = u16::try_from(parameter_oids.len()).map_err(Error::other)?;
+    let mut body = Vec::new();
+    body.extend_from_slice(statement.as_bytes());
+    body.push(0);
+    body.extend_from_slice(sql.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&count.to_be_bytes());
+    for oid in parameter_oids {
+        body.extend_from_slice(&oid.to_be_bytes());
+    }
+    frontend_message_build(b'P', &body)
+}
+
+/// A `Bind` of `statement` to the unnamed portal. The format codes go on the
+/// wire as given: none asks for text, one applies to every parameter or
+/// column, otherwise one each.
+pub(crate) fn bind_message_build(
+    statement: &str,
+    parameter_formats: &[i16],
+    parameter_values: &[&[u8]],
+    result_formats: &[i16],
+) -> Result<Vec<u8>, Error> {
+    let mut body = vec![0];
+    body.extend_from_slice(statement.as_bytes());
+    body.push(0);
+    format_codes_write(&mut body, parameter_formats)?;
+    let value_count = u16::try_from(parameter_values.len()).map_err(Error::other)?;
+    body.extend_from_slice(&value_count.to_be_bytes());
+    for value in parameter_values {
+        let len = u32::try_from(value.len()).map_err(Error::other)?;
+        body.extend_from_slice(&len.to_be_bytes());
+        body.extend_from_slice(value);
+    }
+    format_codes_write(&mut body, result_formats)?;
+    frontend_message_build(b'B', &body)
+}
+
+/// A count and that many format codes.
+fn format_codes_write(body: &mut Vec<u8>, formats: &[i16]) -> Result<(), Error> {
+    let count = u16::try_from(formats.len()).map_err(Error::other)?;
+    body.extend_from_slice(&count.to_be_bytes());
+    for format in formats {
+        body.extend_from_slice(&format.to_be_bytes());
+    }
+    Ok(())
+}
+
+/// A `Describe` of the statement (`b'S'`) or portal (`b'P'`) called `name`.
+pub(crate) fn describe_message_build(target: u8, name: &str) -> Result<Vec<u8>, Error> {
+    let mut body = vec![target];
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    frontend_message_build(b'D', &body)
+}
+
+/// An `Execute` of the unnamed portal with no row limit.
+pub(crate) fn execute_message_build() -> Result<Vec<u8>, Error> {
+    frontend_message_build(b'E', &[0, 0, 0, 0, 0])
+}
+
+pub(crate) fn sync_message_build() -> Result<Vec<u8>, Error> {
+    frontend_message_build(b'S', &[])
+}
+
+pub(crate) fn flush_message_build() -> Result<Vec<u8>, Error> {
+    frontend_message_build(b'H', &[])
 }

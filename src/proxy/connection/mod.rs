@@ -33,7 +33,7 @@ mod write_log;
 use super::origin_stream::{OriginReadHalf, OriginWriteHalf, origin_connect};
 use crate::proxy::session_settings::{IsolationState, SessionSettings};
 use describe_cache::{DESCRIBE_CACHE_CAPACITY, DescribeCacheEntry, DescribeKey};
-use extended_buffer::ExtendedPending;
+use extended_buffer::{AwaitedReplies, ExtendedPending};
 use origin_intercept::OriginIntercept;
 pub use relay::connection_task;
 use relay::forward_lazy_parse_install;
@@ -51,7 +51,7 @@ pub(super) struct ConnectionState {
     /// cache). The single source of truth for client response ordering; see
     /// [`EgressQueue`]. Replaces the former `client_write_buf` + `pending_synth`
     /// + `origin_inflight_syncs` coordination.
-    egress: EgressQueue<CacheMessage>,
+    egress: EgressQueue<CacheMessage, AwaitedReplies>,
 
     /// A `Flush` forwarded a Parse/Bind/Describe sub-request to origin (JDBC
     /// pattern), opening an `Origin` egress slot whose describe response carries

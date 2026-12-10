@@ -35,7 +35,10 @@ pub(crate) use process::{
     connect_pgcache_tls, find_available_port, pgcache_client_connect, pgcache_run_to_exit,
     pgtemp_start, proxy_wait_for_ready, start_databases,
 };
-pub(crate) use wire::{WireClient, WireMessage, WireResponse};
+pub(crate) use wire::{
+    WireClient, WireMessage, WireResponse, bind_message_build, describe_message_build,
+    execute_message_build, flush_message_build, parse_message_build, sync_message_build,
+};
 
 // --- Standalone helpers that don't belong to a specific submodule ---
 
