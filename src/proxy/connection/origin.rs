@@ -9,11 +9,15 @@ use tracing::trace;
 use super::ConnectionState;
 use super::extended_buffer::{OriginFrames, ReplyEffect};
 use super::relay::sasl_plus_mechanism_strip;
+use super::session::{StatementId, StatementState};
 use crate::pg::protocol::backend::{
     AUTHENTICATION_SASL, PgBackendMessage, PgBackendMessageType, authentication_type,
 };
 use crate::proxy::egress::SlotId;
-use crate::proxy::exchange::{Destination, FramesEnd, OriginMessage};
+use crate::proxy::exchange::{Destination, FramesEnd, OriginMessage, ProbeKind};
+
+/// An empty simple Query.
+const EMPTY_QUERY_MESSAGE: [u8; 6] = [b'Q', 0, 0, 0, 5, 0];
 
 /// What an origin message is, as far as its routing goes.
 fn origin_message_kind(message_type: PgBackendMessageType) -> OriginMessage {
@@ -52,17 +56,21 @@ impl ConnectionState {
     /// Write a request origin answers with everything up to its
     /// `ReadyForQuery` (a simple Query, a function call, the startup
     /// handshake), reserving the next client-bound slot for the reply.
-    pub(super) fn origin_stream_write(&mut self, bytes: Bytes) {
+    /// Returns whether origin reads the request: it discards one that
+    /// arrives while it skips to a Sync.
+    pub(super) fn origin_stream_write(&mut self, bytes: Bytes) -> bool {
         let slot = self.egress.origin_open();
-        self.origin_stream_write_into(slot, bytes);
+        self.origin_stream_write_into(slot, bytes)
     }
 
     /// [`Self::origin_stream_write`] with the reply bound for `slot`.
-    pub(super) fn origin_stream_write_into(&mut self, slot: SlotId, bytes: Bytes) {
-        if !self.exchanges.stream_push(slot) {
+    pub(super) fn origin_stream_write_into(&mut self, slot: SlotId, bytes: Bytes) -> bool {
+        let read = self.exchanges.stream_push(slot);
+        if !read {
             self.egress.origin_seal(slot);
         }
         self.origin_write_buf.push_back(bytes);
+        read
     }
 
     /// Write extended-protocol frames, their replies bound for `slot` or
@@ -74,53 +82,66 @@ impl ConnectionState {
             end,
             ..
         } = frames;
+        for reply in &expected {
+            if let Some(ReplyEffect::Prepared(statement)) = &reply.effect {
+                self.session.parse_sent(*statement);
+            }
+        }
         let unanswered = expected.is_empty() && end == FramesEnd::Open;
         if slot.is_some() || !unanswered {
             let slot = slot.unwrap_or_else(|| self.egress.origin_open());
             if !self.exchanges.frames_push(expected, end, slot) {
                 self.egress.origin_seal(slot);
             }
+            self.skipped_effects_apply();
         }
         self.origin_write_buf.extend(bytes);
     }
 
-    /// Put a Parse of `statement_name` ahead of client frames that use the
-    /// statement, when origin neither holds it nor has a Parse of it on the
-    /// way. Never for the unnamed statement, which origin keeps only until
-    /// the next Parse or simple Query.
-    pub(super) fn origin_parse_ensure(&self, frames: &mut OriginFrames, statement_name: &str) {
-        if statement_name.is_empty() {
-            return;
+    /// Have origin drop an unnamed statement the client's session no longer
+    /// has (a simple Query answered from the cache dropped it), so origin
+    /// refuses a Bind of it as the client expects. An empty simple Query
+    /// does it, which only fits between groups.
+    pub(super) fn origin_unnamed_release(&mut self) {
+        if self.session.origin_unnamed_stale() && self.exchanges.at_rest() {
+            self.probe_send(
+                ProbeKind::UnnamedRelease,
+                Bytes::from_static(EMPTY_QUERY_MESSAGE.as_slice()),
+            );
         }
-        let Some(stmt) = self.prepared_statements.get(statement_name) else {
+    }
+
+    /// Origin skipped these frames on its way to a Sync: nothing they asked
+    /// for happened.
+    fn skipped_effects_apply(&mut self) {
+        for effect in self.exchanges.skipped_take() {
+            match effect {
+                ReplyEffect::Prepared(statement) => self.session.parse_skipped(statement),
+                ReplyEffect::Described(_) | ReplyEffect::Closed(_) => {}
+            }
+        }
+    }
+
+    /// Put the Parse of `statement` ahead of client frames that use it, when
+    /// the statement exists and origin does not hold it: named and unnamed
+    /// alike.
+    pub(super) fn origin_statement_ensure(
+        &mut self,
+        frames: &mut OriginFrames,
+        statement: StatementId,
+    ) {
+        let Some(stmt) = self.session.statement(statement) else {
             return;
         };
-        if stmt.origin_prepared {
+        if stmt.state() != StatementState::Absent {
             return;
         }
-        let Some(parse) = stmt.parse_bytes.clone() else {
-            return;
-        };
-        if frames
-            .effects()
-            .any(|effect| effect.prepares(statement_name))
-            || self.origin_parse_pending(statement_name)
-        {
-            return;
-        }
-        frames.proxy_parse(statement_name.into(), parse);
+        frames.proxy_parse(statement, stmt.parse_frame.clone());
+        self.session.parse_sent(statement);
         crate::metrics::handles()
             .conn
             .lazy_parse_forwarded
             .increment(1);
-    }
-
-    /// Whether a Parse of `statement_name` is on its way to origin, or
-    /// awaiting origin's answer.
-    pub(super) fn origin_parse_pending(&self, statement_name: &str) -> bool {
-        self.exchanges
-            .effects_pending()
-            .any(|effect| effect.prepares(statement_name))
     }
 
     /// Handle a message from the origin database (backend): apply what it
@@ -135,16 +156,21 @@ impl ConnectionState {
             .exchanges
             .reply_route(origin_message_kind(msg.message_type));
         match routed.effect {
-            Some(ReplyEffect::StatementPrepared(statement_name)) => {
-                self.parse_complete_received(&statement_name);
+            Some(ReplyEffect::Prepared(statement)) => {
+                self.session.parse_answered(statement);
             }
-            Some(ReplyEffect::StatementDescribed(describe)) => {
+            Some(ReplyEffect::Closed(name)) => self.session.statement_close(&name, true),
+            Some(ReplyEffect::Described(describe)) => {
                 let row_description = (msg.message_type == PgBackendMessageType::RowDescription)
                     .then_some(msg.data.as_ref());
                 self.statement_description_received(describe, row_description);
             }
             None => {}
         }
+        if let Some(ReplyEffect::Prepared(statement)) = routed.refused {
+            self.session.parse_refused(statement);
+        }
+        self.skipped_effects_apply();
 
         let client_ready = match routed.to {
             Destination::Probe => {

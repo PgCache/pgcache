@@ -118,8 +118,11 @@ impl ConnectionState {
         }
     }
 
-    fn probe_send(&mut self, kind: ProbeKind, message: Bytes) {
+    /// Write a query of the proxy's own to origin. Like any simple Query it
+    /// drops origin's unnamed statement.
+    pub(super) fn probe_send(&mut self, kind: ProbeKind, message: Bytes) {
         self.exchanges.probe_push(kind);
+        self.session.origin_simple_query();
         self.origin_write_buf.push_back(message);
     }
 
@@ -168,6 +171,7 @@ impl ConnectionState {
                     self.write_log.stamp(stamp_seq, Lsn::from(lsn));
                 }
             }
+            (ProbeKind::UnnamedRelease, _) => {}
             (kind, None) => debug!(?kind, "probe returned no row"),
         }
     }

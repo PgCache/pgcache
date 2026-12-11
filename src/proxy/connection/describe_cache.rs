@@ -2,16 +2,16 @@ use std::num::NonZeroUsize;
 
 use lru::LruCache;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
-use tracing::{debug, trace};
+use tracing::debug;
 
 use super::ConnectionState;
 use super::extended_buffer::{AwaitedDescribe, ReplyEffect};
+use super::session::Statement;
 use crate::oid::TypeOid;
 use crate::pg::protocol::{
     ByteString,
     encode::{NO_DATA_MSG, PARSE_COMPLETE_MSG, READY_FOR_QUERY_IDLE_MSG},
     extended::{parse_parameter_description, parse_parse_message},
-    session::PreparedStatement,
 };
 
 /// Bounded per connection so dynamic-SQL workloads can't grow it unbounded.
@@ -49,7 +49,7 @@ pub(super) struct DescribeCacheEntry {
 impl StatementDescribed {
     /// Leave `stmt` as origin's own description of it would: typed
     /// parameters and both descriptions stored.
-    pub(super) fn statement_apply(&self, stmt: &mut PreparedStatement) {
+    pub(super) fn statement_apply(&self, stmt: &mut Statement) {
         if let Some(oids) = &self.parameter_oids {
             stmt.parameter_oids.clone_from(oids);
         }
@@ -88,7 +88,7 @@ impl StatementDescribed {
 /// declared, if this connection has received one. Counts a hit or a miss.
 pub(super) fn describe_cache_get<'a>(
     cache: &'a mut LruCache<DescribeKey, DescribeCacheEntry>,
-    stmt: &PreparedStatement,
+    stmt: &Statement,
 ) -> Option<&'a DescribeCacheEntry> {
     let key = DescribeKey {
         sql: stmt.sql.clone(),
@@ -112,28 +112,11 @@ fn describe_key_parse(parse_bytes: &Bytes) -> Option<DescribeKey> {
     })
 }
 
-/// Whether `stmt` is the statement `parse_bytes` parsed, not a later Parse
-/// under the same name. The awaited reply holds the frame, so its address is
-/// not reused while the comparison can be made.
-fn statement_parsed_by(stmt: &PreparedStatement, parse_bytes: &Bytes) -> bool {
-    stmt.parse_bytes
-        .as_ref()
-        .is_some_and(|own| own.as_ptr() == parse_bytes.as_ptr() && own.len() == parse_bytes.len())
-}
-
 impl ConnectionState {
-    /// A ParseComplete for a forwarded Parse: origin now holds the statement.
-    pub(super) fn parse_complete_received(&mut self, statement_name: &str) {
-        if let Some(stmt) = self.prepared_statements.get_mut(statement_name) {
-            stmt.origin_prepared = true;
-            trace!("origin_prepared set for statement '{}'", statement_name);
-        }
-    }
-
     /// Hold a ParameterDescription with the Describe('S') it answers, until
     /// the RowDescription or NoData that completes the reply.
     pub(super) fn parameter_description_received(&mut self, data: &[u8]) {
-        if let Some(ReplyEffect::StatementDescribed(describe)) = self.exchanges.reply_effect_mut() {
+        if let Some(ReplyEffect::Described(describe)) = self.exchanges.reply_effect_mut() {
             describe.parameter_description = Some(Bytes::copy_from_slice(data));
         }
     }
@@ -147,7 +130,7 @@ impl ConnectionState {
         row_description: Option<&[u8]>,
     ) {
         let AwaitedDescribe {
-            statement_name,
+            statement,
             parse_bytes: Some(parse_bytes),
             cacheable,
             parameter_description: Some(parameter_description),
@@ -163,12 +146,10 @@ impl ConnectionState {
             row_description: row_description.map(Bytes::copy_from_slice),
         };
 
-        if let Some(stmt) = self.prepared_statements.get_mut(statement_name.as_str())
-            && statement_parsed_by(stmt, &parse_bytes)
-        {
+        if let Some(stmt) = statement.and_then(|statement| self.session.statement_mut(statement)) {
             debug!(
                 "statement '{}' described with parameter OIDs {:?}",
-                statement_name, described.parameter_oids
+                stmt.name, described.parameter_oids
             );
             described.statement_apply(stmt);
         }

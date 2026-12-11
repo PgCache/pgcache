@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use ecow::EcoString;
 use lru::LruCache;
@@ -10,10 +10,7 @@ use crate::catalog::SharedFunctionCatalog;
 use crate::query::write::IsolationLevel;
 use crate::{
     cache::{CacheDispatchHandle, CacheMessage},
-    pg::protocol::{
-        backend::TransactionStatus,
-        session::{Portal, PreparedStatement},
-    },
+    pg::protocol::backend::TransactionStatus,
     proxy::egress::{EgressQueue, SlotId},
     proxy::exchange::ExchangeQueue,
 };
@@ -27,6 +24,7 @@ mod origin;
 mod probe;
 mod relay;
 mod rls;
+mod session;
 mod telemetry;
 mod transaction_isolation;
 mod write_log;
@@ -36,6 +34,7 @@ use crate::proxy::session_settings::{IsolationState, SessionSettings};
 use describe_cache::{DESCRIBE_CACHE_CAPACITY, DescribeCacheEntry, DescribeKey};
 use extended_buffer::{ExtendedPending, ReplyEffect};
 pub use relay::connection_task;
+use session::Session;
 use telemetry::QueryTelemetry;
 use transaction_isolation::TransactionForwardReason;
 use write_log::{RawDecision, RawForwardCause, RawForwardReason, WriteLog, forward_cause};
@@ -88,11 +87,9 @@ pub(super) struct ConnectionState {
     /// Proxy status (normal or degraded if cache is unavailable)
     proxy_status: ProxyStatus,
 
-    /// Extended protocol: prepared statements by name
-    prepared_statements: HashMap<EcoString, PreparedStatement>,
-
-    /// Extended protocol: portals (bound statements) by name
-    portals: HashMap<EcoString, Portal>,
+    /// Extended protocol: the statements and portals that exist, for the
+    /// client and on origin.
+    session: Session,
 
     /// The tracked session settings and the views dispatch reads from them:
     /// the resolved search_path and the isolation default (PGC-287).

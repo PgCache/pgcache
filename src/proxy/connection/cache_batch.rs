@@ -11,6 +11,7 @@ use super::ConnectionState;
 use super::extended_buffer::{
     AwaitedReplies, DispatchContext, ExecuteEntry, ExtendedBuffer, OriginFrames,
 };
+use super::session::StatementState;
 use crate::cache::messages::slices_concat;
 use crate::proxy::{ProxyMode, ProxyStatus};
 
@@ -22,8 +23,9 @@ const SYNC_MESSAGE: [u8; 5] = [b'S', 0, 0, 0, 4];
 impl ConnectionState {
     /// Whether every Execute in the batch is an independently cacheable read, so
     /// the whole batch can be served as a sequence of cache slots. Requires a
-    /// clean `[P?][B?][D?] E` shape per entry, no trailing prep, global cache
-    /// gating, and at most one entry needing a lazy Parse on forward.
+    /// clean `[P?] B [D?] E` shape per entry, no trailing prep, global cache
+    /// gating, and nothing origin might answer differently: see
+    /// [`Self::cache_entry_certain`].
     pub(super) fn cache_batch_eligible(&self, buffer: &ExtendedBuffer) -> bool {
         !buffer.entries.is_empty()
             && buffer.pending.bytes.is_empty()
@@ -32,13 +34,29 @@ impl ConnectionState {
             && buffer
                 .entries
                 .iter()
-                .all(|e| !e.prep.dirty && e.candidate.is_some())
-            && buffer
-                .entries
+                .all(|entry| self.cache_entry_certain(entry))
+    }
+
+    /// Whether the proxy can answer `entry` for origin: a cacheable read of
+    /// a portal the entry binds itself (origin runs a portal once), over a
+    /// statement whose Parse is not on the wire unanswered, with any Parse
+    /// of its own one origin would accept.
+    fn cache_entry_certain(&self, entry: &ExecuteEntry) -> bool {
+        let Some(candidate) = &entry.candidate else {
+            return false;
+        };
+        let settled = self
+            .session
+            .statement(candidate.statement)
+            .is_some_and(|stmt| stmt.state() != StatementState::Proposed);
+        !entry.prep.dirty
+            && entry.prep.has_bind
+            && settled
+            && entry
+                .prep
+                .parses
                 .iter()
-                .filter(|e| e.needs_lazy_parse())
-                .count()
-                <= 1
+                .all(|statement| self.session.parse_certain(*statement))
     }
 
     /// Build a dispatch context per entry, queue them, and begin the first slot.
@@ -120,8 +138,8 @@ impl ConnectionState {
     /// of any entry that needs one.
     pub(super) fn batch_remaining_forward(&mut self, frames: &mut OriginFrames) {
         while let Some(next) = self.extended.batch.pop_front() {
-            if let Some(stmt_name) = next.lazy_parse {
-                self.origin_parse_ensure(frames, &stmt_name);
+            if let Some(statement) = next.lazy_parse {
+                self.origin_statement_ensure(frames, statement);
             }
             frames.client_frames(slices_concat(&next.pipeline.buffered_bytes).freeze());
         }

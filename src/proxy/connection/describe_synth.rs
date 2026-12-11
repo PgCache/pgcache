@@ -6,6 +6,7 @@ use tokio_util::bytes::Bytes;
 use super::ConnectionState;
 use super::describe_cache::describe_cache_get;
 use super::extended_buffer::ExtendedBuffer;
+use super::session::StatementId;
 use crate::cache::messages::PipelineDescribe;
 use crate::pg::protocol::session::StatementType;
 
@@ -13,21 +14,34 @@ use crate::pg::protocol::session::StatementType;
 const PARSE_COMPLETE_RFQ_IDLE: &[u8] = &[b'1', 0, 0, 0, 4, b'Z', 0, 0, 0, 5, b'I'];
 
 impl ConnectionState {
-    /// Return the named statement targeted by a Parse-only / Parse+Describe('S')
+    /// Return the named statement proposed by a Parse-only / Parse+Describe('S')
     /// Sync batch that's eligible for synthesize. `None` if the batch shape,
     /// statement state, or session state disqualifies it.
     ///
     /// In-transaction is excluded because a statement Parsed mid-txn would
     /// resolve against the txn's snapshot. The batch shape is
     /// [`Segment::synth_parse_target`](super::extended_buffer::Segment::synth_parse_target),
-    /// with no Execute at all.
-    pub(super) fn synth_eligible<'a>(&self, buffer: &'a ExtendedBuffer) -> Option<&'a str> {
+    /// with no Execute at all. The statement is a named one — origin's
+    /// unnamed slot is one-shot per Sync — under a name origin is certain to
+    /// accept.
+    pub(super) fn synth_eligible(&self, buffer: &ExtendedBuffer) -> Option<StatementId> {
         if !buffer.entries.is_empty() || self.in_transaction() {
             return None;
         }
-        let stmt_name = buffer.pending.synth_parse_target()?;
-        let stmt = self.prepared_statements.get(stmt_name)?;
-        matches!(stmt.sql_type, StatementType::Cacheable(_)).then_some(stmt_name)
+        let statement = buffer.pending.synth_parse_target()?;
+        let stmt = self.session.statement(statement)?;
+        // A Describe in the batch must be of the statement the Parse
+        // proposes, and behind it.
+        let described = buffer
+            .pending
+            .describes
+            .iter()
+            .all(|describe| describe.statement == Some(statement));
+        let eligible = described
+            && !stmt.name.is_empty()
+            && matches!(stmt.sql_type, StatementType::Cacheable(_))
+            && self.session.parse_certain(statement);
+        eligible.then_some(statement)
     }
 
     /// Attempt to serve a `Parse+Describe('S')+Sync` (or `Parse+Sync`) batch
@@ -39,10 +53,10 @@ impl ConnectionState {
         &mut self,
         buffer: &ExtendedBuffer,
     ) -> bool {
-        let Some(stmt_name) = self.synth_eligible(buffer) else {
+        let Some(statement) = self.synth_eligible(buffer) else {
             return false;
         };
-        let Some(stmt) = self.prepared_statements.get_mut(stmt_name) else {
+        let Some(stmt) = self.session.statement_mut(statement) else {
             return false;
         };
         let Some(entry) = describe_cache_get(&mut self.describe_cache, stmt) else {
@@ -52,6 +66,7 @@ impl ConnectionState {
         // origin round-trip.
         entry.described.statement_apply(stmt);
         let describe_response = entry.describe_response.clone();
+        self.session.parse_accepted_locally(statement);
 
         let out = if matches!(buffer.pending.describe, PipelineDescribe::Statement { .. }) {
             describe_response

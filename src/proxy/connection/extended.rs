@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use ecow::EcoString;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use tracing::{debug, trace};
 
@@ -10,16 +9,18 @@ use super::extended_buffer::{
     AwaitedDescribe, CacheCandidate, ExecuteEntry, ExecuteSnapshot, ExtendedBuffer, OriginFrames,
     buffer_effects,
 };
+use super::session::StatementId;
+use super::session::{Portal, Statement, StatementState};
 use crate::cache::QueryParameters;
 use crate::cache::messages::{DescribeReply, PipelineDescribe, StatementDescription};
 use crate::pg::protocol::backend::TransactionStatus;
 use crate::pg::protocol::encode::CLOSE_COMPLETE_MSG;
 use crate::pg::protocol::extended::{
-    ParsedBindMessage, ParsedCloseMessage, ParsedParseMessage, parse_bind_message,
-    parse_close_message, parse_describe_message, parse_execute_message, parse_parse_message,
+    ParsedBindMessage, ParsedCloseMessage, parse_bind_message, parse_close_message,
+    parse_describe_message, parse_execute_message, parse_parse_message,
 };
 use crate::pg::protocol::frontend::PgFrontendMessage;
-use crate::pg::protocol::session::{Portal, PreparedStatement, StatementType};
+use crate::pg::protocol::session::StatementType;
 use crate::proxy::query::{Action, ForwardReason, analyze};
 use crate::query::ast::LiteralValue;
 use crate::query::transform::{
@@ -42,7 +43,7 @@ struct StatementAnalysis {
 /// it keeps row-level precision (PGC-370). Any other class passes through. On a
 /// substitution failure (out-of-bounds, undecodable, or missing OIDs) the INSERT
 /// degrades to table-conservative rather than trusting an unsubstituted cell.
-fn write_class_bind(class: &WriteClass, portal: &Portal, stmt: &PreparedStatement) -> WriteClass {
+fn write_class_bind(class: &WriteClass, portal: &Portal, stmt: &Statement) -> WriteClass {
     // Substitute `$n` bind values into row-enumerable write predicates so the
     // read-after-write gate reasons about concrete values (PGC-370/386). A
     // substitution error (out-of-range index, undecodable value) degrades the
@@ -84,7 +85,7 @@ fn write_class_bind(class: &WriteClass, portal: &Portal, stmt: &PreparedStatemen
 fn custom_settings_bind(
     effects: &CustomSettingEffects,
     portal: &Portal,
-    stmt: &PreparedStatement,
+    stmt: &Statement,
 ) -> CustomSettingEffects {
     if effects.iter().all(|effect| effect.parameter.is_none()) {
         return effects.clone();
@@ -125,7 +126,13 @@ impl ConnectionState {
             }
         }
         if let Some(mut buffer) = self.extended.buffer_take() {
+            if buffer.unnamed_missing {
+                self.origin_unnamed_release();
+            }
             let mut frames = OriginFrames::new(buffer.awaited_take());
+            for statement in std::mem::take(&mut buffer.needs) {
+                self.origin_statement_ensure(&mut frames, statement);
+            }
             frames.client_frames(buffer.bytes_concat().freeze());
             self.origin_frames_write(frames, None);
         }
@@ -148,14 +155,16 @@ impl ConnectionState {
         if let Some(first) = buffer.entries.first() {
             self.forward_metrics_record(first);
         }
-        let lazy_parse = self.forward_lazy_parse(&buffer);
         for entry_effects in buffer_effects(&buffer) {
             self.forwarded_effects_apply(&entry_effects);
         }
 
+        if buffer.unnamed_missing {
+            self.origin_unnamed_release();
+        }
         let mut frames = OriginFrames::new(buffer.awaited_take());
-        if let Some(stmt_name) = lazy_parse {
-            self.origin_parse_ensure(&mut frames, &stmt_name);
+        for statement in std::mem::take(&mut buffer.needs) {
+            self.origin_statement_ensure(&mut frames, statement);
         }
         let mut bytes = buffer.bytes_concat();
         bytes.extend_from_slice(trailing_bytes);
@@ -184,22 +193,9 @@ impl ConnectionState {
         }
     }
 
-    /// The statement a forwarded Bind-without-Parse batch must lazily Parse
-    /// first: the first Execute's statement, when origin doesn't know it yet.
-    fn forward_lazy_parse(&self, buffer: &ExtendedBuffer) -> Option<EcoString> {
-        if buffer.any_has_parse() {
-            return None;
-        }
-        let portal_name = buffer.entries.first()?.portal_name.as_deref()?;
-        let (portal, stmt) = self.portal_statement(portal_name)?;
-        (!stmt.origin_prepared).then(|| portal.statement_name.clone())
-    }
-
     /// The portal named `portal_name` and the prepared statement it binds.
-    fn portal_statement(&self, portal_name: &str) -> Option<(&Portal, &PreparedStatement)> {
-        let portal = self.portals.get(portal_name)?;
-        let stmt = self.prepared_statements.get(&portal.statement_name)?;
-        Some((portal, stmt))
+    fn portal_statement(&self, portal_name: &str) -> Option<(&Portal, &Statement)> {
+        self.session.portal_statement(portal_name)
     }
 
     /// Handle Parse message — analyze cacheability, store statement, buffer bytes.
@@ -212,15 +208,31 @@ impl ConnectionState {
             return;
         };
         let analysis = self.statement_analyze(&parsed.sql);
-        let statement_name = parsed.statement_name.clone();
-        self.statement_store(parsed, analysis, data.clone());
+        // Origin refuses a Parse under a name that is taken, which it can
+        // only do while it holds the statement that has the name.
+        let taken = (!parsed.statement_name.is_empty())
+            .then(|| self.session.statement_bound(&parsed.statement_name))
+            .flatten();
+        debug!("parsed statement received {}", parsed.statement_name);
+        let statement = self.session.parse_receive(Statement::new(
+            parsed.statement_name,
+            parsed.sql,
+            parsed.parameter_oids,
+            analysis.sql_type,
+            analysis.effects,
+            data.clone(),
+        ));
 
-        let seg = &mut self.extended.buffer_get_or_create().pending;
+        let buffer = self.extended.buffer_get_or_create();
+        if let Some(taken) = taken {
+            buffer.need_add(taken);
+        }
+        let seg = &mut buffer.pending;
         if seg.has_parse {
             seg.dirty = true;
         }
         seg.has_parse = true;
-        seg.parse_statement_names.push(statement_name);
+        seg.parses.push(statement);
         seg.bytes.push(data);
         trace!("net: Parse buffered");
     }
@@ -265,9 +277,17 @@ impl ConnectionState {
     /// Handle Bind message — store portal, buffer bytes.
     pub(super) fn handle_bind_message(&mut self, msg: PgFrontendMessage) {
         if let Ok(parsed) = parse_bind_message(&msg.data) {
-            self.portal_store(parsed);
+            let unnamed = parsed.statement_name.is_empty();
+            let statement = self.session.statement_resolve(&parsed.statement_name);
+            self.portal_bind(parsed, statement);
+            let needed = statement.and_then(|statement| self.statement_needed(statement));
 
-            let seg = &mut self.extended.buffer_get_or_create().pending;
+            let buffer = self.extended.buffer_get_or_create();
+            buffer.unnamed_missing |= unnamed && statement.is_none();
+            if let Some(needed) = needed {
+                buffer.need_add(needed);
+            }
+            let seg = &mut buffer.pending;
             if seg.has_bind {
                 seg.dirty = true;
             }
@@ -277,6 +297,34 @@ impl ConnectionState {
             return;
         }
         self.unreadable_frame_forward(msg.data.freeze());
+    }
+
+    /// Bind the portal a Bind names to `statement`, the statement it means.
+    fn portal_bind(&mut self, parsed: ParsedBindMessage, statement: Option<StatementId>) {
+        let Some(statement) = statement else {
+            // Origin refuses the Bind; whatever the name was bound to is not
+            // what a later Execute runs.
+            self.session.portal_close(&parsed.portal_name);
+            return;
+        };
+        self.session.portal_bind(
+            parsed.portal_name,
+            Portal {
+                statement,
+                parameter_values: parsed.parameter_values,
+                parameter_formats: parsed.parameter_formats,
+                result_formats: parsed.result_formats,
+            },
+        );
+    }
+
+    /// `statement`, unless its Parse is among the frames being gathered.
+    fn statement_needed(&self, statement: StatementId) -> Option<StatementId> {
+        let received = self
+            .session
+            .statement(statement)
+            .is_some_and(|stmt| stmt.state() == StatementState::Received);
+        (!received).then_some(statement)
     }
 
     /// Handle Execute message — record metrics, parse portal name, buffer bytes.
@@ -343,15 +391,22 @@ impl ConnectionState {
         portal_name: Option<&str>,
         describe: PipelineDescribe,
     ) -> Option<CacheCandidate> {
-        let portal = self.portals.get(portal_name?)?;
-        let stmt = self.prepared_statements.get_mut(&portal.statement_name)?;
-
+        let portal = self.session.portal(portal_name?)?;
         // Origin fails the Execute of a portal bound with a code that is
         // neither text nor binary.
         if !portal.result_formats.codes_supported() {
             trace!("result format code is neither text nor binary");
             return None;
         }
+        // Origin refuses a Bind whose parameter format codes are neither
+        // none, one for all, nor one per parameter.
+        let formats = portal.parameter_formats.len();
+        if formats > 1 && formats != portal.parameter_values.len() {
+            trace!("parameter format codes do not match the parameters");
+            return None;
+        }
+        let statement = portal.statement;
+        let stmt = self.session.statement_mut(statement)?;
 
         let cacheable_query = match &stmt.sql_type {
             StatementType::Cacheable(query) => query.clone(),
@@ -381,24 +436,45 @@ impl ConnectionState {
             }
         };
 
+        let oids = stmt.parameter_oids.clone();
+        let portal = self.session.portal(portal_name?)?;
         Some(CacheCandidate {
             cacheable_query,
             parameters: QueryParameters {
                 values: portal.parameter_values.clone(),
                 formats: portal.parameter_formats.clone(),
-                oids: stmt.parameter_oids.clone(),
+                oids,
             },
             result_formats: portal.result_formats.clone(),
             describe,
-            statement_name: portal.statement_name.clone(),
-            origin_prepared: stmt.origin_prepared,
+            statement,
         })
     }
 
     /// Handle Describe message — buffer bytes and track describe metadata.
     pub(super) fn handle_describe_message(&mut self, msg: PgFrontendMessage) {
         if let Ok(parsed) = parse_describe_message(&msg.data) {
-            let seg = &mut self.extended.buffer_get_or_create().pending;
+            let statement = (parsed.describe_type == b'S')
+                .then(|| self.session.statement_resolve(&parsed.name))
+                .flatten();
+            let needed = statement.and_then(|statement| self.statement_needed(statement));
+            let stmt = statement.and_then(|statement| self.session.statement(statement));
+            let awaited = AwaitedDescribe {
+                statement,
+                parse_bytes: stmt.map(|stmt| stmt.parse_frame.clone()),
+                cacheable: stmt
+                    .is_some_and(|stmt| matches!(stmt.sql_type, StatementType::Cacheable(_))),
+                parameter_description: None,
+            };
+
+            let unnamed_missing =
+                parsed.describe_type == b'S' && parsed.name.is_empty() && statement.is_none();
+            let buffer = self.extended.buffer_get_or_create();
+            buffer.unnamed_missing |= unnamed_missing;
+            if let Some(needed) = needed {
+                buffer.need_add(needed);
+            }
+            let seg = &mut buffer.pending;
             if seg.describe != PipelineDescribe::None {
                 seg.dirty = true;
             }
@@ -408,15 +484,7 @@ impl ConnectionState {
                     seg.describe = PipelineDescribe::Statement {
                         before_bind: !seg.has_bind,
                     };
-                    let stmt = self.prepared_statements.get(&parsed.name);
-                    seg.describes.push(AwaitedDescribe {
-                        parse_bytes: stmt.and_then(|stmt| stmt.parse_bytes.clone()),
-                        cacheable: stmt.is_some_and(|stmt| {
-                            matches!(stmt.sql_type, StatementType::Cacheable(_))
-                        }),
-                        statement_name: parsed.name,
-                        parameter_description: None,
-                    });
+                    seg.describes.push(awaited);
                 }
                 b'P' => {
                     seg.describe = PipelineDescribe::Portal;
@@ -460,25 +528,26 @@ impl ConnectionState {
         if let Some(parsed) = &parsed
             && self.close_locally_handled(parsed)
         {
-            self.statement_close(&parsed.name);
+            self.session.statement_close(&parsed.name, false);
             self.extended.deferred_close_completes += 1;
             crate::metrics::handles().conn.close_local.increment(1);
             return;
         }
         self.deferred_close_completes_flush();
         self.extended_buffer_flush_to_origin();
-        match parsed.as_ref().map(|p| (p.close_type, p.name.as_str())) {
-            Some((b'S', name)) => self.statement_close(name),
-            Some((b'P', name)) => self.portal_close(name),
-            _ => {}
+        // A statement goes when origin answers the Close.
+        if let Some(parsed) = &parsed
+            && parsed.close_type == b'P'
+        {
+            self.session.portal_close(&parsed.name);
         }
         self.origin_frames_write(OriginFrames::client(msg.data.freeze()), None);
     }
 
-    /// Whether a Close can be answered locally (PGC-234): a statement the
-    /// origin never prepared (`origin_prepared == false`, and no Parse of it
-    /// on the way there) — forwarding the
-    /// Close (and its paired Sync) would be a useless round-trip, so the
+    /// Whether a Close can be answered locally (PGC-234): a statement
+    /// origin does not hold, with no Parse of its name on the way there —
+    /// forwarding the Close (and its paired Sync) would be a useless
+    /// round-trip, so the
     /// `CloseComplete` is deferred to the next Sync. Not mid-batch (`buffer`
     /// present), and not while origin holds part of this group, so deferred
     /// completions can't reorder ahead of it.
@@ -487,10 +556,12 @@ impl ConnectionState {
         if parsed.close_type != b'S' || !group_local {
             return false;
         }
-        self.prepared_statements
-            .get(parsed.name.as_str())
-            .is_some_and(|s| !s.origin_prepared)
-            && !self.origin_parse_pending(parsed.name.as_str())
+        let name = parsed.name.as_str();
+        let bound = self.session.statement_bound(name);
+        bound == self.session.statement_resolve(name)
+            && bound
+                .and_then(|statement| self.session.statement(statement))
+                .is_some_and(|stmt| stmt.state() == StatementState::Absent)
     }
 
     /// Handle Sync message — all cache vs. forward decision-making happens here.
@@ -551,91 +622,5 @@ impl ConnectionState {
 
         self.extended_buffer_forward_to_origin(buffer, &msg.data);
         trace!("net: Flush → origin (forwarded buffer)");
-    }
-
-    /// Store a prepared statement in connection state.
-    ///
-    /// For unnamed statements (empty name), always overwrite — the protocol allows reuse of
-    /// the unnamed slot with a new Parse. For named statements, `or_insert` preserves existing
-    /// metadata (parameter_description, origin_prepared) accumulated during the cold path.
-    fn statement_store(
-        &mut self,
-        parsed: ParsedParseMessage,
-        analysis: StatementAnalysis,
-        parse_bytes: Bytes,
-    ) {
-        let client_parameter_oids = parsed.parameter_oids.clone();
-        let stmt = PreparedStatement {
-            sql: parsed.sql,
-            parameter_oids: parsed.parameter_oids,
-            client_parameter_oids,
-            sql_type: analysis.sql_type,
-            parameter_description: None,
-            row_description: None,
-            describe_no_data: false,
-            origin_prepared: false,
-            parse_bytes: Some(parse_bytes),
-            effects: analysis.effects,
-        };
-        debug!("parsed statement insert {}", parsed.statement_name);
-
-        if parsed.statement_name.is_empty() {
-            // Unnamed statement: always overwrite per protocol spec
-            self.prepared_statements.insert(parsed.statement_name, stmt);
-        } else {
-            // Named statement: preserve existing metadata from first cold path
-            if !self
-                .prepared_statements
-                .contains_key(&parsed.statement_name)
-            {
-                crate::metrics::handles()
-                    .conn
-                    .prepared_statements
-                    .increment(1.0);
-            }
-            self.prepared_statements
-                .entry(parsed.statement_name)
-                .or_insert(stmt);
-        }
-    }
-
-    /// Store a portal in connection state.
-    pub(super) fn portal_store(&mut self, parsed: ParsedBindMessage) {
-        let portal = Portal {
-            statement_name: parsed.statement_name,
-            parameter_values: parsed.parameter_values,
-            parameter_formats: parsed.parameter_formats,
-            result_formats: parsed.result_formats,
-        };
-
-        debug!("parsed portal insert {:?}", portal);
-        self.portals.insert(parsed.portal_name, portal);
-    }
-
-    /// Remove a prepared statement from connection state.
-    pub(super) fn statement_close(&mut self, name: &str) {
-        if self.prepared_statements.remove(name).is_some() {
-            crate::metrics::handles()
-                .conn
-                .prepared_statements
-                .decrement(1.0);
-        }
-    }
-
-    /// Remove a portal from connection state.
-    pub(super) fn portal_close(&mut self, name: &str) {
-        self.portals.remove(name);
-    }
-
-    /// Clear all prepared statements from connection state.
-    #[expect(unused)]
-    pub(super) fn statements_clear(&mut self) {
-        self.prepared_statements.clear();
-    }
-
-    /// Clear all portals from connection state.
-    #[expect(unused)]
-    pub(super) fn portals_clear(&mut self) {
-        self.portals.clear();
     }
 }

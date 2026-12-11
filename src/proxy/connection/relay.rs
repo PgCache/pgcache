@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -22,6 +22,7 @@ use tokio_util::{
 use tracing::{debug, error, instrument, trace, warn};
 
 use super::extended_buffer::OriginFrames;
+use super::session::Session;
 use super::{
     ConnectionState, DESCRIBE_CACHE_CAPACITY, ExtendedPending, IsolationState, OriginReadHalf,
     OriginWriteHalf, QueryTelemetry, RawDecision, RawForwardCause, RawForwardReason,
@@ -445,7 +446,7 @@ async fn handle_connection(
     }
 
     // Clean up prepared statements gauge before connection state is dropped
-    let remaining_stmts = state.prepared_statements.len();
+    let remaining_stmts = state.session.named_count();
     if remaining_stmts > 0 {
         // Gauge value; per-connection prepared statement count never approaches 2^53.
         #[allow(clippy::cast_precision_loss)]
@@ -618,8 +619,7 @@ impl ConnectionState {
             close_requested: false,
             proxy_mode: ProxyMode::Read,
             proxy_status: ProxyStatus::Normal,
-            prepared_statements: HashMap::new(),
-            portals: HashMap::new(),
+            session: Session::new(),
             session_settings: SessionSettings::new(),
             telemetry: QueryTelemetry::new(),
             function_catalog,
@@ -694,7 +694,9 @@ impl ConnectionState {
     /// Forward a simple `Query` to origin.
     fn simple_query_forward(&mut self, query: BytesMut) {
         self.telemetry.origin_forward(None);
-        self.origin_stream_write(query.freeze());
+        if self.origin_stream_write(query.freeze()) {
+            self.session.simple_query(true);
+        }
     }
 
     /// Handle a message from the client (frontend).
@@ -770,6 +772,11 @@ impl ConnectionState {
         m.conn.simple_queries.increment(1);
         self.telemetry.query_receive();
 
+        // A simple Query ends the group the client has open: what it sent of
+        // the group goes to origin ahead of the query, behind any Close
+        // answered locally.
+        self.deferred_close_completes_flush();
+        self.extended_buffer_flush_to_origin();
         // A simple Query ends a group origin holds open, so it goes to origin
         // whatever it reads.
         if self.cache_dispatch_possible() && self.exchanges.at_rest() {
@@ -898,9 +905,9 @@ impl ConnectionState {
 
         self.telemetry.origin_complete();
 
-        // Clean up unnamed portals when transaction ends
+        // A Sync outside a block, or the end of a block, drops every portal.
         if !self.in_transaction() {
-            self.portals.retain(|name, _| !name.is_empty());
+            self.session.portals_clear();
         }
 
         self.isolation_block_transition(previous_status);
@@ -933,12 +940,23 @@ impl ConnectionState {
                 // flush. Origin saw nothing; lazy-Parse-on-forward catches up the
                 // next time we actually have to forward.
                 self.egress.cache_done();
-                self.extended.slot_parse_statement = None;
+                // The worker answered the slot's Parse: the statement exists,
+                // and origin has not seen it.
+                if let Some(statement) = self.extended.slot_parse_statement.take() {
+                    self.session.parse_accepted_locally(statement);
+                }
                 self.extended.slot_describe = None;
                 self.extended.pending_lazy_parse.take();
+                if !self.extended.dispatch_is_extended {
+                    self.session.simple_query(false);
+                }
 
                 // Advance to the next batched execute, or finish.
                 self.cache_batch_advance();
+                // The batch's Sync, outside a block, drops every portal.
+                if matches!(self.proxy_mode, ProxyMode::Read) && !self.in_transaction() {
+                    self.session.portals_clear();
+                }
             }
             CacheOutcome::Error(buf) => {
                 crate::metrics::handles().query.cache_error.increment(1);
@@ -982,12 +1000,14 @@ impl ConnectionState {
         // A simple `Query` is its own request: origin answers it up to its
         // ReadyForQuery, and nothing is batched behind it.
         if !self.extended.dispatch_is_extended {
-            self.origin_stream_write_into(slot, current_bytes.freeze());
+            if self.origin_stream_write_into(slot, current_bytes.freeze()) {
+                self.session.simple_query(true);
+            }
             return;
         }
         let mut frames = OriginFrames::new(awaited);
-        if let Some(stmt_name) = self.extended.pending_lazy_parse.take() {
-            self.origin_parse_ensure(&mut frames, &stmt_name);
+        if let Some(statement) = self.extended.pending_lazy_parse.take() {
+            self.origin_statement_ensure(&mut frames, statement);
         }
         frames.client_frames(current_bytes.freeze());
         self.batch_remaining_forward(&mut frames);

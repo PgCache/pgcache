@@ -171,6 +171,18 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "prepare in a block, flushed",
         "Q:begin | P:_:R1 DS:_ H | B:_:I0:bt E S | Q:commit",
     ),
+    (
+        "Describe of a missing statement ahead of a Parse",
+        "P:s1:R1 DS:s1 S | CS:s1 S | DS:s2 P:s1:R1 S | CS:s1 S",
+    ),
+    (
+        "unnamed statement bound after a simple query, then parsed",
+        "P:_:U1:t B:_:I0 E S | Q:R2:0 | B:_:I0 E P:_:R1 S",
+    ),
+    (
+        "Bind with more result format codes than columns",
+        "P:s1:R2:t S | B:s1:I1:bb E S | CS:s1 S",
+    ),
 ];
 
 /// How a shape's flights are replayed.

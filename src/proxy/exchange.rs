@@ -42,6 +42,9 @@ pub(super) enum ProbeKind {
     /// `SELECT pg_current_wal_insert_lsn()`: its LSN bounds the writes recorded
     /// through `stamp_seq` (ADR-048).
     CommitLsn { stamp_seq: u64 },
+    /// An empty query: origin drops an unnamed statement the client no
+    /// longer has.
+    UnnamedRelease,
 }
 
 /// The columns of a probe's one `DataRow`; `None` is SQL NULL.
@@ -167,6 +170,9 @@ pub(super) struct Routed<S, F> {
     pub(super) to: Destination<S>,
     /// The effect of the reply this message completed.
     pub(super) effect: Option<F>,
+    /// The effect of the reply this `ErrorResponse` stands in for: origin
+    /// refused that frame.
+    pub(super) refused: Option<F>,
     /// Slots that receive nothing after this message.
     pub(super) finished: SmallVec<[S; 1]>,
 }
@@ -176,9 +182,24 @@ impl<S, F> Routed<S, F> {
         Self {
             to,
             effect: None,
+            refused: None,
             finished: SmallVec::new(),
         }
     }
+}
+
+/// Effects of replies origin will not send.
+type Skipped<F> = SmallVec<[F; 4]>;
+
+/// Move the effects of `expected[from..]` to `skipped`: origin skipped
+/// those frames.
+fn effects_skip<F>(skipped: &mut Skipped<F>, expected: &mut ExpectedReplies<F>, from: usize) {
+    skipped.extend(
+        expected
+            .iter_mut()
+            .skip(from)
+            .filter_map(|reply| reply.effect.take()),
+    );
 }
 
 enum Exchange<S, F> {
@@ -208,6 +229,8 @@ pub(super) struct ExchangeQueue<S, F> {
     group_open: bool,
     /// Origin is reading COPY data: it ignores a Sync or Flush.
     copy_in: bool,
+    /// Effects of frames origin skipped, until [`Self::skipped_take`].
+    skipped: Skipped<F>,
 }
 
 impl<S: Copy, F> ExchangeQueue<S, F> {
@@ -217,7 +240,14 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
             skipping: false,
             group_open: false,
             copy_in: false,
+            skipped: SmallVec::new(),
         }
+    }
+
+    /// The effects of the frames origin skipped since the last call: their
+    /// replies will not come. Ask after every write and every routed reply.
+    pub(super) fn skipped_take(&mut self) -> SmallVec<[F; 4]> {
+        std::mem::take(&mut self.skipped)
     }
 
     /// Whether origin holds no open extended-protocol group, as of the last
@@ -240,7 +270,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
     #[must_use]
     pub(super) fn frames_push(
         &mut self,
-        expected: ExpectedReplies<F>,
+        mut expected: ExpectedReplies<F>,
         end: FramesEnd,
         slot: S,
     ) -> bool {
@@ -251,6 +281,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
             FramesEnd::Open => {
                 self.group_open = true;
                 if self.skipping {
+                    effects_skip(&mut self.skipped, &mut expected, 0);
                     return false;
                 }
                 self.exchanges.push_back(Exchange::Frames {
@@ -263,7 +294,12 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
             FramesEnd::Sync => {
                 self.group_open = false;
                 // A skipping origin answers the Sync alone.
-                let answered = if self.skipping { expected.len() } else { 0 };
+                let answered = if self.skipping {
+                    effects_skip(&mut self.skipped, &mut expected, 0);
+                    expected.len()
+                } else {
+                    0
+                };
                 self.skipping = false;
                 self.exchanges.push_back(Exchange::Frames {
                     expected,
@@ -293,20 +329,6 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
     /// COPY data.
     pub(super) fn copy_end(&mut self) {
         self.copy_in = false;
-    }
-
-    /// The effects of the replies origin still owes, oldest first.
-    pub(super) fn effects_pending(&self) -> impl Iterator<Item = &F> {
-        self.exchanges
-            .iter()
-            .filter_map(|exchange| match exchange {
-                Exchange::Frames {
-                    expected, answered, ..
-                } => expected.get(*answered..),
-                Exchange::Stream { .. } | Exchange::Probe { .. } => None,
-            })
-            .flatten()
-            .filter_map(|reply| reply.effect.as_ref())
     }
 
     /// A probe was written. Only at rest, where origin answers it.
@@ -420,6 +442,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                         Audience::Proxy => Destination::Proxy,
                     },
                     effect: reply.effect.take(),
+                    refused: None,
                     finished: SmallVec::new(),
                 };
                 let done = *end == FramesEnd::Open && *answered == expected.len();
@@ -470,21 +493,26 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
     /// and the end of every reply origin owed up to the next Sync.
     fn error_route(&mut self) -> Routed<S, F> {
         self.copy_in = false;
-        let (slot, open) = match self.exchanges.front_mut() {
+        let (slot, open, refused) = match self.exchanges.front_mut() {
             Some(Exchange::Frames {
                 expected,
                 answered,
                 end,
                 slot,
             }) => {
+                let refused = expected
+                    .get_mut(*answered)
+                    .and_then(|reply| reply.effect.take());
+                effects_skip(&mut self.skipped, expected, *answered);
                 *answered = expected.len();
-                (*slot, *end == FramesEnd::Open)
+                (*slot, *end == FramesEnd::Open, refused)
             }
             Some(Exchange::Stream { slot }) => return Routed::to(Destination::Client(*slot)),
             Some(Exchange::Probe { .. }) => return Routed::to(Destination::Probe),
             None => return Routed::to(Destination::Unowned),
         };
         let mut routed = Routed::to(Destination::Client(slot));
+        routed.refused = refused;
         if open {
             self.exchanges.pop_front();
             routed.finished.push(slot);
@@ -504,10 +532,21 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     end: FramesEnd::Sync,
                     ..
                 }) => {
+                    effects_skip(&mut self.skipped, expected, *answered);
                     *answered = expected.len();
                     return;
                 }
-                Some(Exchange::Frames { slot, .. } | Exchange::Stream { slot }) => {
+                Some(Exchange::Frames {
+                    expected,
+                    answered,
+                    slot,
+                    ..
+                }) => {
+                    effects_skip(&mut self.skipped, expected, *answered);
+                    finished.push(*slot);
+                    self.exchanges.pop_front();
+                }
+                Some(Exchange::Stream { slot }) => {
                     finished.push(*slot);
                     self.exchanges.pop_front();
                 }
@@ -527,41 +566,38 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
     /// ended on the wire; an open run still ahead of it was skipped.
     fn ready_route(&mut self) -> Routed<S, F> {
         let mut finished = SmallVec::new();
-        loop {
-            match self.exchanges.front() {
+        let to = loop {
+            match self.exchanges.front_mut() {
                 Some(Exchange::Frames {
-                    end: FramesEnd::Open,
+                    expected,
+                    answered,
+                    end,
                     slot,
-                    ..
                 }) => {
-                    finished.push(*slot);
+                    // Whatever is still unanswered here, origin skipped.
+                    effects_skip(&mut self.skipped, expected, *answered);
+                    let (slot, synced) = (*slot, *end == FramesEnd::Sync);
                     self.exchanges.pop_front();
+                    finished.push(slot);
+                    if synced {
+                        break Destination::Client(slot);
+                    }
                 }
-                Some(Exchange::Frames { slot, .. } | Exchange::Stream { slot }) => {
+                Some(Exchange::Stream { slot }) => {
                     let slot = *slot;
                     self.exchanges.pop_front();
                     finished.push(slot);
-                    return Routed {
-                        to: Destination::Client(slot),
-                        effect: None,
-                        finished,
-                    };
+                    break Destination::Client(slot);
                 }
-                Some(Exchange::Probe { .. }) => {
-                    return Routed {
-                        to: Destination::Probe,
-                        effect: None,
-                        finished,
-                    };
-                }
-                None => {
-                    return Routed {
-                        to: Destination::Unowned,
-                        effect: None,
-                        finished,
-                    };
-                }
+                Some(Exchange::Probe { .. }) => break Destination::Probe,
+                None => break Destination::Unowned,
             }
+        };
+        Routed {
+            to,
+            effect: None,
+            refused: None,
+            finished,
         }
     }
 }
@@ -907,25 +943,45 @@ mod tests {
         assert_eq!(bound.effect, Some("bound"));
     }
 
+    /// The frame origin refused and the frames it skipped are told apart:
+    /// a refused Parse and a skipped one leave different things behind.
     #[test]
-    fn test_effects_pending_lists_unanswered_replies() {
+    fn test_error_reports_the_refused_frame_and_the_skipped_ones() {
         let mut q = TestQueue::new();
         assert!(q.frames_push(
             smallvec![
                 effect(Reply::ParseComplete, Audience::Client, "s1"),
-                effect(Reply::ParseComplete, Audience::Proxy, "s2"),
+                effect(Reply::ParseComplete, Audience::Client, "s2"),
+                effect(Reply::ParseComplete, Audience::Client, "s3"),
             ],
-            FramesEnd::Sync,
+            FramesEnd::Open,
             1,
         ));
+        assert!(q.frames_push(
+            smallvec![effect(Reply::ParseComplete, Audience::Client, "s4")],
+            FramesEnd::Open,
+            2,
+        ));
         assert_eq!(
-            q.effects_pending().copied().collect::<Vec<_>>(),
-            ["s1", "s2"]
+            q.reply_route(OriginMessage::ParseComplete).effect,
+            Some("s1")
         );
-        q.reply_route(OriginMessage::ParseComplete);
-        assert_eq!(q.effects_pending().copied().collect::<Vec<_>>(), ["s2"]);
-        q.reply_route(OriginMessage::Error);
-        assert_eq!(q.effects_pending().count(), 0);
+        let error = q.reply_route(OriginMessage::Error);
+        assert_eq!(error.refused, Some("s2"));
+        assert_eq!(q.skipped_take().as_slice(), ["s3", "s4"]);
+
+        assert!(!q.frames_push(
+            smallvec![effect(Reply::ParseComplete, Audience::Client, "s5")],
+            FramesEnd::Open,
+            3,
+        ));
+        assert!(q.frames_push(
+            smallvec![effect(Reply::ParseComplete, Audience::Client, "s6")],
+            FramesEnd::Sync,
+            4,
+        ));
+        assert_eq!(q.skipped_take().as_slice(), ["s5", "s6"]);
+        assert!(q.skipped_take().is_empty());
     }
 
     #[test]

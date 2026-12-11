@@ -1,0 +1,716 @@
+//! What exists in a connection's extended-protocol session: the statements
+//! and portals the client may name, and which of them origin holds.
+//!
+//! A statement is an object of its own, not a name: a Parse proposes one,
+//! and it takes its name only once something has answered that Parse —
+//! origin with a ParseComplete, or the proxy from what it already knows. A
+//! Parse origin refuses or skips leaves the name as it was. Every change to
+//! the session goes through the methods here, each one a row of what
+//! PostgreSQL does on that event.
+
+use std::collections::HashMap;
+
+use ecow::EcoString;
+use smallvec::SmallVec;
+use tokio_util::bytes::Bytes;
+
+use crate::oid::TypeOid;
+use crate::pg::protocol::ByteString;
+use crate::pg::protocol::session::{ResultFormats, StatementType};
+use crate::query::write::StatementEffects;
+
+/// Names one statement for as long as anything refers to it. Never reused
+/// for another statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StatementId {
+    index: u32,
+    generation: u32,
+}
+
+/// Where a statement stands between the client, the proxy and origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StatementState {
+    /// Its Parse has arrived and nothing has answered it.
+    Received,
+    /// Its Parse is on the wire to origin, unanswered. Only what goes to
+    /// origin behind it may use the statement.
+    Proposed,
+    /// Accepted, and not on origin now: its Parse frame can be sent again.
+    Absent,
+    /// Origin holds it.
+    Present,
+}
+
+/// A prepared statement.
+#[derive(Debug)]
+pub(super) struct Statement {
+    /// The name its Parse gave it; empty for the unnamed statement.
+    pub(super) name: EcoString,
+    /// A refcounted view into the Parse frame.
+    pub(super) sql: ByteString,
+    /// Parameter type OIDs as resolved by origin's `ParameterDescription`,
+    /// falling back to the client-supplied OIDs until origin replies. Used
+    /// for query fingerprinting under cacheable execution.
+    pub(super) parameter_oids: Vec<TypeOid>,
+    /// Immutable snapshot of the client-supplied OIDs from `Parse`. Used in
+    /// the describe-cache key so populate and lookup hash identically.
+    pub(super) client_parameter_oids: Vec<TypeOid>,
+    pub(super) sql_type: StatementType,
+    /// Origin's ParameterDescription of the statement, once it has sent one.
+    pub(super) parameter_description: Option<Bytes>,
+    /// Origin's RowDescription. `None` when origin returned `NoData`; pair
+    /// with `describe_no_data` to distinguish "not yet captured" from
+    /// "captured, no result columns".
+    pub(super) row_description: Option<Bytes>,
+    /// Origin's Describe('S') response was `NoData`. See `row_description`.
+    pub(super) describe_no_data: bool,
+    /// The Parse frame, sent to origin again when the statement is needed
+    /// there and absent.
+    pub(super) parse_frame: Bytes,
+    /// What executing the statement does to the connection's tracked state
+    /// (write log, isolation, block boundary), captured at Parse time.
+    pub(super) effects: StatementEffects,
+    state: StatementState,
+    /// How many things keep the statement: its name, a Parse not yet
+    /// answered, each portal bound to it.
+    holds: u32,
+    /// A simple Query went to origin behind this statement's Parse: origin
+    /// drops the statement as soon as it has prepared it.
+    origin_dropped: bool,
+    /// That simple Query was the client's, so the client's unnamed statement
+    /// is gone as well.
+    client_dropped: bool,
+}
+
+impl Statement {
+    /// The statement a Parse proposes.
+    pub(super) fn new(
+        name: EcoString,
+        sql: ByteString,
+        parameter_oids: Vec<TypeOid>,
+        sql_type: StatementType,
+        effects: StatementEffects,
+        parse_frame: Bytes,
+    ) -> Self {
+        Self {
+            name,
+            sql,
+            client_parameter_oids: parameter_oids.clone(),
+            parameter_oids,
+            sql_type,
+            parameter_description: None,
+            row_description: None,
+            describe_no_data: false,
+            parse_frame,
+            effects,
+            state: StatementState::Received,
+            holds: 0,
+            origin_dropped: false,
+            client_dropped: false,
+        }
+    }
+
+    pub(super) fn state(&self) -> StatementState {
+        self.state
+    }
+}
+
+/// A portal: a statement bound to parameter values.
+#[derive(Debug)]
+pub(super) struct Portal {
+    pub(super) statement: StatementId,
+    pub(super) parameter_values: Vec<Option<Bytes>>,
+    /// 0 = text, 1 = binary.
+    pub(super) parameter_formats: Vec<i16>,
+    pub(super) result_formats: ResultFormats,
+}
+
+struct Slot {
+    generation: u32,
+    statement: Option<Statement>,
+}
+
+pub(super) struct Session {
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    /// What each name resolves to, for a frame behind every answered Parse.
+    names: HashMap<EcoString, StatementId>,
+    /// Statements whose Parse nothing has answered yet, oldest first.
+    unanswered: SmallVec<[StatementId; 2]>,
+    portals: HashMap<EcoString, Portal>,
+    /// The statement origin's unnamed slot holds. It may be one the client
+    /// no longer has.
+    origin_unnamed: Option<StatementId>,
+}
+
+impl Session {
+    pub(super) fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            names: HashMap::new(),
+            unanswered: SmallVec::new(),
+            portals: HashMap::new(),
+            origin_unnamed: None,
+        }
+    }
+
+    // --- Lookup ------------------------------------------------------------
+
+    pub(super) fn statement(&self, id: StatementId) -> Option<&Statement> {
+        let slot = self.slots.get(id.index as usize)?;
+        (slot.generation == id.generation)
+            .then_some(slot.statement.as_ref())
+            .flatten()
+    }
+
+    pub(super) fn statement_mut(&mut self, id: StatementId) -> Option<&mut Statement> {
+        let slot = self.slots.get_mut(id.index as usize)?;
+        (slot.generation == id.generation)
+            .then_some(slot.statement.as_mut())
+            .flatten()
+    }
+
+    /// The statement a frame arriving now means by `name`: the one its
+    /// latest unanswered Parse proposes, else the one the name is bound to.
+    pub(super) fn statement_resolve(&self, name: &str) -> Option<StatementId> {
+        self.unanswered
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.statement(*id).is_some_and(|stmt| stmt.name == name))
+            .or_else(|| self.statement_bound(name))
+    }
+
+    /// The statement `name` is bound to, whatever Parse is still unanswered.
+    pub(super) fn statement_bound(&self, name: &str) -> Option<StatementId> {
+        self.names.get(name).copied()
+    }
+
+    pub(super) fn portal(&self, name: &str) -> Option<&Portal> {
+        self.portals.get(name)
+    }
+
+    /// The portal called `name` and the statement it binds.
+    pub(super) fn portal_statement(&self, name: &str) -> Option<(&Portal, &Statement)> {
+        let portal = self.portals.get(name)?;
+        Some((portal, self.statement(portal.statement)?))
+    }
+
+    /// How many named statements the client holds.
+    pub(super) fn named_count(&self) -> usize {
+        self.names.keys().filter(|name| !name.is_empty()).count()
+    }
+
+    /// Whether origin still holds an unnamed statement while the client has
+    /// none: a Bind of the unnamed statement would reach it.
+    pub(super) fn origin_unnamed_stale(&self) -> bool {
+        self.origin_unnamed.is_some() && self.statement_bound("").is_none()
+    }
+
+    // --- Parse -------------------------------------------------------------
+
+    /// A Parse arrived: the statement it proposes.
+    pub(super) fn parse_receive(&mut self, mut statement: Statement) -> StatementId {
+        statement.state = StatementState::Received;
+        statement.holds = 1;
+        let id = match self.free.pop() {
+            Some(index) => {
+                let generation = match self.slots.get_mut(index as usize) {
+                    Some(slot) => {
+                        slot.statement = Some(statement);
+                        slot.generation
+                    }
+                    None => 0,
+                };
+                StatementId { index, generation }
+            }
+            None => {
+                let index = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+                self.slots.push(Slot {
+                    generation: 0,
+                    statement: Some(statement),
+                });
+                StatementId {
+                    index,
+                    generation: 0,
+                }
+            }
+        };
+        self.unanswered.push(id);
+        id
+    }
+
+    /// Whether origin is certain to accept the Parse of `id` as far as its
+    /// name goes: the unnamed statement always, a named one when neither a
+    /// statement nor another unanswered Parse has the name.
+    pub(super) fn parse_certain(&self, id: StatementId) -> bool {
+        let Some(statement) = self.statement(id) else {
+            return false;
+        };
+        if statement.name.is_empty() {
+            return true;
+        }
+        !self.names.contains_key(&statement.name)
+            && !self.unanswered.iter().any(|other| {
+                *other != id
+                    && self
+                        .statement(*other)
+                        .is_some_and(|stmt| stmt.name == statement.name)
+            })
+    }
+
+    /// The Parse of `id` was written to origin.
+    pub(super) fn parse_sent(&mut self, id: StatementId) {
+        if let Some(statement) = self.statement_mut(id)
+            && matches!(
+                statement.state,
+                StatementState::Received | StatementState::Absent
+            )
+        {
+            statement.state = StatementState::Proposed;
+        }
+    }
+
+    /// The proxy answered the Parse of `id` itself: the statement exists,
+    /// and origin has not seen it.
+    pub(super) fn parse_accepted_locally(&mut self, id: StatementId) {
+        self.parse_accept(id, false);
+    }
+
+    /// Origin answered the Parse of `id` with a ParseComplete.
+    pub(super) fn parse_answered(&mut self, id: StatementId) {
+        self.parse_accept(id, true);
+    }
+
+    fn parse_accept(&mut self, id: StatementId, origin: bool) {
+        let unanswered = self.unanswered_remove(id);
+        let Some(statement) = self.statement_mut(id) else {
+            return;
+        };
+        let origin_holds = origin && !statement.origin_dropped;
+        let client_dropped = statement.client_dropped;
+        statement.origin_dropped = false;
+        statement.client_dropped = false;
+        statement.state = if origin_holds {
+            StatementState::Present
+        } else {
+            StatementState::Absent
+        };
+        let name = statement.name.clone();
+        if origin && name.is_empty() {
+            self.origin_unnamed = origin_holds.then_some(id);
+        }
+        if !unanswered {
+            return;
+        }
+        if client_dropped {
+            self.statement_release(id);
+            return;
+        }
+        // The hold the unanswered Parse had becomes the name's.
+        let named = !name.is_empty();
+        match self.names.insert(name, id) {
+            Some(previous) => self.statement_release(previous),
+            None if named => crate::metrics::handles()
+                .conn
+                .prepared_statements
+                .increment(1.0),
+            None => {}
+        }
+    }
+
+    /// Origin refused the Parse of `id`. A refused unnamed Parse has
+    /// already dropped the unnamed statement before it; a refused named one
+    /// changes nothing.
+    pub(super) fn parse_refused(&mut self, id: StatementId) {
+        let unanswered = self.unanswered_remove(id);
+        let Some(statement) = self.statement_mut(id) else {
+            return;
+        };
+        let unnamed = statement.name.is_empty();
+        if unnamed {
+            self.origin_unnamed = None;
+        }
+        if !unanswered {
+            if let Some(statement) = self.statement_mut(id) {
+                statement.state = StatementState::Absent;
+            }
+            return;
+        }
+        if unnamed && let Some(previous) = self.names.remove("") {
+            self.statement_release(previous);
+        }
+        self.statement_release(id);
+    }
+
+    /// Origin skipped the Parse of `id` on its way to a Sync: nothing
+    /// changed there.
+    pub(super) fn parse_skipped(&mut self, id: StatementId) {
+        if self.unanswered_remove(id) {
+            self.statement_release(id);
+        } else if let Some(statement) = self.statement_mut(id)
+            && statement.state == StatementState::Proposed
+        {
+            statement.state = StatementState::Absent;
+        }
+    }
+
+    fn unanswered_remove(&mut self, id: StatementId) -> bool {
+        match self.unanswered.iter().position(|other| *other == id) {
+            Some(position) => {
+                self.unanswered.remove(position);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // --- Close, portals ----------------------------------------------------
+
+    /// The statement called `name` was closed: by origin (`origin`), or by
+    /// the proxy for a statement origin does not hold. Closing a name
+    /// nothing has is not an error.
+    pub(super) fn statement_close(&mut self, name: &str, origin: bool) {
+        if origin && name.is_empty() {
+            self.origin_unnamed = None;
+        }
+        if let Some(id) = self.names.remove(name) {
+            if !name.is_empty() {
+                crate::metrics::handles()
+                    .conn
+                    .prepared_statements
+                    .decrement(1.0);
+            }
+            self.statement_release(id);
+        }
+    }
+
+    /// A Bind made `portal` the portal called `name`. The portal keeps its
+    /// statement: a portal still runs after its statement is closed.
+    pub(super) fn portal_bind(&mut self, name: EcoString, portal: Portal) {
+        if let Some(statement) = self.statement_mut(portal.statement) {
+            statement.holds += 1;
+        }
+        if let Some(previous) = self.portals.insert(name, portal) {
+            self.statement_release(previous.statement);
+        }
+    }
+
+    pub(super) fn portal_close(&mut self, name: &str) {
+        if let Some(portal) = self.portals.remove(name) {
+            self.statement_release(portal.statement);
+        }
+    }
+
+    /// A Sync ended a group outside a transaction block, or a block ended:
+    /// every portal is gone.
+    pub(super) fn portals_clear(&mut self) {
+        if self.portals.is_empty() {
+            return;
+        }
+        let statements: SmallVec<[StatementId; 4]> = self
+            .portals
+            .drain()
+            .map(|(_, portal)| portal.statement)
+            .collect();
+        for statement in statements {
+            self.statement_release(statement);
+        }
+    }
+
+    // --- Simple queries ----------------------------------------------------
+
+    /// The client's simple Query was answered, by origin (`origin`) or from
+    /// the cache. Either way the client's unnamed statement and portal are
+    /// gone, even when the query is refused; origin's own unnamed statement
+    /// goes only if origin saw the query.
+    pub(super) fn simple_query(&mut self, origin: bool) {
+        if let Some(id) = self.names.remove("") {
+            self.statement_release(id);
+        }
+        self.portal_close("");
+        if origin {
+            self.origin_unnamed_drop(true);
+        }
+    }
+
+    /// A simple Query of the proxy's own (a probe) was written to origin:
+    /// origin's unnamed statement is gone, the client's is not.
+    pub(super) fn origin_simple_query(&mut self) {
+        self.origin_unnamed_drop(false);
+    }
+
+    fn origin_unnamed_drop(&mut self, client: bool) {
+        if let Some(id) = self.origin_unnamed.take()
+            && let Some(statement) = self.statement_mut(id)
+            && statement.state == StatementState::Present
+        {
+            statement.state = StatementState::Absent;
+        }
+        // An unnamed Parse still on the wire ahead of the query is prepared
+        // and then dropped.
+        let proposed: SmallVec<[StatementId; 2]> = self
+            .unanswered
+            .iter()
+            .copied()
+            .chain(self.statement_bound(""))
+            .collect();
+        for id in proposed {
+            if let Some(statement) = self.statement_mut(id)
+                && statement.name.is_empty()
+                && statement.state == StatementState::Proposed
+            {
+                statement.origin_dropped = true;
+                statement.client_dropped |= client;
+            }
+        }
+    }
+
+    // --- Storage -----------------------------------------------------------
+
+    fn statement_release(&mut self, id: StatementId) {
+        let Some(slot) = self.slots.get_mut(id.index as usize) else {
+            return;
+        };
+        if slot.generation != id.generation {
+            return;
+        }
+        let Some(statement) = slot.statement.as_mut() else {
+            return;
+        };
+        statement.holds = statement.holds.saturating_sub(1);
+        if statement.holds == 0 {
+            slot.statement = None;
+            slot.generation = slot.generation.wrapping_add(1);
+            self.free.push(id.index);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn statement(name: &str, sql: &'static str) -> Statement {
+        Statement::new(
+            name.into(),
+            ByteString::from_utf8(Bytes::from_static(sql.as_bytes())).expect("sql is utf-8"),
+            Vec::new(),
+            StatementType::NonSelect,
+            StatementEffects::default(),
+            Bytes::from_static(sql.as_bytes()),
+        )
+    }
+
+    fn sql(session: &Session, name: &str) -> Option<String> {
+        let id = session.statement_bound(name)?;
+        Some(session.statement(id)?.sql.to_string())
+    }
+
+    fn state(session: &Session, name: &str) -> Option<StatementState> {
+        let id = session.statement_bound(name)?;
+        Some(session.statement(id)?.state())
+    }
+
+    fn portal(statement: StatementId) -> Portal {
+        Portal {
+            statement,
+            parameter_values: Vec::new(),
+            parameter_formats: Vec::new(),
+            result_formats: ResultFormats::Implicit,
+        }
+    }
+
+    /// A statement prepared on origin under `name`.
+    fn prepared(session: &mut Session, name: &str, text: &'static str) -> StatementId {
+        let id = session.parse_receive(statement(name, text));
+        session.parse_sent(id);
+        session.parse_answered(id);
+        id
+    }
+
+    #[test]
+    fn test_named_parse_takes_its_name_when_origin_answers() {
+        let mut session = Session::new();
+        let id = session.parse_receive(statement("s1", "select 1"));
+        assert_eq!(session.statement_bound("s1"), None);
+        // A frame behind the Parse already means the proposed statement.
+        assert_eq!(session.statement_resolve("s1"), Some(id));
+        session.parse_sent(id);
+        assert_eq!(
+            session.statement(id).map(Statement::state),
+            Some(StatementState::Proposed)
+        );
+        session.parse_answered(id);
+        assert_eq!(state(&session, "s1"), Some(StatementState::Present));
+        assert_eq!(session.named_count(), 1);
+    }
+
+    #[test]
+    fn test_named_parse_refused_leaves_the_name_as_it_was() {
+        let mut session = Session::new();
+        prepared(&mut session, "s1", "select 1");
+        let again = session.parse_receive(statement("s1", "select 2"));
+        assert!(!session.parse_certain(again));
+        session.parse_sent(again);
+        session.parse_refused(again);
+        assert_eq!(sql(&session, "s1").as_deref(), Some("select 1"));
+        assert_eq!(session.statement(again).map(Statement::state), None);
+    }
+
+    #[test]
+    fn test_unnamed_parse_replaces_the_unnamed_statement() {
+        let mut session = Session::new();
+        let first = prepared(&mut session, "", "select 1");
+        let second = prepared(&mut session, "", "select 2");
+        assert_eq!(sql(&session, "").as_deref(), Some("select 2"));
+        assert!(session.statement(first).is_none());
+        assert_eq!(session.origin_unnamed, Some(second));
+        assert_eq!(session.named_count(), 0);
+    }
+
+    #[test]
+    fn test_unnamed_parse_refused_drops_the_previous_unnamed_statement() {
+        let mut session = Session::new();
+        prepared(&mut session, "", "select 1");
+        let refused = session.parse_receive(statement("", "select missing"));
+        session.parse_sent(refused);
+        session.parse_refused(refused);
+        assert_eq!(session.statement_bound(""), None);
+        assert_eq!(session.origin_unnamed, None);
+    }
+
+    #[test]
+    fn test_parse_skipped_changes_nothing() {
+        let mut session = Session::new();
+        let held = prepared(&mut session, "", "select 1");
+        let skipped = session.parse_receive(statement("", "select 2"));
+        session.parse_sent(skipped);
+        session.parse_skipped(skipped);
+        assert_eq!(sql(&session, "").as_deref(), Some("select 1"));
+        assert_eq!(session.origin_unnamed, Some(held));
+        assert_eq!(session.statement_resolve(""), Some(held));
+    }
+
+    #[test]
+    fn test_parse_answered_locally_is_absent_on_origin() {
+        let mut session = Session::new();
+        let earlier = prepared(&mut session, "", "select 1");
+        let local = session.parse_receive(statement("", "select 2"));
+        assert!(session.parse_certain(local));
+        session.parse_accepted_locally(local);
+        assert_eq!(state(&session, ""), Some(StatementState::Absent));
+        // Origin still holds the earlier one, which the client cannot reach.
+        assert_eq!(session.origin_unnamed, Some(earlier));
+        assert!(!session.origin_unnamed_stale());
+
+        // Sent again when needed there, it is origin's unnamed statement.
+        session.parse_sent(local);
+        assert_eq!(state(&session, ""), Some(StatementState::Proposed));
+        session.parse_answered(local);
+        assert_eq!(state(&session, ""), Some(StatementState::Present));
+        assert_eq!(session.origin_unnamed, Some(local));
+    }
+
+    #[test]
+    fn test_second_parse_of_a_name_in_flight_is_not_certain() {
+        let mut session = Session::new();
+        let first = session.parse_receive(statement("s1", "select 1"));
+        let second = session.parse_receive(statement("s1", "select 2"));
+        assert!(!session.parse_certain(first));
+        assert!(!session.parse_certain(second));
+        assert_eq!(session.statement_resolve("s1"), Some(second));
+    }
+
+    #[test]
+    fn test_close_removes_the_name_and_keeps_a_bound_portal_running() {
+        let mut session = Session::new();
+        let id = prepared(&mut session, "s1", "select 1");
+        session.portal_bind("p1".into(), portal(id));
+        session.statement_close("s1", true);
+        assert_eq!(session.statement_bound("s1"), None);
+        assert_eq!(session.named_count(), 0);
+        assert!(session.portal_statement("p1").is_some());
+
+        // Closing a name nothing has is not an error.
+        session.statement_close("s1", true);
+        session.portals_clear();
+        assert!(session.statement(id).is_none());
+    }
+
+    #[test]
+    fn test_simple_query_drops_the_unnamed_statement_and_portal() {
+        let mut session = Session::new();
+        let id = prepared(&mut session, "", "select 1");
+        let named = prepared(&mut session, "s1", "select 2");
+        session.portal_bind("".into(), portal(id));
+        session.portal_bind("p1".into(), portal(named));
+        session.simple_query(true);
+        assert_eq!(session.statement_bound(""), None);
+        assert!(session.portal("").is_none());
+        assert!(session.portal("p1").is_some());
+        assert_eq!(session.origin_unnamed, None);
+        assert_eq!(state(&session, "s1"), Some(StatementState::Present));
+    }
+
+    /// A simple Query answered from the cache never reaches origin, which
+    /// keeps an unnamed statement the client no longer has.
+    #[test]
+    fn test_simple_query_from_the_cache_leaves_origin_unnamed_stale() {
+        let mut session = Session::new();
+        prepared(&mut session, "", "select 1");
+        session.simple_query(false);
+        assert_eq!(session.statement_bound(""), None);
+        assert!(session.origin_unnamed_stale());
+        session.origin_simple_query();
+        assert!(!session.origin_unnamed_stale());
+    }
+
+    #[test]
+    fn test_probe_leaves_the_unnamed_statement_absent_on_origin() {
+        let mut session = Session::new();
+        prepared(&mut session, "", "select 1");
+        session.origin_simple_query();
+        assert_eq!(state(&session, ""), Some(StatementState::Absent));
+        assert_eq!(session.origin_unnamed, None);
+    }
+
+    /// A probe written behind an unnamed Parse still on the wire: origin
+    /// prepares the statement, then the probe drops it.
+    #[test]
+    fn test_probe_behind_an_unnamed_parse_in_flight() {
+        let mut session = Session::new();
+        let id = session.parse_receive(statement("", "select 1"));
+        session.parse_sent(id);
+        session.origin_simple_query();
+        session.parse_answered(id);
+        assert_eq!(state(&session, ""), Some(StatementState::Absent));
+        assert_eq!(session.origin_unnamed, None);
+    }
+
+    /// The client's own simple Query behind its unnamed Parse: the statement
+    /// is gone for the client too.
+    #[test]
+    fn test_simple_query_behind_an_unnamed_parse_in_flight() {
+        let mut session = Session::new();
+        let id = session.parse_receive(statement("", "select 1"));
+        session.parse_sent(id);
+        session.simple_query(true);
+        session.parse_answered(id);
+        assert_eq!(session.statement_bound(""), None);
+        assert!(session.statement(id).is_none());
+        assert_eq!(session.origin_unnamed, None);
+    }
+
+    #[test]
+    fn test_statement_id_is_not_reused() {
+        let mut session = Session::new();
+        let first = prepared(&mut session, "s1", "select 1");
+        session.statement_close("s1", true);
+        let second = prepared(&mut session, "s1", "select 2");
+        assert_ne!(first, second);
+        assert!(session.statement(first).is_none());
+        assert_eq!(sql(&session, "s1").as_deref(), Some("select 2"));
+    }
+}

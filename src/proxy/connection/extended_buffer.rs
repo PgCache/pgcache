@@ -8,6 +8,7 @@ use ecow::EcoString;
 use smallvec::SmallVec;
 use tokio_util::bytes::{Bytes, BytesMut};
 
+use super::session::StatementId;
 use crate::cache::messages::{DescribeReply, MessageSlices, PipelineContext, PipelineDescribe};
 use crate::cache::query::DigestedQuery;
 use crate::cache::{CacheMessage, QueryParameters};
@@ -30,7 +31,7 @@ pub(super) fn buffer_effects(buffer: &ExtendedBuffer) -> SmallVec<[StatementEffe
 
 /// A cacheable-query snapshot captured at Execute time. Taken eagerly (not at
 /// Sync) because a multi-execute batch typically reuses the unnamed portal /
-/// statement, so `self.portals` / `prepared_statements` reflect only the *last*
+/// statement, so the session's portals and statements reflect only the *last*
 /// Bind/Parse by Sync time. Snapshotting per entry keeps each execute's own
 /// parameters and query.
 pub(super) struct CacheCandidate {
@@ -39,26 +40,16 @@ pub(super) struct CacheCandidate {
     pub(super) result_formats: ResultFormats,
     /// The segment's Describe, and what a hit answers it from.
     pub(super) describe: DescribeReply,
-    /// Target statement name (for the lazy-Parse-on-forward decision).
-    pub(super) statement_name: EcoString,
-    /// Whether origin already knows the statement (no lazy Parse needed).
-    pub(super) origin_prepared: bool,
-}
-
-impl CacheCandidate {
-    /// Whether forwarding a Bind-without-Parse execute against this candidate
-    /// requires prepending a lazy Parse (origin doesn't know the named
-    /// statement). Combine with the entry's `has_parse` at the call site.
-    pub(super) fn lazy_parse_needed(&self) -> bool {
-        !self.origin_prepared && !self.statement_name.is_empty()
-    }
+    /// The statement the portal binds.
+    pub(super) statement: StatementId,
 }
 
 /// A Describe('S') whose reply origin owes.
 pub(super) struct AwaitedDescribe {
-    pub(super) statement_name: EcoString,
-    /// The described statement's Parse frame. A later Parse under the same
-    /// name is a different frame, so the reply is not stored on it.
+    /// The statement the Describe meant when it arrived, if it named one.
+    pub(super) statement: Option<StatementId>,
+    /// That statement's Parse frame, which keys its description once the
+    /// statement itself may be gone.
     pub(super) parse_bytes: Option<Bytes>,
     /// Whether the reply belongs in the describe cache.
     pub(super) cacheable: bool,
@@ -69,25 +60,21 @@ pub(super) struct AwaitedDescribe {
 
 /// What a completed origin reply changes in the connection.
 pub(super) enum ReplyEffect {
-    /// Origin holds the statement of this name.
-    StatementPrepared(EcoString),
+    /// Origin prepared the statement.
+    Prepared(StatementId),
     /// Origin described a statement.
-    StatementDescribed(AwaitedDescribe),
-}
-
-impl ReplyEffect {
-    /// Whether this is origin preparing the statement called `statement_name`.
-    pub(super) fn prepares(&self, statement_name: &str) -> bool {
-        matches!(self, ReplyEffect::StatementPrepared(name) if name == statement_name)
-    }
+    Described(AwaitedDescribe),
+    /// Origin closed the statement of this name.
+    Closed(EcoString),
 }
 
 /// What the Parses and statement Describes of frames about to be forwarded
 /// change once origin answers them, in wire order.
 #[derive(Default)]
 pub(super) struct AwaitedReplies {
-    /// Statement name per forwarded Parse; each ParseComplete takes the front.
-    pub(super) parses: VecDeque<EcoString>,
+    /// The statement each forwarded Parse proposes; each ParseComplete takes
+    /// the front.
+    pub(super) parses: VecDeque<StatementId>,
     /// One per forwarded Describe('S'); the reply's RowDescription or NoData
     /// takes the front.
     pub(super) describes: VecDeque<AwaitedDescribe>,
@@ -121,22 +108,15 @@ impl OriginFrames {
         write
     }
 
-    /// A Parse of `statement_name` the proxy sends on its own account: its
+    /// The Parse of `statement`, sent on the proxy's own account: its
     /// ParseComplete is swallowed.
-    pub(super) fn proxy_parse(&mut self, statement_name: EcoString, parse: Bytes) {
+    pub(super) fn proxy_parse(&mut self, statement: StatementId, parse: Bytes) {
         self.expected.push(Expected {
             reply: Reply::ParseComplete,
             audience: Audience::Proxy,
-            effect: Some(ReplyEffect::StatementPrepared(statement_name)),
+            effect: Some(ReplyEffect::Prepared(statement)),
         });
         self.bytes.push(parse);
-    }
-
-    /// What the replies to the frames so far change.
-    pub(super) fn effects(&self) -> impl Iterator<Item = &ReplyEffect> {
-        self.expected
-            .iter()
-            .filter_map(|reply| reply.effect.as_ref())
     }
 
     /// Whole client frames. A truncated frame ends the scan.
@@ -156,10 +136,7 @@ impl OriginFrames {
             let (reply, effect) = match tag {
                 b'P' => (
                     Reply::ParseComplete,
-                    self.awaited
-                        .parses
-                        .pop_front()
-                        .map(ReplyEffect::StatementPrepared),
+                    self.awaited.parses.pop_front().map(ReplyEffect::Prepared),
                 ),
                 b'B' => (Reply::BindComplete, None),
                 b'D' if body.first() == Some(&b'S') => (
@@ -167,11 +144,11 @@ impl OriginFrames {
                     self.awaited
                         .describes
                         .pop_front()
-                        .map(ReplyEffect::StatementDescribed),
+                        .map(ReplyEffect::Described),
                 ),
                 b'D' => (Reply::PortalDescription, None),
                 b'E' => (Reply::ExecuteResult, None),
-                b'C' => (Reply::CloseComplete, None),
+                b'C' => (Reply::CloseComplete, close_effect(body)),
                 b'S' => {
                     self.end = FramesEnd::Sync;
                     continue;
@@ -188,6 +165,17 @@ impl OriginFrames {
     }
 }
 
+/// What the Close in `body` changes once origin answers it: a statement
+/// Close removes a name.
+fn close_effect(body: &[u8]) -> Option<ReplyEffect> {
+    let (b'S', name) = body.split_first()? else {
+        return None;
+    };
+    let name = name.split(|byte| *byte == 0).next()?;
+    let name = std::str::from_utf8(name).ok()?;
+    Some(ReplyEffect::Closed(name.into()))
+}
+
 #[derive(Default)]
 pub(super) struct Segment {
     /// Raw bytes of the segment's messages, one refcounted slice per message in
@@ -202,9 +190,10 @@ pub(super) struct Segment {
     pub(super) has_bind: bool,
     /// Whether/what Describe was buffered in this segment.
     pub(super) describe: PipelineDescribe,
-    /// Statement name of each Parse in this segment, in order. One per Parse —
-    /// a dirty segment has several. Becomes the awaited ParseCompletes on forward.
-    pub(super) parse_statement_names: SmallVec<[EcoString; 1]>,
+    /// The statement each Parse in this segment proposes, in order. One per
+    /// Parse — a dirty segment has several. Becomes the awaited
+    /// ParseCompletes on forward.
+    pub(super) parses: SmallVec<[StatementId; 1]>,
     /// Each Describe('S') in this segment, in order.
     pub(super) describes: SmallVec<[AwaitedDescribe; 1]>,
     /// True once the segment holds more than one of any Parse/Bind/Describe —
@@ -215,20 +204,16 @@ pub(super) struct Segment {
 }
 
 impl Segment {
-    /// The statement a Parse-only (or Parse + Describe('S')) segment targets,
-    /// when its shape allows a synthesized response: exactly one Parse, no
-    /// Bind (no portal exists), no portal Describe, and a named statement —
-    /// origin's unnamed slot is one-shot per Sync.
-    pub(super) fn synth_parse_target(&self) -> Option<&str> {
+    /// The statement a Parse-only (or Parse + Describe('S')) segment
+    /// proposes, when its shape allows a synthesized response: exactly one
+    /// Parse, no Bind (no portal exists), no portal Describe.
+    pub(super) fn synth_parse_target(&self) -> Option<StatementId> {
         let one_parse = self.has_parse && !self.dirty;
         let no_portal = !self.has_bind && self.describe != PipelineDescribe::Portal;
         if !(one_parse && no_portal) {
             return None;
         }
-        self.parse_statement_names
-            .first()
-            .map(EcoString::as_str)
-            .filter(|name| !name.is_empty())
+        self.parses.first().copied()
     }
 }
 
@@ -259,18 +244,6 @@ pub(super) struct ExecuteEntry {
     pub(super) effects: StatementEffects,
 }
 
-impl ExecuteEntry {
-    /// Whether forwarding this entry to origin requires prepending a lazy Parse
-    /// (Bind-without-Parse against a named statement origin doesn't yet know).
-    pub(super) fn needs_lazy_parse(&self) -> bool {
-        !self.prep.has_parse
-            && self
-                .candidate
-                .as_ref()
-                .is_some_and(CacheCandidate::lazy_parse_needed)
-    }
-}
-
 /// Buffered extended protocol messages, accumulated until Sync/Flush.
 /// All decision-making (cache vs. forward) is deferred to Sync/Flush time.
 #[derive(Default)]
@@ -279,6 +252,12 @@ pub(super) struct ExtendedBuffer {
     pub(super) entries: SmallVec<[ExecuteEntry; 1]>,
     /// Messages accumulated since the last Execute (or batch start).
     pub(super) pending: Segment,
+    /// Statements the frames use and do not parse themselves. Origin must
+    /// hold each when the frames reach it.
+    pub(super) needs: SmallVec<[StatementId; 2]>,
+    /// A frame uses the unnamed statement while the client has none: origin
+    /// must have none either when the frames reach it.
+    pub(super) unnamed_missing: bool,
 }
 
 impl ExtendedBuffer {
@@ -315,9 +294,7 @@ impl ExtendedBuffer {
             .map(|e| &mut e.prep)
             .chain(std::iter::once(&mut self.pending));
         for segment in segments {
-            awaited
-                .parses
-                .extend(segment.parse_statement_names.drain(..));
+            awaited.parses.extend(segment.parses.drain(..));
             awaited.describes.extend(segment.describes.drain(..));
         }
         awaited
@@ -334,9 +311,11 @@ impl ExtendedBuffer {
         out
     }
 
-    /// Whether any Parse was buffered across the whole window.
-    pub(super) fn any_has_parse(&self) -> bool {
-        self.segments().any(|s| s.has_parse)
+    /// Note that the frames use `statement` without parsing it.
+    pub(super) fn need_add(&mut self, statement: StatementId) {
+        if !self.needs.contains(&statement) {
+            self.needs.push(statement);
+        }
     }
 }
 
@@ -346,16 +325,14 @@ impl ExtendedBuffer {
 pub(super) struct ExtendedPending {
     /// The Parse of the cache slot in flight, awaited from origin if the slot
     /// falls back to a forward.
-    pub(super) slot_parse_statement: Option<EcoString>,
+    pub(super) slot_parse_statement: Option<StatementId>,
 
     /// The Describe('S') of the cache slot in flight, likewise.
     pub(super) slot_describe: Option<AwaitedDescribe>,
 
-    /// Statement name to lazily Parse on the next origin forward. Set at Sync
-    /// time for Bind-without-Parse batches against statements origin doesn't
-    /// know; consumed by the forward paths in `handle_cache_reply`. Cleared on
-    /// every Sync so stale state from a prior cache hit doesn't leak.
-    pub(super) pending_lazy_parse: Option<EcoString>,
+    /// The statement the cache slot in flight binds without parsing it: if
+    /// the slot falls back to a forward, origin must hold it first.
+    pub(super) pending_lazy_parse: Option<StatementId>,
 
     /// Buffered extended protocol messages accumulated until Sync/Flush.
     /// Decision-making deferred to Sync time.
@@ -377,8 +354,8 @@ pub(super) struct ExtendedPending {
     /// `Query` already triggers its own `ReadyForQuery`.
     pub(super) dispatch_is_extended: bool,
 
-    /// Count of `Close(statement)` messages handled locally (statement never
-    /// `origin_prepared`, so the origin never knew it) whose `CloseComplete` is
+    /// Count of `Close(statement)` messages handled locally (statement absent
+    /// on origin, so origin has nothing to close) whose `CloseComplete` is
     /// still owed to the client. Synthesized — and the counter reset — at the
     /// next Sync (or before any origin forward, to preserve response order).
     /// PGC-234: avoids forwarding useless Close+Sync round-trips to origin for
@@ -393,8 +370,9 @@ pub(super) struct ExtendedPending {
 pub(super) struct DispatchContext {
     pub(super) msg: CacheMessage,
     pub(super) pipeline: PipelineContext,
-    pub(super) lazy_parse: Option<EcoString>,
-    pub(super) parse_statement: Option<EcoString>,
+    /// The statement the entry binds without parsing it.
+    pub(super) lazy_parse: Option<StatementId>,
+    pub(super) parse_statement: Option<StatementId>,
     pub(super) describe: Option<AwaitedDescribe>,
 }
 
@@ -403,8 +381,7 @@ impl DispatchContext {
     /// `is_last` carries the single trailing `ReadyForQuery` for the batch.
     pub(super) fn build(entry: ExecuteEntry, candidate: CacheCandidate, is_last: bool) -> Self {
         let prep = entry.prep;
-        let lazy_parse = (!prep.has_parse && candidate.lazy_parse_needed())
-            .then(|| candidate.statement_name.clone());
+        let lazy_parse = (!prep.has_parse).then_some(candidate.statement);
         let pipeline = PipelineContext {
             buffered_bytes: prep.bytes,
             describe: candidate.describe,
@@ -424,7 +401,7 @@ impl DispatchContext {
             lazy_parse,
             // A cacheable (non-dirty) entry has at most one Parse / Describe('S').
             parse_statement: if prep.has_parse {
-                prep.parse_statement_names.into_iter().next()
+                prep.parses.into_iter().next()
             } else {
                 None
             },
