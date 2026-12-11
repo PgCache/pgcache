@@ -100,7 +100,8 @@ impl Values {
                     | Sql::IdsFrom
                     | Sql::Arithmetic
                     | Sql::Touch
-                    | Sql::Invalid => self.id(*slot).to_string(),
+                    | Sql::Invalid
+                    | Sql::Commit => self.id(*slot).to_string(),
                 };
                 query_message_build(&sql.text().replace("$1", &literal))
             }
@@ -503,7 +504,8 @@ impl Harness {
                     | Sql::IdsFrom
                     | Sql::Arithmetic
                     | Sql::Touch
-                    | Sql::Invalid => Parameter::IntText(0),
+                    | Sql::Invalid
+                    | Sql::Commit => Parameter::IntText(0),
                 };
                 let messages = [
                     Message::Parse {

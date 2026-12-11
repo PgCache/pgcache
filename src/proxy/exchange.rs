@@ -122,6 +122,9 @@ pub(super) enum FramesEnd {
     Open,
     /// A Sync: the run is answered by its `ReadyForQuery`.
     Sync,
+    /// A Sync the proxy added to frames the client ended with a Flush: its
+    /// `ReadyForQuery` is swallowed, and the client's group goes on.
+    ProxySync,
 }
 
 /// An origin message, as far as routing needs to tell it apart.
@@ -175,6 +178,9 @@ pub(super) struct Routed<S, F> {
     pub(super) refused: Option<F>,
     /// Slots that receive nothing after this message.
     pub(super) finished: SmallVec<[S; 1]>,
+    /// This `ErrorResponse` failed a group whose Sync the client has not
+    /// sent yet: origin answers nothing more of the group.
+    pub(super) group_failed: bool,
 }
 
 impl<S, F> Routed<S, F> {
@@ -184,6 +190,7 @@ impl<S, F> Routed<S, F> {
             effect: None,
             refused: None,
             finished: SmallVec::new(),
+            group_failed: false,
         }
     }
 }
@@ -256,9 +263,41 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
         !self.group_open
     }
 
+    /// Whether a Sync of the proxy's own awaits its `ReadyForQuery`.
+    pub(super) fn proxy_sync_pending(&self) -> bool {
+        self.exchanges.iter().any(|exchange| {
+            matches!(
+                exchange,
+                Exchange::Frames {
+                    end: FramesEnd::ProxySync,
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Whether a reply bound for the client is still on its way.
+    pub(super) fn client_replies_pending(&self) -> bool {
+        self.exchanges
+            .iter()
+            .any(|exchange| !matches!(exchange, Exchange::Probe { .. }))
+    }
+
+    /// Whether something on the wire may begin or end a transaction block: a
+    /// simple Query, or an Execute. Until its reply has arrived the
+    /// transaction status the proxy knows may be behind.
+    pub(super) fn status_may_move(&self) -> bool {
+        self.exchanges.iter().any(|exchange| match exchange {
+            Exchange::Stream { .. } => true,
+            Exchange::Frames { expected, .. } => expected
+                .iter()
+                .any(|reply| matches!(reply.reply, Reply::ExecuteResult)),
+            Exchange::Probe { .. } => false,
+        })
+    }
+
     /// Whether nothing on the wire awaits a reply.
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.exchanges.is_empty()
     }
 
@@ -291,7 +330,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     slot,
                 });
             }
-            FramesEnd::Sync => {
+            FramesEnd::Sync | FramesEnd::ProxySync => {
                 self.group_open = false;
                 // A skipping origin answers the Sync alone.
                 let answered = if self.skipping {
@@ -442,8 +481,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                         Audience::Proxy => Destination::Proxy,
                     },
                     effect: reply.effect.take(),
-                    refused: None,
-                    finished: SmallVec::new(),
+                    ..Routed::to(Destination::Proxy)
                 };
                 let done = *end == FramesEnd::Open && *answered == expected.len();
                 (routed, done.then_some(slot))
@@ -493,7 +531,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
     /// and the end of every reply origin owed up to the next Sync.
     fn error_route(&mut self) -> Routed<S, F> {
         self.copy_in = false;
-        let (slot, open, refused) = match self.exchanges.front_mut() {
+        let (slot, end, refused) = match self.exchanges.front_mut() {
             Some(Exchange::Frames {
                 expected,
                 answered,
@@ -505,7 +543,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     .and_then(|reply| reply.effect.take());
                 effects_skip(&mut self.skipped, expected, *answered);
                 *answered = expected.len();
-                (*slot, *end == FramesEnd::Open, refused)
+                (*slot, *end, refused)
             }
             Some(Exchange::Stream { slot }) => return Routed::to(Destination::Client(*slot)),
             Some(Exchange::Probe { .. }) => return Routed::to(Destination::Probe),
@@ -513,10 +551,15 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
         };
         let mut routed = Routed::to(Destination::Client(slot));
         routed.refused = refused;
-        if open {
-            self.exchanges.pop_front();
-            routed.finished.push(slot);
-            self.skipped_void(&mut routed.finished);
+        match end {
+            FramesEnd::Open => {
+                self.exchanges.pop_front();
+                routed.finished.push(slot);
+                self.skipped_void(&mut routed.finished);
+                routed.group_failed = self.skipping;
+            }
+            FramesEnd::ProxySync => routed.group_failed = true,
+            FramesEnd::Sync => {}
         }
         routed
     }
@@ -529,7 +572,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                 Some(Exchange::Frames {
                     expected,
                     answered,
-                    end: FramesEnd::Sync,
+                    end: FramesEnd::Sync | FramesEnd::ProxySync,
                     ..
                 }) => {
                     effects_skip(&mut self.skipped, expected, *answered);
@@ -576,11 +619,13 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                 }) => {
                     // Whatever is still unanswered here, origin skipped.
                     effects_skip(&mut self.skipped, expected, *answered);
-                    let (slot, synced) = (*slot, *end == FramesEnd::Sync);
+                    let (slot, end) = (*slot, *end);
                     self.exchanges.pop_front();
                     finished.push(slot);
-                    if synced {
-                        break Destination::Client(slot);
+                    match end {
+                        FramesEnd::Sync => break Destination::Client(slot),
+                        FramesEnd::ProxySync => break Destination::Proxy,
+                        FramesEnd::Open => {}
                     }
                 }
                 Some(Exchange::Stream { slot }) => {
@@ -594,10 +639,8 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
             }
         };
         Routed {
-            to,
-            effect: None,
-            refused: None,
             finished,
+            ..Routed::to(to)
         }
     }
 }
@@ -1061,5 +1104,94 @@ mod tests {
         ] {
             assert_eq!(q.reply_route(message).to, Destination::Unowned);
         }
+    }
+
+    #[test]
+    fn test_status_may_move_only_behind_a_query_or_an_execute() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![
+                expected(Reply::ParseComplete),
+                expected(Reply::CloseComplete)
+            ],
+            FramesEnd::Sync,
+            1,
+        ));
+        assert!(q.client_replies_pending());
+        assert!(!q.status_may_move());
+
+        assert!(q.frames_push(
+            smallvec![
+                expected(Reply::BindComplete),
+                expected(Reply::ExecuteResult)
+            ],
+            FramesEnd::Sync,
+            2,
+        ));
+        assert!(q.status_may_move());
+
+        let mut q = TestQueue::new();
+        assert!(q.stream_push(1));
+        assert!(q.status_may_move());
+    }
+
+    #[test]
+    fn test_proxy_sync_keeps_its_ready_for_query() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![effect(Reply::ParseComplete, Audience::Client, "prepared")],
+            FramesEnd::ProxySync,
+            1,
+        ));
+        assert!(q.at_rest());
+        assert!(q.proxy_sync_pending());
+
+        let parse = q.reply_route(OriginMessage::ParseComplete);
+        assert_eq!(client(&parse), Some(1));
+        assert!(parse.finished.is_empty());
+        let ready = q.reply_route(OriginMessage::ReadyForQuery);
+        assert_eq!(ready.to, Destination::Proxy);
+        assert_eq!(ready.finished.as_slice(), &[1]);
+        assert!(!q.proxy_sync_pending());
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn test_error_under_a_proxy_sync_fails_the_client_group() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![
+                effect(Reply::ParseComplete, Audience::Client, "prepared"),
+                expected(Reply::StatementDescription),
+            ],
+            FramesEnd::ProxySync,
+            1,
+        ));
+        let error = q.reply_route(OriginMessage::Error);
+        assert_eq!(client(&error), Some(1));
+        assert_eq!(error.refused, Some("prepared"));
+        assert!(error.group_failed);
+        assert_eq!(
+            q.reply_route(OriginMessage::ReadyForQuery).to,
+            Destination::Proxy
+        );
+        assert!(q.at_rest());
+    }
+
+    #[test]
+    fn test_error_fails_the_client_group_only_while_its_sync_is_unsent() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(smallvec![expected(Reply::BindComplete)], FramesEnd::Open, 1,));
+        assert!(q.reply_route(OriginMessage::Error).group_failed);
+
+        // With the group's Sync already on the wire, the next group is whole.
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(smallvec![expected(Reply::BindComplete)], FramesEnd::Open, 1,));
+        assert!(q.frames_push(
+            smallvec![expected(Reply::ExecuteResult)],
+            FramesEnd::Sync,
+            2
+        ));
+        assert!(!q.reply_route(OriginMessage::Error).group_failed);
     }
 }

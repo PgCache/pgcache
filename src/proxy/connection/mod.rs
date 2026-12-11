@@ -21,12 +21,14 @@ mod describe_synth;
 mod extended;
 mod extended_buffer;
 mod origin;
+mod plan;
 mod probe;
 mod relay;
 mod rls;
 mod session;
 mod telemetry;
 mod transaction_isolation;
+mod unit;
 mod write_log;
 
 use super::origin_stream::{OriginReadHalf, OriginWriteHalf, origin_connect};

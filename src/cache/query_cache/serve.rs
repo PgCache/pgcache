@@ -17,7 +17,6 @@ use crate::cache::write_queue::WriteQueue;
 use crate::cache::{CacheError, CacheResult};
 use crate::pg::protocol::backend::TransactionStatus;
 use crate::pg::protocol::encode::{BIND_COMPLETE_MSG, PARSE_COMPLETE_MSG};
-use crate::pg::protocol::session::ResultFormats;
 use crate::query::Fingerprint;
 
 /// A pre-checked plan to serve a request from an in-process memo snapshot: the
@@ -225,10 +224,10 @@ impl CacheDispatch {
     ) -> CacheResult<()> {
         // Origin refuses a Bind whose per-column codes are not one per result
         // column. So would the cache database, at the cost of its connection.
-        if let ResultFormats::PerColumn(codes) = &msg.result_formats
+        if let Some(format_count) = msg.result_formats.column_count()
             && bound
                 .output_count(bound.tree().root())
-                .is_some_and(|column_count| column_count != codes.len())
+                .is_some_and(|column_count| column_count != format_count)
         {
             debug!("result format count is not the column count; forwarding {fingerprint}");
             msg.forward()?;

@@ -119,6 +119,11 @@ impl Statement {
 #[derive(Debug)]
 pub(super) struct Portal {
     pub(super) statement: StatementId,
+    /// The Bind frame, sent to origin when the portal is needed there and
+    /// only the proxy has it.
+    pub(super) bind_frame: Bytes,
+    /// The cache ran the portal to its end and origin never saw its Bind.
+    pub(super) local_only: bool,
     pub(super) parameter_values: Vec<Option<Bytes>>,
     /// 0 = text, 1 = binary.
     pub(super) parameter_formats: Vec<i16>,
@@ -141,6 +146,8 @@ pub(super) struct Session {
     /// The statement origin's unnamed slot holds. It may be one the client
     /// no longer has.
     origin_unnamed: Option<StatementId>,
+    /// Names whose Close is on the wire to origin, unanswered.
+    closing: SmallVec<[EcoString; 1]>,
 }
 
 impl Session {
@@ -152,6 +159,7 @@ impl Session {
             unanswered: SmallVec::new(),
             portals: HashMap::new(),
             origin_unnamed: None,
+            closing: SmallVec::new(),
         }
     }
 
@@ -206,6 +214,21 @@ impl Session {
     /// none: a Bind of the unnamed statement would reach it.
     pub(super) fn origin_unnamed_stale(&self) -> bool {
         self.origin_unnamed.is_some() && self.statement_bound("").is_none()
+    }
+
+    /// Whether origin has yet to answer a Parse or a statement Close the
+    /// client sent: what some name means is not settled.
+    pub(super) fn names_in_flight(&self) -> bool {
+        !self.unanswered.is_empty() || !self.closing.is_empty()
+    }
+
+    /// Whether origin has yet to answer a Parse or a Close of `name`.
+    pub(super) fn name_in_flight(&self, name: &str) -> bool {
+        self.closing.iter().any(|closing| closing == name)
+            || self
+                .unanswered
+                .iter()
+                .any(|id| self.statement(*id).is_some_and(|stmt| stmt.name == name))
     }
 
     // --- Parse -------------------------------------------------------------
@@ -368,12 +391,31 @@ impl Session {
 
     // --- Close, portals ----------------------------------------------------
 
+    /// A Close of the statement called `name` was written to origin.
+    pub(super) fn close_sent(&mut self, name: &EcoString) {
+        self.closing.push(name.clone());
+    }
+
+    /// Origin skipped a Close of `name` on its way to a Sync.
+    pub(super) fn close_skipped(&mut self, name: &str) {
+        self.closing_remove(name);
+    }
+
+    fn closing_remove(&mut self, name: &str) {
+        if let Some(position) = self.closing.iter().position(|closing| closing == name) {
+            self.closing.remove(position);
+        }
+    }
+
     /// The statement called `name` was closed: by origin (`origin`), or by
     /// the proxy for a statement origin does not hold. Closing a name
     /// nothing has is not an error.
     pub(super) fn statement_close(&mut self, name: &str, origin: bool) {
-        if origin && name.is_empty() {
-            self.origin_unnamed = None;
+        if origin {
+            self.closing_remove(name);
+            if name.is_empty() {
+                self.origin_unnamed = None;
+            }
         }
         if let Some(id) = self.names.remove(name) {
             if !name.is_empty() {
@@ -394,6 +436,20 @@ impl Session {
         }
         if let Some(previous) = self.portals.insert(name, portal) {
             self.statement_release(previous.statement);
+        }
+    }
+
+    /// The cache answered the Execute of the portal called `name`.
+    pub(super) fn portal_served_locally(&mut self, name: &str) {
+        if let Some(portal) = self.portals.get_mut(name) {
+            portal.local_only = true;
+        }
+    }
+
+    /// The portal called `name` was brought onto origin.
+    pub(super) fn portal_sent(&mut self, name: &str) {
+        if let Some(portal) = self.portals.get_mut(name) {
+            portal.local_only = false;
         }
     }
 
@@ -516,6 +572,8 @@ mod tests {
     fn portal(statement: StatementId) -> Portal {
         Portal {
             statement,
+            bind_frame: Bytes::new(),
+            local_only: false,
             parameter_values: Vec::new(),
             parameter_formats: Vec::new(),
             result_formats: ResultFormats::Implicit,
@@ -637,6 +695,29 @@ mod tests {
         session.statement_close("s1", true);
         session.portals_clear();
         assert!(session.statement(id).is_none());
+    }
+
+    #[test]
+    fn test_name_is_in_flight_until_origin_answers() {
+        let mut session = Session::new();
+        let id = session.parse_receive(statement("s1", "select 1"));
+        session.parse_sent(id);
+        assert!(session.name_in_flight("s1"));
+        assert!(!session.name_in_flight("s2"));
+        session.parse_answered(id);
+        assert!(!session.names_in_flight());
+
+        session.close_sent(&"s1".into());
+        assert!(session.name_in_flight("s1"));
+        session.statement_close("s1", true);
+        assert!(!session.names_in_flight());
+
+        // A Close origin skipped leaves the statement, and nothing pending.
+        let id = prepared(&mut session, "s2", "select 2");
+        session.close_sent(&"s2".into());
+        session.close_skipped("s2");
+        assert!(!session.names_in_flight());
+        assert_eq!(session.statement_bound("s2"), Some(id));
     }
 
     #[test]

@@ -50,10 +50,12 @@ pub(crate) enum Sql {
     Touch,
     /// A statement origin refuses to parse.
     Invalid,
+    /// The end of a block, for a client that commits through Parse and Bind.
+    Commit,
 }
 
 impl Sql {
-    pub(crate) const ALL: [Sql; 7] = [
+    pub(crate) const ALL: [Sql; 8] = [
         Sql::NameById,
         Sql::QuantityById,
         Sql::IdByName,
@@ -61,6 +63,7 @@ impl Sql {
         Sql::Arithmetic,
         Sql::Touch,
         Sql::Invalid,
+        Sql::Commit,
     ];
 
     pub(crate) fn text(self) -> &'static str {
@@ -72,6 +75,7 @@ impl Sql {
             Sql::Arithmetic => "select $1::int4 + 1",
             Sql::Touch => "update items set quantity = quantity where id = $1",
             Sql::Invalid => "select missing from items where id = $1",
+            Sql::Commit => "commit",
         }
     }
 
@@ -84,6 +88,7 @@ impl Sql {
             Sql::Arithmetic => "U1",
             Sql::Touch => "W1",
             Sql::Invalid => "X1",
+            Sql::Commit => "T1",
         }
     }
 
@@ -96,7 +101,8 @@ impl Sql {
             | Sql::IdsFrom
             | Sql::Arithmetic
             | Sql::Touch
-            | Sql::Invalid => 23,
+            | Sql::Invalid
+            | Sql::Commit => 23,
         }
     }
 
@@ -108,7 +114,8 @@ impl Sql {
             | Sql::IdsFrom
             | Sql::Arithmetic
             | Sql::Touch
-            | Sql::Invalid => 1,
+            | Sql::Invalid
+            | Sql::Commit => 1,
         }
     }
 

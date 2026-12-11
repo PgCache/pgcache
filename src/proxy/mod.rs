@@ -91,6 +91,10 @@ pub(crate) enum ProxyMode {
     /// Drain origin and flush egress without reading the client (no read-ahead),
     /// until the cache slot reaches the head and can be dispatched.
     OriginDrain,
+    /// What the client sends next depends on an answer origin has not given
+    /// yet. Drain origin and flush egress without reading the client until
+    /// it has.
+    OriginSettle,
 }
 
 /// Proxy health status.

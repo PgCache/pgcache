@@ -1,6 +1,6 @@
 use ecow::EcoString;
 use rootcause::Report;
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use tokio_util::bytes::{Buf, Bytes};
 
 use super::session::ResultFormats;
 use super::{ByteString, ProtocolError, ProtocolResult};
@@ -45,13 +45,6 @@ pub(crate) struct ParsedBindMessage {
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedExecuteMessage {
     pub portal_name: EcoString,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "cache hits ignore partial-fetch Execute (PGC-467)"
-        )
-    )]
     pub max_rows: i32,
 }
 
@@ -201,7 +194,7 @@ pub(crate) fn parse_parse_message(data: &Bytes) -> ProtocolResult<ParsedParseMes
 /// Int16 - number of result column format codes
 /// For each format code:
 ///     Int16 - format code (0=text, 1=binary)
-pub(crate) fn parse_bind_message(data: &BytesMut) -> ProtocolResult<ParsedBindMessage> {
+pub(crate) fn parse_bind_message(data: &[u8]) -> ProtocolResult<ParsedBindMessage> {
     let mut buf = message_body(data, "Bind message too short")?;
 
     let portal_name = read_cstring(&mut buf)?.into();
@@ -285,7 +278,7 @@ fn result_formats_read(buf: &mut &[u8]) -> ProtocolResult<ResultFormats> {
 /// Int32 - message length
 /// String - portal name (empty string for unnamed)
 /// Int32 - maximum number of rows to return (0 = unlimited)
-pub(crate) fn parse_execute_message(data: &BytesMut) -> ProtocolResult<ParsedExecuteMessage> {
+pub(crate) fn parse_execute_message(data: &[u8]) -> ProtocolResult<ParsedExecuteMessage> {
     let mut buf = message_body(data, "Execute message too short")?;
     let portal_name = read_cstring(&mut buf)?.into();
     let max_rows = read_i32(&mut buf, "missing max_rows")?;
@@ -311,7 +304,7 @@ fn target_message_parse(data: &[u8], too_short: &'static str) -> ProtocolResult<
 /// Int32 - message length
 /// Byte1 - 'S' for statement, 'P' for portal
 /// String - name of statement or portal
-pub(crate) fn parse_describe_message(data: &BytesMut) -> ProtocolResult<ParsedDescribeMessage> {
+pub(crate) fn parse_describe_message(data: &[u8]) -> ProtocolResult<ParsedDescribeMessage> {
     let (describe_type, name) = target_message_parse(data, "Describe message too short")?;
     Ok(ParsedDescribeMessage {
         describe_type,
@@ -326,7 +319,7 @@ pub(crate) fn parse_describe_message(data: &BytesMut) -> ProtocolResult<ParsedDe
 /// Int32 - message length
 /// Byte1 - 'S' for statement, 'P' for portal
 /// String - name of statement or portal
-pub(crate) fn parse_close_message(data: &BytesMut) -> ProtocolResult<ParsedCloseMessage> {
+pub(crate) fn parse_close_message(data: &[u8]) -> ProtocolResult<ParsedCloseMessage> {
     let (close_type, name) = target_message_parse(data, "Close message too short")?;
     Ok(ParsedCloseMessage { close_type, name })
 }
@@ -355,6 +348,8 @@ pub(crate) fn parse_parameter_description(
 
 #[cfg(test)]
 mod tests {
+
+    use tokio_util::bytes::BytesMut;
 
     use super::*;
     use crate::cache::query::CacheableQuery;
@@ -452,9 +447,9 @@ mod tests {
         let cases: [(&[i16], ResultFormats); 6] = [
             (&[], ResultFormats::Implicit),
             (&[0], ResultFormats::Implicit),
-            (&[0, 0, 0], ResultFormats::Implicit),
+            (&[0, 0, 0], ResultFormats::Repeated { code: 0, count: 3 }),
             (&[1], ResultFormats::Uniform(1)),
-            (&[1, 1], ResultFormats::Uniform(1)),
+            (&[1, 1], ResultFormats::Repeated { code: 1, count: 2 }),
             (&[1, 0, 1], ResultFormats::PerColumn([1, 0, 1].into())),
         ];
         for (codes, expected) in cases {

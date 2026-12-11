@@ -9,59 +9,14 @@ use tokio_util::bytes::Bytes;
 
 use super::ConnectionState;
 use super::extended_buffer::{
-    AwaitedReplies, DispatchContext, ExecuteEntry, ExtendedBuffer, OriginFrames,
+    AwaitedReplies, DispatchContext, ExecuteEntry, OriginFrames, SYNC_MESSAGE,
 };
-use super::session::StatementState;
 use crate::cache::messages::slices_concat;
-use crate::proxy::{ProxyMode, ProxyStatus};
-
-/// Wire bytes of a bare `Sync` message (`'S'` + length 4). Synthesized to close
-/// origin's implicit transaction when a multi-execute cache batch falls back to
-/// forwarding (the client's own `Sync` isn't replayed per entry).
-const SYNC_MESSAGE: [u8; 5] = [b'S', 0, 0, 0, 4];
+use crate::proxy::ProxyMode;
 
 impl ConnectionState {
-    /// Whether every Execute in the batch is an independently cacheable read, so
-    /// the whole batch can be served as a sequence of cache slots. Requires a
-    /// clean `[P?] B [D?] E` shape per entry, no trailing prep, global cache
-    /// gating, and nothing origin might answer differently: see
-    /// [`Self::cache_entry_certain`].
-    pub(super) fn cache_batch_eligible(&self, buffer: &ExtendedBuffer) -> bool {
-        !buffer.entries.is_empty()
-            && buffer.pending.bytes.is_empty()
-            && self.cache_dispatch_possible()
-            && self.proxy_status == ProxyStatus::Normal
-            && buffer
-                .entries
-                .iter()
-                .all(|entry| self.cache_entry_certain(entry))
-    }
-
-    /// Whether the proxy can answer `entry` for origin: a cacheable read of
-    /// a portal the entry binds itself (origin runs a portal once), over a
-    /// statement whose Parse is not on the wire unanswered, with any Parse
-    /// of its own one origin would accept.
-    fn cache_entry_certain(&self, entry: &ExecuteEntry) -> bool {
-        let Some(candidate) = &entry.candidate else {
-            return false;
-        };
-        let settled = self
-            .session
-            .statement(candidate.statement)
-            .is_some_and(|stmt| stmt.state() != StatementState::Proposed);
-        !entry.prep.dirty
-            && entry.prep.has_bind
-            && settled
-            && entry
-                .prep
-                .parses
-                .iter()
-                .all(|statement| self.session.parse_certain(*statement))
-    }
-
     /// Build a dispatch context per entry, queue them, and begin the first slot.
-    /// Caller guarantees [`Self::cache_batch_eligible`] (every entry has a
-    /// candidate and the list is non-empty).
+    /// The plan sends only units whose every entry has a candidate.
     pub(super) fn cache_batch_dispatch(&mut self, entries: SmallVec<[ExecuteEntry; 1]>) {
         // Common case: a single Parse/Bind/Describe/Execute. Begin it directly
         // without allocating a batch queue (the trailing-most slots empty).
@@ -101,6 +56,7 @@ impl ConnectionState {
         self.extended.pipeline_context = Some(ctx.pipeline);
         self.extended.slot_parse_statement = ctx.parse_statement;
         self.extended.slot_describe = ctx.describe;
+        self.extended.slot_portal = ctx.portal;
         self.extended.pending_lazy_parse = ctx.lazy_parse;
         self.egress.cache_push(ctx.msg);
     }

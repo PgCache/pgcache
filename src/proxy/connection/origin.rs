@@ -3,7 +3,7 @@
 //! for, and every origin message is routed by that account (see
 //! `proxy::exchange`).
 
-use tokio_util::bytes::Bytes;
+use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use tracing::trace;
 
 use super::ConnectionState;
@@ -14,7 +14,7 @@ use crate::pg::protocol::backend::{
     AUTHENTICATION_SASL, PgBackendMessage, PgBackendMessageType, authentication_type,
 };
 use crate::proxy::egress::SlotId;
-use crate::proxy::exchange::{Destination, FramesEnd, OriginMessage, ProbeKind};
+use crate::proxy::exchange::{Destination, FramesEnd, OriginMessage, ProbeKind, Reply};
 
 /// An empty simple Query.
 const EMPTY_QUERY_MESSAGE: [u8; 6] = [b'Q', 0, 0, 0, 5, 0];
@@ -52,6 +52,52 @@ fn origin_message_kind(message_type: PgBackendMessageType) -> OriginMessage {
     }
 }
 
+/// The name the proxy prepares a statement under at origin to bind a portal
+/// the cache served. The statement's own name may mean something else by
+/// then, or nothing.
+const PORTAL_STATEMENT_NAME: &str = "_pgcache_portal";
+
+/// An Execute of the portal called `name`, with no row limit.
+fn execute_frame_build(name: &str) -> Bytes {
+    let mut frame = BytesMut::with_capacity(name.len() + 10);
+    frame.put_u8(b'E');
+    frame.put_u32(u32::try_from(name.len() + 9).unwrap_or(u32::MAX));
+    frame.put_slice(name.as_bytes());
+    frame.put_u8(0);
+    frame.put_u32(0);
+    frame.freeze()
+}
+
+/// A Close of the statement called `name`.
+fn statement_close_frame_build(name: &str) -> Bytes {
+    let mut frame = BytesMut::with_capacity(name.len() + 7);
+    frame.put_u8(b'C');
+    frame.put_u32(u32::try_from(name.len() + 6).unwrap_or(u32::MAX));
+    frame.put_u8(b'S');
+    frame.put_slice(name.as_bytes());
+    frame.put_u8(0);
+    frame.freeze()
+}
+
+/// `frame` with the name after its first `skip` names replaced by `name`: a
+/// Parse's statement (`skip` 0), a Bind's statement (`skip` 1).
+fn frame_name_replace(frame: &[u8], skip: usize, name: &str) -> Option<Bytes> {
+    let (tag, body) = (*frame.first()?, frame.get(5..)?);
+    let mut start = 0;
+    for _ in 0..skip {
+        start += body.get(start..)?.iter().position(|byte| *byte == 0)? + 1;
+    }
+    let end = start + body.get(start..)?.iter().position(|byte| *byte == 0)?;
+    let length = body.len() - (end - start) + name.len() + 4;
+    let mut renamed = BytesMut::with_capacity(length + 1);
+    renamed.put_u8(tag);
+    renamed.put_u32(u32::try_from(length).ok()?);
+    renamed.put_slice(body.get(..start)?);
+    renamed.put_slice(name.as_bytes());
+    renamed.put_slice(body.get(end..)?);
+    Some(renamed.freeze())
+}
+
 impl ConnectionState {
     /// Write a request origin answers with everything up to its
     /// `ReadyForQuery` (a simple Query, a function call, the startup
@@ -83,8 +129,10 @@ impl ConnectionState {
             ..
         } = frames;
         for reply in &expected {
-            if let Some(ReplyEffect::Prepared(statement)) = &reply.effect {
-                self.session.parse_sent(*statement);
+            match &reply.effect {
+                Some(ReplyEffect::Prepared(statement)) => self.session.parse_sent(*statement),
+                Some(ReplyEffect::Closed(name)) => self.session.close_sent(name),
+                Some(ReplyEffect::Described(_)) | None => {}
             }
         }
         let unanswered = expected.is_empty() && end == FramesEnd::Open;
@@ -117,7 +165,8 @@ impl ConnectionState {
         for effect in self.exchanges.skipped_take() {
             match effect {
                 ReplyEffect::Prepared(statement) => self.session.parse_skipped(statement),
-                ReplyEffect::Described(_) | ReplyEffect::Closed(_) => {}
+                ReplyEffect::Closed(name) => self.session.close_skipped(&name),
+                ReplyEffect::Described(_) => {}
             }
         }
     }
@@ -144,6 +193,33 @@ impl ConnectionState {
             .increment(1);
     }
 
+    /// Bring the portal called `name` onto origin ahead of client frames that
+    /// use it, when the cache ran it and origin never saw its Bind: bind it
+    /// there and run it to its end, as it stands for the client.
+    pub(super) fn origin_portal_ensure(&mut self, frames: &mut OriginFrames, name: &str) {
+        let Some((portal, statement)) = self
+            .session
+            .portal_statement(name)
+            .filter(|(portal, _)| portal.local_only)
+        else {
+            return;
+        };
+        let (Some(parse), Some(bind)) = (
+            frame_name_replace(&statement.parse_frame, 0, PORTAL_STATEMENT_NAME),
+            frame_name_replace(&portal.bind_frame, 1, PORTAL_STATEMENT_NAME),
+        ) else {
+            return;
+        };
+        // A Bind that failed on an earlier connection use leaves the name.
+        let close = statement_close_frame_build(PORTAL_STATEMENT_NAME);
+        frames.proxy_frame(Reply::CloseComplete, close.clone());
+        frames.proxy_frame(Reply::ParseComplete, parse);
+        frames.proxy_frame(Reply::BindComplete, bind);
+        frames.proxy_frame(Reply::ExecuteResult, execute_frame_build(name));
+        frames.proxy_frame(Reply::CloseComplete, close);
+        self.session.portal_sent(name);
+    }
+
     /// Handle a message from the origin database (backend): apply what it
     /// completes, and hand it to whoever asked for it.
     pub(super) fn handle_origin_message(&mut self, mut msg: PgBackendMessage) {
@@ -167,10 +243,15 @@ impl ConnectionState {
             }
             None => {}
         }
-        if let Some(ReplyEffect::Prepared(statement)) = routed.refused {
-            self.session.parse_refused(statement);
+        match routed.refused {
+            Some(ReplyEffect::Prepared(statement)) => self.session.parse_refused(statement),
+            Some(ReplyEffect::Closed(name)) => self.session.close_skipped(&name),
+            Some(ReplyEffect::Described(_)) | None => {}
         }
         self.skipped_effects_apply();
+        if routed.group_failed {
+            self.extended.group_failed = true;
+        }
 
         let client_ready = match routed.to {
             Destination::Probe => {
@@ -179,6 +260,11 @@ impl ConnectionState {
             }
             Destination::Proxy => {
                 trace!("net: origin reply swallowed {:?}", msg.message_type);
+                // The ReadyForQuery of the proxy's own Sync still says where
+                // the transaction stands.
+                if msg.message_type == PgBackendMessageType::ReadyForQuery {
+                    self.ready_for_query_handle(&msg.data);
+                }
                 false
             }
             Destination::Client(slot) => self.origin_message_relay(slot, &mut msg),
@@ -224,5 +310,29 @@ impl ConnectionState {
         self.egress
             .origin_append(slot, std::mem::take(&mut msg.data).freeze());
         msg.message_type == PgBackendMessageType::ReadyForQuery
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_frame_name_replace_renames_a_statement() {
+        let parse = b"P\x00\x00\x00\x12s1\x00select 1\x00\x00\x00";
+        let renamed = frame_name_replace(parse, 0, "other").expect("rename the Parse");
+        assert_eq!(
+            &renamed[..],
+            b"P\x00\x00\x00\x15other\x00select 1\x00\x00\x00"
+        );
+
+        let bind = b"B\x00\x00\x00\x0ep1\x00\x00\x00\x00\x00\x00\x00\x00";
+        let renamed = frame_name_replace(bind, 1, "other").expect("rename the Bind");
+        assert_eq!(
+            &renamed[..],
+            b"B\x00\x00\x00\x13p1\x00other\x00\x00\x00\x00\x00\x00\x00"
+        );
+
+        assert!(frame_name_replace(b"B\x00\x00\x00\x06p1", 1, "other").is_none());
     }
 }

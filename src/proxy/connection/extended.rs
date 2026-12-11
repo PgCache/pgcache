@@ -9,8 +9,8 @@ use super::extended_buffer::{
     AwaitedDescribe, CacheCandidate, ExecuteEntry, ExecuteSnapshot, ExtendedBuffer, OriginFrames,
     buffer_effects,
 };
-use super::session::StatementId;
-use super::session::{Portal, Statement, StatementState};
+use super::plan::ForwardEnd;
+use super::session::{Portal, Statement, StatementId, StatementState};
 use crate::cache::QueryParameters;
 use crate::cache::messages::{DescribeReply, PipelineDescribe, StatementDescription};
 use crate::pg::protocol::backend::TransactionStatus;
@@ -19,7 +19,6 @@ use crate::pg::protocol::extended::{
     ParsedBindMessage, ParsedCloseMessage, parse_bind_message, parse_close_message,
     parse_describe_message, parse_execute_message, parse_parse_message,
 };
-use crate::pg::protocol::frontend::PgFrontendMessage;
 use crate::pg::protocol::session::StatementType;
 use crate::proxy::query::{Action, ForwardReason, analyze};
 use crate::query::ast::LiteralValue;
@@ -133,6 +132,9 @@ impl ConnectionState {
             for statement in std::mem::take(&mut buffer.needs) {
                 self.origin_statement_ensure(&mut frames, statement);
             }
+            for portal in std::mem::take(&mut buffer.portal_needs) {
+                self.origin_portal_ensure(&mut frames, &portal);
+            }
             frames.client_frames(buffer.bytes_concat().freeze());
             self.origin_frames_write(frames, None);
         }
@@ -140,17 +142,18 @@ impl ConnectionState {
 
     /// Forward a frame the proxy could not read, behind whatever is
     /// buffered ahead of it: origin is the one to refuse it.
-    fn unreadable_frame_forward(&mut self, frame: Bytes) {
+    pub(super) fn unreadable_frame_forward(&mut self, frame: Bytes) {
+        self.deferred_close_completes_flush();
         self.extended_buffer_flush_to_origin();
         self.origin_frames_write(OriginFrames::client(frame), None);
     }
 
-    /// Forward an extended buffer to origin, appending the trailing message bytes (Sync or Flush).
-    /// Records metrics for any Execute in the buffer.
+    /// Forward the unit's frames to origin, ended as `end` says. Records
+    /// metrics for any Execute among them.
     pub(super) fn extended_buffer_forward_to_origin(
         &mut self,
         mut buffer: ExtendedBuffer,
-        trailing_bytes: &[u8],
+        end: ForwardEnd<'_>,
     ) {
         if let Some(first) = buffer.entries.first() {
             self.forward_metrics_record(first);
@@ -166,9 +169,17 @@ impl ConnectionState {
         for statement in std::mem::take(&mut buffer.needs) {
             self.origin_statement_ensure(&mut frames, statement);
         }
+        for portal in std::mem::take(&mut buffer.portal_needs) {
+            self.origin_portal_ensure(&mut frames, &portal);
+        }
         let mut bytes = buffer.bytes_concat();
-        bytes.extend_from_slice(trailing_bytes);
+        if let ForwardEnd::Client(terminator) = end {
+            bytes.extend_from_slice(terminator);
+        }
         frames.client_frames(bytes.freeze());
+        if matches!(end, ForwardEnd::ProxySync) {
+            frames.proxy_sync();
+        }
         self.telemetry.origin_forward(None);
         self.origin_frames_write(frames, None);
     }
@@ -198,11 +209,9 @@ impl ConnectionState {
         self.session.portal_statement(portal_name)
     }
 
-    /// Handle Parse message — analyze cacheability, store statement, buffer bytes.
-    pub(super) fn handle_parse_message(&mut self, msg: PgFrontendMessage) {
-        // Freeze the codec's zero-copy slice up front so the parsed SQL can be
-        // a refcounted view into the frame instead of a fresh String.
-        let data = msg.data.freeze();
+    /// A Parse: analyze cacheability, propose the statement, buffer bytes.
+    /// The parsed SQL is a refcounted view into the frame.
+    pub(super) fn parse_frame_handle(&mut self, data: Bytes) {
         let Ok(parsed) = parse_parse_message(&data) else {
             self.unreadable_frame_forward(data);
             return;
@@ -274,16 +283,32 @@ impl ConnectionState {
         StatementAnalysis { sql_type, effects }
     }
 
-    /// Handle Bind message — store portal, buffer bytes.
-    pub(super) fn handle_bind_message(&mut self, msg: PgFrontendMessage) {
-        if let Ok(parsed) = parse_bind_message(&msg.data) {
+    /// A Bind: bind the portal, buffer bytes.
+    pub(super) fn bind_frame_handle(&mut self, data: Bytes) {
+        if let Ok(parsed) = parse_bind_message(&data) {
             let unnamed = parsed.statement_name.is_empty();
             let statement = self.session.statement_resolve(&parsed.statement_name);
-            self.portal_bind(parsed, statement);
+            let portal_name = parsed.portal_name.clone();
+            // Origin refuses a Bind of a named portal that exists. One the
+            // cache served is brought there first and stays as it is.
+            let taken = self
+                .session
+                .portal(&portal_name)
+                .filter(|_| !portal_name.is_empty())
+                .map(|portal| portal.local_only);
+            let portal_taken = taken.is_some();
+            if taken != Some(true) {
+                self.portal_bind(parsed, statement, data.clone());
+            }
             let needed = statement.and_then(|statement| self.statement_needed(statement));
 
             let buffer = self.extended.buffer_get_or_create();
             buffer.unnamed_missing |= unnamed && statement.is_none();
+            if portal_taken {
+                buffer.forward_only = true;
+                buffer.portal_use(&portal_name);
+            }
+            buffer.pending.bind_portal = Some(portal_name);
             if let Some(needed) = needed {
                 buffer.need_add(needed);
             }
@@ -292,15 +317,20 @@ impl ConnectionState {
                 seg.dirty = true;
             }
             seg.has_bind = true;
-            seg.bytes.push(msg.data.freeze());
+            seg.bytes.push(data);
             trace!("net: Bind buffered");
             return;
         }
-        self.unreadable_frame_forward(msg.data.freeze());
+        self.unreadable_frame_forward(data);
     }
 
     /// Bind the portal a Bind names to `statement`, the statement it means.
-    fn portal_bind(&mut self, parsed: ParsedBindMessage, statement: Option<StatementId>) {
+    fn portal_bind(
+        &mut self,
+        parsed: ParsedBindMessage,
+        statement: Option<StatementId>,
+        bind_frame: Bytes,
+    ) {
         let Some(statement) = statement else {
             // Origin refuses the Bind; whatever the name was bound to is not
             // what a later Execute runs.
@@ -311,6 +341,8 @@ impl ConnectionState {
             parsed.portal_name,
             Portal {
                 statement,
+                bind_frame,
+                local_only: false,
                 parameter_values: parsed.parameter_values,
                 parameter_formats: parsed.parameter_formats,
                 result_formats: parsed.result_formats,
@@ -327,15 +359,14 @@ impl ConnectionState {
         (!received).then_some(statement)
     }
 
-    /// Handle Execute message — record metrics, parse portal name, buffer bytes.
-    /// Decision-making deferred to Sync.
-    pub(super) fn handle_execute_message(&mut self, msg: PgFrontendMessage) {
-        let m = crate::metrics::handles();
-        m.query.total.increment(1);
-        m.conn.extended_queries.increment(1);
-        self.telemetry.query_receive();
-
-        let portal_name = parse_execute_message(&msg.data).ok().map(|p| p.portal_name);
+    /// An Execute: seal the frames since the last one into an entry, with
+    /// what serving or forwarding it needs.
+    pub(super) fn execute_frame_handle(&mut self, data: Bytes) {
+        let parsed = parse_execute_message(&data).ok();
+        // Origin stops a row-limited Execute part way and keeps the portal
+        // open; the cache serves whole results only.
+        let whole = parsed.as_ref().is_some_and(|parsed| parsed.max_rows == 0);
+        let portal_name = parsed.map(|parsed| parsed.portal_name);
 
         // Snapshot the cache candidate now, while the portal/statement still
         // reflect this execute's Bind/Parse (a later execute may rebind the
@@ -346,14 +377,19 @@ impl ConnectionState {
             .buffer
             .as_ref()
             .map_or(PipelineDescribe::None, |b| b.pending.describe);
+        let candidate = whole
+            .then(|| self.execute_cache_candidate(portal_name.as_deref(), describe))
+            .flatten();
         let snapshot = ExecuteSnapshot {
-            candidate: self.execute_cache_candidate(portal_name.as_deref(), describe),
+            candidate,
             effects: self.execute_effects(portal_name.as_deref()),
             portal_name,
         };
-        self.extended
-            .buffer_get_or_create()
-            .pending_seal(msg.data.freeze(), snapshot);
+        let buffer = self.extended.buffer_get_or_create();
+        if let Some(portal_name) = &snapshot.portal_name {
+            buffer.portal_use(portal_name);
+        }
+        buffer.pending_seal(data, snapshot);
         trace!("net: Execute buffered");
     }
 
@@ -452,8 +488,8 @@ impl ConnectionState {
     }
 
     /// Handle Describe message — buffer bytes and track describe metadata.
-    pub(super) fn handle_describe_message(&mut self, msg: PgFrontendMessage) {
-        if let Ok(parsed) = parse_describe_message(&msg.data) {
+    pub(super) fn describe_frame_handle(&mut self, data: Bytes) {
+        if let Ok(parsed) = parse_describe_message(&data) {
             let statement = (parsed.describe_type == b'S')
                 .then(|| self.session.statement_resolve(&parsed.name))
                 .flatten();
@@ -471,6 +507,10 @@ impl ConnectionState {
                 parsed.describe_type == b'S' && parsed.name.is_empty() && statement.is_none();
             let buffer = self.extended.buffer_get_or_create();
             buffer.unnamed_missing |= unnamed_missing;
+            if parsed.describe_type == b'P' {
+                buffer.portal_described = true;
+                buffer.portal_use(&parsed.name);
+            }
             if let Some(needed) = needed {
                 buffer.need_add(needed);
             }
@@ -492,11 +532,11 @@ impl ConnectionState {
                 _ => {}
             }
 
-            seg.bytes.push(msg.data.freeze());
+            seg.bytes.push(data);
             trace!("net: Describe buffered");
             return;
         }
-        self.unreadable_frame_forward(msg.data.freeze());
+        self.unreadable_frame_forward(data);
     }
 
     /// Emit any deferred `CloseComplete`s (PGC-234: locally-handled Closes of
@@ -520,11 +560,11 @@ impl ConnectionState {
         n
     }
 
-    /// Handle Close message. A `Close(statement)` for a statement that was served
-    /// from cache and never prepared on the origin is handled locally — see
-    /// [`Self::close_locally_handled`]. Everything else forwards as before.
-    pub(super) fn handle_close_message(&mut self, msg: PgFrontendMessage) {
-        let parsed = parse_close_message(&msg.data).ok();
+    /// A Close. One of a statement origin does not hold is answered locally
+    /// — see [`Self::close_locally_handled`]. Any other is origin's to
+    /// answer, and takes the rest of the unit there with it.
+    pub(super) fn close_frame_handle(&mut self, data: Bytes) {
+        let parsed = parse_close_message(&data).ok();
         if let Some(parsed) = &parsed
             && self.close_locally_handled(parsed)
         {
@@ -533,24 +573,24 @@ impl ConnectionState {
             crate::metrics::handles().conn.close_local.increment(1);
             return;
         }
-        self.deferred_close_completes_flush();
-        self.extended_buffer_flush_to_origin();
         // A statement goes when origin answers the Close.
         if let Some(parsed) = &parsed
             && parsed.close_type == b'P'
         {
             self.session.portal_close(&parsed.name);
         }
-        self.origin_frames_write(OriginFrames::client(msg.data.freeze()), None);
+        let buffer = self.extended.buffer_get_or_create();
+        buffer.forward_only = true;
+        buffer.pending.bytes.push(data);
     }
 
     /// Whether a Close can be answered locally (PGC-234): a statement
     /// origin does not hold, with no Parse of its name on the way there —
     /// forwarding the Close (and its paired Sync) would be a useless
     /// round-trip, so the
-    /// `CloseComplete` is deferred to the next Sync. Not mid-batch (`buffer`
-    /// present), and not while origin holds part of this group, so deferred
-    /// completions can't reorder ahead of it.
+    /// `CloseComplete` is deferred to the unit's end. Only ahead of every
+    /// other frame of the unit (`buffer` absent), and not while origin holds
+    /// part of this group, so deferred completions can't reorder ahead of it.
     fn close_locally_handled(&self, parsed: &ParsedCloseMessage) -> bool {
         let group_local = self.extended.buffer.is_none() && self.exchanges.at_rest();
         if parsed.close_type != b'S' || !group_local {
@@ -562,65 +602,5 @@ impl ConnectionState {
             && bound
                 .and_then(|statement| self.session.statement(statement))
                 .is_some_and(|stmt| stmt.state() == StatementState::Absent)
-    }
-
-    /// Handle Sync message — all cache vs. forward decision-making happens here.
-    ///
-    /// If every Execute in the batch is an independently cacheable read, each is
-    /// dispatched as its own cache slot (in order). Otherwise the batch is
-    /// synthesized (Parse-only) or forwarded whole to origin.
-    pub(super) fn handle_sync_message(&mut self, msg: PgFrontendMessage) {
-        // Emit any deferred CloseCompletes (locally-handled Closes) as an ordered
-        // synth slot before this Sync's responses (PGC-234).
-        let local_closes = self.deferred_close_completes_flush();
-        let origin_group_open = !self.exchanges.at_rest();
-
-        let Some(buffer) = self.extended.buffer_take() else {
-            // Bare Sync. If this group only handled Closes locally (nothing was
-            // forwarded to origin), the origin has no pending work to ack —
-            // synthesize the ReadyForQuery instead of a useless round-trip.
-            if local_closes > 0 && !origin_group_open {
-                trace!("net: bare Sync → synth ReadyForQuery (local closes only)");
-                self.egress.synth_push(Bytes::from_static(
-                    self.transaction_status.ready_for_query_message(),
-                ));
-            } else {
-                trace!("net: proxy→origin Sync (no buffer)");
-                self.origin_frames_write(OriginFrames::client(msg.data.freeze()), None);
-            }
-            return;
-        };
-
-        // Origin holds whatever this group already sent it (a flushed Parse's
-        // transaction and locks, a Close's reply) until a Sync reaches it, so
-        // the rest of the group goes to origin too.
-        if origin_group_open {
-            self.extended_buffer_forward_to_origin(buffer, &msg.data);
-            trace!("net: Sync → origin (group already forwarded)");
-        } else if self.cache_batch_eligible(&buffer) {
-            let entries = buffer.entries;
-            trace!("net: Sync → cache batch ({} executes)", entries.len());
-            self.cache_batch_dispatch(entries);
-        } else if self.try_synthesize_parse_describe_response(&buffer) {
-            trace!("net: Sync → synthesized ParseComplete+Describe response");
-        } else {
-            self.extended_buffer_forward_to_origin(buffer, &msg.data);
-            trace!("net: Sync → origin (forwarded buffer)");
-        }
-    }
-
-    /// Handle Flush message — forward buffer to origin, no cache attempt.
-    /// Handles JDBC pattern: Parse/Bind/Describe/Flush then Execute/Sync.
-    pub(super) fn handle_flush_message(&mut self, msg: PgFrontendMessage) {
-        // Anything reaching origin must come after any deferred CloseCompletes
-        // (PGC-234).
-        self.deferred_close_completes_flush();
-        let Some(buffer) = self.extended.buffer_take() else {
-            self.origin_write_buf.push_back(msg.data.freeze());
-            return;
-        };
-
-        self.extended_buffer_forward_to_origin(buffer, &msg.data);
-        trace!("net: Flush → origin (forwarded buffer)");
     }
 }

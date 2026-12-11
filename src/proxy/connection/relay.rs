@@ -23,6 +23,7 @@ use tracing::{debug, error, instrument, trace, warn};
 
 use super::extended_buffer::OriginFrames;
 use super::session::Session;
+use super::unit::UnitEnd;
 use super::{
     ConnectionState, DESCRIBE_CACHE_CAPACITY, ExtendedPending, IsolationState, OriginReadHalf,
     OriginWriteHalf, QueryTelemetry, RawDecision, RawForwardCause, RawForwardReason,
@@ -166,6 +167,26 @@ async fn handle_connection(
                 {
                     debug!("read error [{}]", err);
                     break;
+                }
+            }
+            ProxyMode::OriginSettle => {
+                if state.settle_pending() {
+                    if let Err(err) = state
+                        .connection_select_drain(
+                            &mut origin_framed_read,
+                            &mut origin_write,
+                            &mut socket,
+                        )
+                        .await
+                    {
+                        debug!("read error [{}]", err);
+                        break;
+                    }
+                    continue;
+                }
+                state.proxy_mode = ProxyMode::Read;
+                if let Some(end) = state.extended.held.take() {
+                    state.unit_end(end).await;
                 }
             }
             ProxyMode::OriginDrain => {
@@ -706,27 +727,17 @@ impl ConnectionState {
         trace!("net: client→proxy {:?}", msg.message_type);
 
         match msg.message_type {
-            PgFrontendMessageType::Query => self.simple_query_handle(msg).await,
-            PgFrontendMessageType::Parse => {
-                self.handle_parse_message(msg);
-            }
-            PgFrontendMessageType::Bind => {
-                self.handle_bind_message(msg);
-            }
-            PgFrontendMessageType::Execute => {
-                self.handle_execute_message(msg);
-            }
-            PgFrontendMessageType::Describe => {
-                self.handle_describe_message(msg);
-            }
-            PgFrontendMessageType::Close => {
-                self.handle_close_message(msg);
-            }
+            PgFrontendMessageType::Query => self.unit_end(UnitEnd::Query(msg)).await,
+            PgFrontendMessageType::Parse
+            | PgFrontendMessageType::Bind
+            | PgFrontendMessageType::Execute
+            | PgFrontendMessageType::Describe
+            | PgFrontendMessageType::Close => self.unit_frame_push(msg),
             PgFrontendMessageType::Sync => {
-                self.handle_sync_message(msg);
+                self.unit_end(UnitEnd::Sync(msg.data.freeze())).await;
             }
             PgFrontendMessageType::Flush => {
-                self.handle_flush_message(msg);
+                self.unit_end(UnitEnd::Flush(msg.data.freeze())).await;
             }
             PgFrontendMessageType::Startup => self.startup_handle(msg),
             PgFrontendMessageType::SslRequest => {
@@ -766,7 +777,7 @@ impl ConnectionState {
 
     /// Handle a simple-protocol `Query`: route it to the cache, explain it, or
     /// forward it to origin, recording its effects on the way.
-    async fn simple_query_handle(&mut self, msg: PgFrontendMessage) {
+    pub(super) async fn simple_query_handle(&mut self, msg: PgFrontendMessage) {
         let m = crate::metrics::handles();
         m.query.total.increment(1);
         m.conn.simple_queries.increment(1);
@@ -947,6 +958,9 @@ impl ConnectionState {
                 }
                 self.extended.slot_describe = None;
                 self.extended.pending_lazy_parse.take();
+                if let Some(portal) = self.extended.slot_portal.take() {
+                    self.session.portal_served_locally(&portal);
+                }
                 if !self.extended.dispatch_is_extended {
                     self.session.simple_query(false);
                 }

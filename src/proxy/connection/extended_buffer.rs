@@ -9,6 +9,7 @@ use smallvec::SmallVec;
 use tokio_util::bytes::{Bytes, BytesMut};
 
 use super::session::StatementId;
+use super::unit::{Unit, UnitEnd};
 use crate::cache::messages::{DescribeReply, MessageSlices, PipelineContext, PipelineDescribe};
 use crate::cache::query::DigestedQuery;
 use crate::cache::{CacheMessage, QueryParameters};
@@ -82,6 +83,8 @@ pub(super) struct AwaitedReplies {
 
 /// Extended-protocol frames bound for origin as one write, with the reply
 /// origin owes each.
+pub(super) const SYNC_MESSAGE: [u8; 5] = [b'S', 0, 0, 0, 4];
+
 pub(super) struct OriginFrames {
     pub(super) bytes: SmallVec<[Bytes; 4]>,
     pub(super) expected: ExpectedReplies<ReplyEffect>,
@@ -117,6 +120,22 @@ impl OriginFrames {
             effect: Some(ReplyEffect::Prepared(statement)),
         });
         self.bytes.push(parse);
+    }
+
+    /// A frame sent on the proxy's own account: its reply is swallowed.
+    pub(super) fn proxy_frame(&mut self, reply: Reply, frame: Bytes) {
+        self.expected.push(Expected {
+            reply,
+            audience: Audience::Proxy,
+            effect: None,
+        });
+        self.bytes.push(frame);
+    }
+
+    /// End the frames with a Sync of the proxy's own.
+    pub(super) fn proxy_sync(&mut self) {
+        self.bytes.push(Bytes::from_static(SYNC_MESSAGE.as_slice()));
+        self.end = FramesEnd::ProxySync;
     }
 
     /// Whole client frames. A truncated frame ends the scan.
@@ -188,6 +207,8 @@ pub(super) struct Segment {
     pub(super) has_parse: bool,
     /// Whether a Bind was buffered in this segment.
     pub(super) has_bind: bool,
+    /// The portal the segment's last Bind binds.
+    pub(super) bind_portal: Option<EcoString>,
     /// Whether/what Describe was buffered in this segment.
     pub(super) describe: PipelineDescribe,
     /// The statement each Parse in this segment proposes, in order. One per
@@ -258,6 +279,14 @@ pub(super) struct ExtendedBuffer {
     /// A frame uses the unnamed statement while the client has none: origin
     /// must have none either when the frames reach it.
     pub(super) unnamed_missing: bool,
+    /// A frame only origin can answer: a Close of something it holds, a
+    /// Bind of a named portal that may exist.
+    pub(super) forward_only: bool,
+    /// Portals the frames use and do not bind themselves. Origin must hold
+    /// each when the frames reach it.
+    pub(super) portal_needs: SmallVec<[EcoString; 1]>,
+    /// A portal is described.
+    pub(super) portal_described: bool,
 }
 
 impl ExtendedBuffer {
@@ -311,6 +340,20 @@ impl ExtendedBuffer {
         out
     }
 
+    /// Whether the frames only parse, describe or close statements: no
+    /// portal is bound, described or run.
+    pub(super) fn statements_only(&self) -> bool {
+        self.entries.is_empty() && !self.pending.has_bind && !self.portal_described
+    }
+
+    /// Note that the frames use the portal called `name` without binding
+    /// it, if that is so.
+    pub(super) fn portal_use(&mut self, name: &EcoString) {
+        if self.pending.bind_portal.as_ref() != Some(name) && !self.portal_needs.contains(name) {
+            self.portal_needs.push(name.clone());
+        }
+    }
+
     /// Note that the frames use `statement` without parsing it.
     pub(super) fn need_add(&mut self, statement: StatementId) {
         if !self.needs.contains(&statement) {
@@ -330,12 +373,26 @@ pub(super) struct ExtendedPending {
     /// The Describe('S') of the cache slot in flight, likewise.
     pub(super) slot_describe: Option<AwaitedDescribe>,
 
+    /// The portal the cache slot in flight runs.
+    pub(super) slot_portal: Option<EcoString>,
+
     /// The statement the cache slot in flight binds without parsing it: if
     /// the slot falls back to a forward, origin must hold it first.
     pub(super) pending_lazy_parse: Option<StatementId>,
 
-    /// Buffered extended protocol messages accumulated until Sync/Flush.
-    /// Decision-making deferred to Sync time.
+    /// The client's frames since its last flush point.
+    pub(super) unit: Unit,
+
+    /// The end of a unit that waits on origin's answer to an earlier Parse
+    /// or Close.
+    pub(super) held: Option<UnitEnd>,
+
+    /// Origin refused a frame of the client's group and skips the rest: so
+    /// does the proxy, until the group's Sync.
+    pub(super) group_failed: bool,
+
+    /// The unit's frames as read against the session, from the walk at the
+    /// unit's end to its plan.
     pub(super) buffer: Option<ExtendedBuffer>,
 
     /// Pipeline context ready for cache dispatch.
@@ -374,6 +431,8 @@ pub(super) struct DispatchContext {
     pub(super) lazy_parse: Option<StatementId>,
     pub(super) parse_statement: Option<StatementId>,
     pub(super) describe: Option<AwaitedDescribe>,
+    /// The portal the entry binds and runs.
+    pub(super) portal: Option<EcoString>,
 }
 
 impl DispatchContext {
@@ -406,6 +465,7 @@ impl DispatchContext {
                 None
             },
             describe: prep.describes.into_iter().next(),
+            portal: entry.portal_name,
         }
     }
 }
@@ -415,7 +475,11 @@ impl ExtendedPending {
         Self {
             slot_parse_statement: None,
             slot_describe: None,
+            slot_portal: None,
             pending_lazy_parse: None,
+            unit: Unit::default(),
+            held: None,
+            group_failed: false,
             buffer: None,
             pipeline_context: None,
             batch: VecDeque::new(),

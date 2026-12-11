@@ -303,6 +303,42 @@ async fn test_unnamed_statement_described_before_a_flush() -> Result<(), Error> 
     Ok(())
 }
 
+/// The two-write shape is served from the cache: the Parse and Describe ahead
+/// of the Flush leave origin at rest, so the Bind and Execute behind it are a
+/// read the cache can answer (GitHub issue #10, PGC-475).
+#[tokio::test]
+async fn test_unnamed_statement_described_before_a_flush_hits() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    items_create(&mut ctx).await?;
+
+    let mut origin = WireClient::connect(ctx.dbs.origin.db_port()).await?;
+    let (expected_described, expected_executed) =
+        read_send_describing_first(&mut origin, NAME_BY_ID).await?;
+
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    let before = ctx.metrics().await?;
+    let (described, executed) = read_send_describing_first(&mut client, NAME_BY_ID).await?;
+    assert_eq!(described.messages, expected_described.messages);
+    assert_eq!(executed.messages, expected_executed.messages);
+    assert_cache_miss(&mut ctx, before).await?;
+    ctx.cache_settle().await?;
+
+    for execution in 0..3 {
+        let before = ctx.metrics().await?;
+        let (described, executed) = read_send_describing_first(&mut client, NAME_BY_ID).await?;
+        assert_eq!(
+            described.messages, expected_described.messages,
+            "execution {execution}"
+        );
+        assert_eq!(
+            executed.messages, expected_executed.messages,
+            "execution {execution}"
+        );
+        assert_cache_hit(&mut ctx, before).await?;
+    }
+    Ok(())
+}
+
 /// Two different reads sent back to back before either reply is read each
 /// keep their own description on the executions that follow.
 #[tokio::test]

@@ -30,7 +30,7 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "P:_:R1 B:_:i0 DP E S | P:_:R1 B:_:i1 DP E S",
     ),
     (
-        "JDBC, Flush ahead of Execute",
+        "Bind ahead of a Flush, Execute after it",
         "P:_:R1:t B:_:I0 DP H | E S | P:_:R1:t B:_:I0 DP H | E S",
     ),
     (
@@ -180,8 +180,114 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "P:_:U1:t B:_:I0 E S | Q:R2:0 | B:_:I0 E P:_:R1 S",
     ),
     (
+        "Bind behind a Close of its statement still in flight",
+        "P:_:R2:t S | CS:_ S + B:_:I1:b E S | P:s1:R1:t S | B:s1:I0 E S | CS:s1 S + B:s1:I0 E S",
+    ),
+    (
+        "Close and Parse of one name in flight",
+        "P:s1:R1:t B:s1:I0 E S | CS:s1 S + P:s1:R2:t B:s1:I0 E S | CS:s1 S",
+    ),
+    // The smallest script of each divergence a generated seed found.
+    (
+        "seed 83: synthesized Parse answers a Describe of another statement",
+        "DS:s2 P:s1:R1 S | P:_:R1 E B:_:i0:b DP E B:_:i0:bt>p1 DP>p1 E>p1 S | DS:_ S",
+    ),
+    (
+        "seed 47: origin keeps an unnamed statement a cached simple query dropped",
+        "P:_:R4:t B:_:I0 DP E S + B:_:I0:bb DP E P:s2:R2 S + Q:R2:0 | B:_:x:b>p1 E>p1 B:_:i1 E:1 P:_:U1:t CS:_ S | CS:s2 S",
+    ),
+    (
+        "seed 25: two result format codes for one column, named statement",
+        "P:s2:R2:t S | B:s2:I1:bb DP E B:s2:I1:b E S | CS:s2 S",
+    ),
+    (
+        "seed 193: three result format codes for two columns",
+        "P:_:R1:t | B:_:I1:bbb DP E B:_:i0>p1 E>p1 S",
+    ),
+    (
+        "seed 143: Bind behind a Parse origin then skips",
+        "E P:_:U1 S + B:_:i1:bb>p1 S | P:_:R2 E S",
+    ),
+    (
+        "seed 239: row limit on a named statement",
+        "P:s1:R2 B:s1:i0 E:1 S | CS:s1 S",
+    ),
+    (
+        "seed 148: row limit, then the whole result",
+        "P:_:R3:t B:_:n1 E:1 B:_:n0 E S",
+    ),
+    (
+        "seed 121: row limit on a named portal",
+        "P:_:R3 B:_:n0:b>p1 DP>p1 E:1>p1 B:_:n0 E S",
+    ),
+    (
+        "seed 165: Parse of one statement, Bind of another origin lacks",
+        "P:_:R4 E>p1 S | P:s2:R3:t DS:_ B:_:i1:b E S | CS:s1 CS:s2 S",
+    ),
+    (
+        "seed 406: Bind behind a Close of the unnamed statement",
+        "P:_:R2:t S | CS:_ S + B:_:I1:b E S",
+    ),
+    (
+        "seed 2136: Parse and Describe behind a begin still in flight",
+        "Q:begin + P:s2:R2:t DS:s2 S | Q:rollback | CS:s2 S",
+    ),
+    (
+        "seed 3697: portal run again in a block after the cache served it, statement kept",
+        "Q:begin + P:s2:R1:t S | B:s2:i0:bt E S | E S | Q:rollback | CS:s1 CS:s2 S",
+    ),
+    (
+        "seed 3697: portal run again after its statement is closed",
+        "Q:begin + P:s2:R1:t S | B:s2:i0:bt E S | CS:s2 S | E S | Q:rollback",
+    ),
+    (
+        "named portal the cache served, bound again in a block",
+        "Q:begin | P:s1:R1:t S | B:s1:I0>p1 E>p1 S | B:s1:I0>p1 E>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "portal the cache served, described and run again after its statement changed",
+        "Q:begin | P:_:R1:t S | B:_:I0>p1 E>p1 S | P:_:R2:t S | DP>p1 E>p1 S | Q:rollback",
+    ),
+    (
         "Bind with more result format codes than columns",
         "P:s1:R2:t S | B:s1:I1:bb E S | CS:s1 S",
+    ),
+    // Captured from pgjdbc 42.7.15 and node-postgres with pg-cursor.
+    (
+        "pgjdbc, unnamed until the prepare threshold, then named",
+        "P:_:R1:t B:_:I0 DP E S | P:_:R1:t B:_:I0 DP E S | P:s1:R1:t B:s1:I0 DP E S | B:s1:I0 E S | B:s1:I1 E S | CS:s1 S",
+    ),
+    (
+        "pgjdbc with binary transfer",
+        "P:s1:R1:t DS:s1 S | B:s1:I0:bt E S | B:s1:I1:bt E S | CS:s1 S",
+    ),
+    (
+        "pgjdbc with autocommit off",
+        "Q:begin + P:_:R1:t B:_:I0 DP E S | P:_:R1:t B:_:I0 DP E S | P:s1:T1 B:s1:- E:1 S | Q:begin + P:_:R2:t B:_:I0 DP E S | B:s1:- E:1 S | CS:s1 S",
+    ),
+    (
+        "pgjdbc with a fetch size in a block",
+        "Q:begin + P:_:R4:t B:_:I0>p1 DP>p1 E:2>p1 S | E:2>p1 S | CP>p1 P:s1:T1 B:s1:- E:1 S | CS:s1 S",
+    ),
+    (
+        "pgjdbc, statement metadata asked for before the first execution",
+        "P:_:R1:t DS:_ S | P:s1:R1:t DS:s1 S | CS:s1 P:_:R1:t B:_:I0 DP E S",
+    ),
+    (
+        "pgjdbc batch of writes",
+        "P:s1:W1:t B:s1:I0 DP E:1 B:s1:I1 DP E:1 B:s1:I0 DP E:1 S | CS:s1 S",
+    ),
+    (
+        "node-postgres cursor read in pages",
+        "P:_:R4 B:_:i0:t>p1 DP>p1 H | E:2>p1 H | E:2>p1 H | CP>p1 S",
+    ),
+    (
+        "node-postgres cursor, first page asked for with the Bind",
+        "P:_:R4 B:_:i0:t>p1 DP>p1 H + E:2>p1 H | E:2>p1 H | CP>p1 S",
+    ),
+    (
+        "node-postgres, named statement",
+        "P:s1:R1 B:s1:i0:t DP E S | B:s1:i0:t DP E S | CS:s1 S",
     ),
 ];
 
