@@ -306,6 +306,7 @@ async fn test_unnamed_statement_described_before_a_flush() -> Result<(), Error> 
 /// The two-write shape is served from the cache: the Parse and Describe ahead
 /// of the Flush leave origin at rest, so the Bind and Execute behind it are a
 /// read the cache can answer (GitHub issue #10, PGC-475).
+/// Mirrors `docs/walkthroughs/extended-protocol-unit.md`.
 #[tokio::test]
 async fn test_unnamed_statement_described_before_a_flush_hits() -> Result<(), Error> {
     let mut ctx = TestContext::setup().await?;

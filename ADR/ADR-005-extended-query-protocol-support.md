@@ -1,7 +1,7 @@
 # ADR-005: Extended Query Protocol Support
 
 ## Status
-Accepted
+Accepted. Connection state tracking and lifecycle (Decision 1 and 5, State Cleanup) are amended by ADR-075: statements and portals live in a session whose changes follow origin's answers, and a batch is planned once at its flush point. Parse-time analysis and parameter replacement stand.
 
 ## Context
 

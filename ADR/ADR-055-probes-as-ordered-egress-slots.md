@@ -1,7 +1,7 @@
 # ADR-055: Probe replies as ordered egress slots
 
 ## Status
-Accepted
+Accepted. A probe's position is now recorded in the exchange queue, which holds the order of everything on the origin socket (ADR-075); the egress queue keeps only client-bound order. The rule that a probe is a position in origin's reply order stands.
 
 ## Context
 The proxy injects three queries of its own on a client connection's origin socket and swallows their replies: `SHOW search_path` (pre-PG18, ADR-006), `SHOW default_transaction_isolation` (ADR-054) and `SELECT pg_current_wal_insert_lsn()` (ADR-048). Each was an *origin intercept*: a per-connection state that, once armed, consumed every origin message up to the next `ReadyForQuery`. That is only correct if the probe's reply is the next thing origin sends — i.e. the socket was quiescent when the probe was written. The commit-LSN probe checked that; the two discovery probes assumed it, and one of them was chained onto the completion of the other. A client statement already in flight behind the first probe then had its response swallowed by the second probe's intercept and received the probe's rows instead (0.7.0: the first statement of most fresh connections on PG 17 and earlier answered with "read committed"; the same hazard for any client pipelining extended-protocol batches across a re-probe).

@@ -106,8 +106,8 @@ pub struct ServeRequest {
     /// Whether Parse was buffered in the pipeline.
     /// False for Bind-only pipelines (named statement re-execution without Parse).
     pub has_parse: bool,
-    /// Whether Bind was buffered in the pipeline.
-    /// False when Bind was flushed separately (e.g., JDBC Parse/Bind/Describe/Flush then Execute/Sync).
+    /// Whether the serve answers a Bind. False for a simple query; an
+    /// extended request always carries its Bind.
     pub has_bind: bool,
     /// The pipeline's Describe, and what the serve answers it from.
     pub describe: DescribeReply,

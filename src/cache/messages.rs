@@ -120,8 +120,8 @@ pub struct PipelineContext {
     /// Whether Parse was buffered in this pipeline.
     /// False for Bind-only pipelines (named statement re-execution without Parse).
     pub has_parse: bool,
-    /// Whether Bind was buffered in this pipeline.
-    /// False when Bind was flushed separately (e.g., JDBC Parse/Bind/Describe/Flush then Execute/Sync).
+    /// Whether Bind was buffered in this pipeline. Always true: the unit plan
+    /// dispatches an Execute only when its Bind is in the same unit.
     pub has_bind: bool,
     /// Whether the serve path should append ReadyForQuery after this execute's
     /// response. True for a Sync-terminated dispatch's trailing execute; false
