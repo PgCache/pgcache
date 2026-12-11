@@ -5,7 +5,7 @@ use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use tracing::{debug, trace};
 
 use super::ConnectionState;
-use super::extended_buffer::AwaitedDescribe;
+use super::extended_buffer::{AwaitedDescribe, ReplyEffect};
 use crate::oid::TypeOid;
 use crate::pg::protocol::{
     ByteString,
@@ -123,13 +123,8 @@ fn statement_parsed_by(stmt: &PreparedStatement, parse_bytes: &Bytes) -> bool {
 
 impl ConnectionState {
     /// A ParseComplete for a forwarded Parse: origin now holds the statement.
-    pub(super) fn parse_complete_received(&mut self) {
-        let Some(awaited) = self.egress.origin_reply_awaited() else {
-            return;
-        };
-        if let Some(statement_name) = awaited.parses.pop_front()
-            && let Some(stmt) = self.prepared_statements.get_mut(statement_name.as_str())
-        {
+    pub(super) fn parse_complete_received(&mut self, statement_name: &str) {
+        if let Some(stmt) = self.prepared_statements.get_mut(statement_name) {
             stmt.origin_prepared = true;
             trace!("origin_prepared set for statement '{}'", statement_name);
         }
@@ -138,11 +133,7 @@ impl ConnectionState {
     /// Hold a ParameterDescription with the Describe('S') it answers, until
     /// the RowDescription or NoData that completes the reply.
     pub(super) fn parameter_description_received(&mut self, data: &[u8]) {
-        if let Some(describe) = self
-            .egress
-            .origin_reply_awaited()
-            .and_then(|awaited| awaited.describes.front_mut())
-        {
+        if let Some(ReplyEffect::StatementDescribed(describe)) = self.exchanges.reply_effect_mut() {
             describe.parameter_description = Some(Bytes::copy_from_slice(data));
         }
     }
@@ -150,21 +141,11 @@ impl ConnectionState {
     /// The RowDescription (or NoData, `None`) that completes origin's reply to
     /// a Describe('S'): store the reply on the statement it describes and,
     /// for a cacheable one, in the describe cache.
-    pub(super) fn statement_description_received(&mut self, row_description: Option<&[u8]>) {
-        let Some(awaited) = self.egress.origin_reply_awaited() else {
-            return;
-        };
-        // A portal Describe's reply has no ParameterDescription ahead of it.
-        if awaited
-            .describes
-            .front()
-            .is_none_or(|describe| describe.parameter_description.is_none())
-        {
-            return;
-        }
-        let Some(describe) = awaited.describes.pop_front() else {
-            return;
-        };
+    pub(super) fn statement_description_received(
+        &mut self,
+        describe: AwaitedDescribe,
+        row_description: Option<&[u8]>,
+    ) {
         let AwaitedDescribe {
             statement_name,
             parse_bytes: Some(parse_bytes),

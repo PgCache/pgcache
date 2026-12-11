@@ -14,7 +14,8 @@ use crate::{
         backend::TransactionStatus,
         session::{Portal, PreparedStatement},
     },
-    proxy::egress::EgressQueue,
+    proxy::egress::{EgressQueue, SlotId},
+    proxy::exchange::ExchangeQueue,
 };
 
 mod cache_batch;
@@ -22,7 +23,7 @@ mod describe_cache;
 mod describe_synth;
 mod extended;
 mod extended_buffer;
-mod origin_intercept;
+mod origin;
 mod probe;
 mod relay;
 mod rls;
@@ -33,10 +34,8 @@ mod write_log;
 use super::origin_stream::{OriginReadHalf, OriginWriteHalf, origin_connect};
 use crate::proxy::session_settings::{IsolationState, SessionSettings};
 use describe_cache::{DESCRIBE_CACHE_CAPACITY, DescribeCacheEntry, DescribeKey};
-use extended_buffer::{AwaitedReplies, ExtendedPending};
-use origin_intercept::OriginIntercept;
+use extended_buffer::{ExtendedPending, ReplyEffect};
 pub use relay::connection_task;
-use relay::forward_lazy_parse_install;
 use telemetry::QueryTelemetry;
 use transaction_isolation::TransactionForwardReason;
 use write_log::{RawDecision, RawForwardCause, RawForwardReason, WriteLog, forward_cause};
@@ -49,15 +48,13 @@ pub(super) struct ConnectionState {
 
     /// Ordered queue of pending client-bound responses (origin relay, synth,
     /// cache). The single source of truth for client response ordering; see
-    /// [`EgressQueue`]. Replaces the former `client_write_buf` + `pending_synth`
-    /// + `origin_inflight_syncs` coordination.
-    egress: EgressQueue<CacheMessage, AwaitedReplies>,
+    /// [`EgressQueue`].
+    egress: EgressQueue<CacheMessage>,
 
-    /// A `Flush` forwarded a Parse/Bind/Describe sub-request to origin (JDBC
-    /// pattern), opening an `Origin` egress slot whose describe response carries
-    /// no `ReadyForQuery` to seal it. The client reads that response before
-    /// sending its next message, so the next client message seals the slot.
-    flush_describe_pending: bool,
+    /// What is on the origin socket, in wire order, and who each reply is
+    /// for; see [`ExchangeQueue`]. Everything written to `origin_write_buf`
+    /// that origin answers has an exchange here.
+    exchanges: ExchangeQueue<SlotId, ReplyEffect>,
 
     /// Per-connection cacheability memo: bounded handles into the shared
     /// interning store.
@@ -96,11 +93,6 @@ pub(super) struct ConnectionState {
 
     /// Extended protocol: portals (bound statements) by name
     portals: HashMap<EcoString, Portal>,
-
-    /// Strips proxy-added parts out of a client request's own origin response
-    /// (a lazy `Parse`). Only one active at a time. Whole injected probes are
-    /// ordered by `egress` instead.
-    origin_intercept: OriginIntercept,
 
     /// The tracked session settings and the views dispatch reads from them:
     /// the resolved search_path and the isolation default (PGC-287).

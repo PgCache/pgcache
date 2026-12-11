@@ -4,6 +4,7 @@ mod cacheability_store;
 mod client_stream;
 mod connection;
 mod egress;
+mod exchange;
 mod explain;
 mod origin_stream;
 mod query;

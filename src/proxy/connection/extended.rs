@@ -7,9 +7,9 @@ use tracing::{debug, trace};
 use super::ConnectionState;
 use super::describe_cache::describe_cache_get;
 use super::extended_buffer::{
-    AwaitedDescribe, CacheCandidate, ExecuteEntry, ExecuteSnapshot, ExtendedBuffer, buffer_effects,
+    AwaitedDescribe, CacheCandidate, ExecuteEntry, ExecuteSnapshot, ExtendedBuffer, OriginFrames,
+    buffer_effects,
 };
-use super::forward_lazy_parse_install;
 use crate::cache::QueryParameters;
 use crate::cache::messages::{DescribeReply, PipelineDescribe, StatementDescription};
 use crate::pg::protocol::backend::TransactionStatus;
@@ -124,9 +124,18 @@ impl ConnectionState {
                 self.forwarded_effects_apply(&entry_effects);
             }
         }
-        if let Some(bytes) = self.extended.buffer_flush() {
-            self.origin_write_buf.push_back(bytes.freeze());
+        if let Some(mut buffer) = self.extended.buffer_take() {
+            let mut frames = OriginFrames::new(buffer.awaited_take());
+            frames.client_frames(buffer.bytes_concat().freeze());
+            self.origin_frames_write(frames, None);
         }
+    }
+
+    /// Forward a frame the proxy could not read, behind whatever is
+    /// buffered ahead of it: origin is the one to refuse it.
+    fn unreadable_frame_forward(&mut self, frame: Bytes) {
+        self.extended_buffer_flush_to_origin();
+        self.origin_frames_write(OriginFrames::client(frame), None);
     }
 
     /// Forward an extended buffer to origin, appending the trailing message bytes (Sync or Flush).
@@ -139,23 +148,20 @@ impl ConnectionState {
         if let Some(first) = buffer.entries.first() {
             self.forward_metrics_record(first);
         }
-        if let Some(stmt_name) = self.forward_lazy_parse(&buffer) {
-            forward_lazy_parse_install(
-                &stmt_name,
-                &self.prepared_statements,
-                &mut self.origin_write_buf,
-                &mut self.origin_intercept,
-            );
-        }
-
+        let lazy_parse = self.forward_lazy_parse(&buffer);
         for entry_effects in buffer_effects(&buffer) {
             self.forwarded_effects_apply(&entry_effects);
         }
 
-        let awaited = self.extended.awaited_take(&mut buffer);
+        let mut frames = OriginFrames::new(buffer.awaited_take());
+        if let Some(stmt_name) = lazy_parse {
+            self.origin_parse_ensure(&mut frames, &stmt_name);
+        }
         let mut bytes = buffer.bytes_concat();
         bytes.extend_from_slice(trailing_bytes);
-        self.origin_dispatch(bytes, None, awaited);
+        frames.client_frames(bytes.freeze());
+        self.telemetry.origin_forward(None);
+        self.origin_frames_write(frames, None);
     }
 
     /// Count a forwarded batch by its first Execute.
@@ -202,9 +208,7 @@ impl ConnectionState {
         // a refcounted view into the frame instead of a fresh String.
         let data = msg.data.freeze();
         let Ok(parsed) = parse_parse_message(&data) else {
-            // Parse failed: forward raw. No views of `data` exist on this path,
-            // so try_into_mut reclaims the buffer without copying.
-            self.origin_write_buf.push_back(data);
+            self.unreadable_frame_forward(data);
             return;
         };
         let analysis = self.statement_analyze(&parsed.sql);
@@ -272,7 +276,7 @@ impl ConnectionState {
             trace!("net: Bind buffered");
             return;
         }
-        self.origin_write_buf.push_back(msg.data.freeze());
+        self.unreadable_frame_forward(msg.data.freeze());
     }
 
     /// Handle Execute message — record metrics, parse portal name, buffer bytes.
@@ -424,7 +428,7 @@ impl ConnectionState {
             trace!("net: Describe buffered");
             return;
         }
-        self.origin_write_buf.push_back(msg.data.freeze());
+        self.unreadable_frame_forward(msg.data.freeze());
     }
 
     /// Emit any deferred `CloseComplete`s (PGC-234: locally-handled Closes of
@@ -468,24 +472,25 @@ impl ConnectionState {
             Some((b'P', name)) => self.portal_close(name),
             _ => {}
         }
-        self.extended.group_origin_forwarded = true;
-        self.origin_write_buf.push_back(msg.data.freeze());
+        self.origin_frames_write(OriginFrames::client(msg.data.freeze()), None);
     }
 
     /// Whether a Close can be answered locally (PGC-234): a statement the
-    /// origin never prepared (`origin_prepared == false`) — forwarding the
+    /// origin never prepared (`origin_prepared == false`, and no Parse of it
+    /// on the way there) — forwarding the
     /// Close (and its paired Sync) would be a useless round-trip, so the
     /// `CloseComplete` is deferred to the next Sync. Not mid-batch (`buffer`
-    /// present), and not once anything has already been forwarded this group,
-    /// so deferred completions can't reorder ahead of it.
+    /// present), and not while origin holds part of this group, so deferred
+    /// completions can't reorder ahead of it.
     fn close_locally_handled(&self, parsed: &ParsedCloseMessage) -> bool {
-        let group_local = self.extended.buffer.is_none() && !self.extended.group_origin_forwarded;
+        let group_local = self.extended.buffer.is_none() && self.exchanges.at_rest();
         if parsed.close_type != b'S' || !group_local {
             return false;
         }
         self.prepared_statements
             .get(parsed.name.as_str())
             .is_some_and(|s| !s.origin_prepared)
+            && !self.origin_parse_pending(parsed.name.as_str())
     }
 
     /// Handle Sync message — all cache vs. forward decision-making happens here.
@@ -497,23 +502,20 @@ impl ConnectionState {
         // Emit any deferred CloseCompletes (locally-handled Closes) as an ordered
         // synth slot before this Sync's responses (PGC-234).
         let local_closes = self.deferred_close_completes_flush();
-        let group_origin_forwarded = self.extended.group_origin_forwarded;
-        self.extended.group_origin_forwarded = false;
+        let origin_group_open = !self.exchanges.at_rest();
 
         let Some(buffer) = self.extended.buffer_take() else {
             // Bare Sync. If this group only handled Closes locally (nothing was
             // forwarded to origin), the origin has no pending work to ack —
             // synthesize the ReadyForQuery instead of a useless round-trip.
-            if local_closes > 0 && !group_origin_forwarded {
+            if local_closes > 0 && !origin_group_open {
                 trace!("net: bare Sync → synth ReadyForQuery (local closes only)");
                 self.egress.synth_push(Bytes::from_static(
                     self.transaction_status.ready_for_query_message(),
                 ));
             } else {
                 trace!("net: proxy→origin Sync (no buffer)");
-                let awaited = std::mem::take(&mut self.extended.group_awaited);
-                self.egress.origin_open_awaiting(awaited);
-                self.origin_write_buf.push_back(msg.data.freeze());
+                self.origin_frames_write(OriginFrames::client(msg.data.freeze()), None);
             }
             return;
         };
@@ -521,7 +523,7 @@ impl ConnectionState {
         // Origin holds whatever this group already sent it (a flushed Parse's
         // transaction and locks, a Close's reply) until a Sync reaches it, so
         // the rest of the group goes to origin too.
-        if group_origin_forwarded {
+        if origin_group_open {
             self.extended_buffer_forward_to_origin(buffer, &msg.data);
             trace!("net: Sync → origin (group already forwarded)");
         } else if self.cache_batch_eligible(&buffer) {
@@ -539,20 +541,15 @@ impl ConnectionState {
     /// Handle Flush message — forward buffer to origin, no cache attempt.
     /// Handles JDBC pattern: Parse/Bind/Describe/Flush then Execute/Sync.
     pub(super) fn handle_flush_message(&mut self, msg: PgFrontendMessage) {
-        // Anything reaching origin must come after any deferred CloseCompletes,
-        // and marks the group as having origin work (PGC-234).
+        // Anything reaching origin must come after any deferred CloseCompletes
+        // (PGC-234).
         self.deferred_close_completes_flush();
-        self.extended.group_origin_forwarded = true;
         let Some(buffer) = self.extended.buffer_take() else {
             self.origin_write_buf.push_back(msg.data.freeze());
             return;
         };
 
         self.extended_buffer_forward_to_origin(buffer, &msg.data);
-        // The forwarded batch ends in Flush, not Sync — origin will send the
-        // describe response with no ReadyForQuery. Mark the opened egress slot
-        // so the next client message seals it (see `handle_client_message`).
-        self.flush_describe_pending = true;
         trace!("net: Flush → origin (forwarded buffer)");
     }
 

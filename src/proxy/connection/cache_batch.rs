@@ -8,8 +8,9 @@ use smallvec::SmallVec;
 use tokio_util::bytes::Bytes;
 
 use super::ConnectionState;
-use super::extended_buffer::{AwaitedReplies, DispatchContext, ExecuteEntry, ExtendedBuffer};
-use super::forward_lazy_parse_install;
+use super::extended_buffer::{
+    AwaitedReplies, DispatchContext, ExecuteEntry, ExtendedBuffer, OriginFrames,
+};
 use crate::cache::messages::slices_concat;
 use crate::proxy::{ProxyMode, ProxyStatus};
 
@@ -22,8 +23,7 @@ impl ConnectionState {
     /// Whether every Execute in the batch is an independently cacheable read, so
     /// the whole batch can be served as a sequence of cache slots. Requires a
     /// clean `[P?][B?][D?] E` shape per entry, no trailing prep, global cache
-    /// gating, and at most one entry needing a lazy Parse on forward (the
-    /// single-intercept forward path can absorb only one).
+    /// gating, and at most one entry needing a lazy Parse on forward.
     pub(super) fn cache_batch_eligible(&self, buffer: &ExtendedBuffer) -> bool {
         !buffer.entries.is_empty()
             && buffer.pending.bytes.is_empty()
@@ -114,29 +114,17 @@ impl ConnectionState {
         awaited
     }
 
-    /// Forward the remaining batch entries (each without a Sync) followed by one
-    /// synthesized `Sync`, so origin runs them in a single implicit transaction
-    /// and emits exactly one ReadyForQuery. Installs a lazy Parse for any entry
-    /// that needs one (eligibility bounds this to at most one across the batch).
-    pub(super) fn batch_remaining_forward(&mut self) {
+    /// Add the remaining batch entries (each without a Sync) and one
+    /// synthesized `Sync` to `frames`, so origin runs them in a single implicit
+    /// transaction and emits exactly one ReadyForQuery. Puts a lazy Parse ahead
+    /// of any entry that needs one.
+    pub(super) fn batch_remaining_forward(&mut self, frames: &mut OriginFrames) {
         while let Some(next) = self.extended.batch.pop_front() {
             if let Some(stmt_name) = next.lazy_parse {
-                forward_lazy_parse_install(
-                    &stmt_name,
-                    &self.prepared_statements,
-                    &mut self.origin_write_buf,
-                    &mut self.origin_intercept,
-                );
+                self.origin_parse_ensure(frames, &stmt_name);
             }
-            self.origin_write_buf
-                .push_back(slices_concat(&next.pipeline.buffered_bytes).freeze());
+            frames.client_frames(slices_concat(&next.pipeline.buffered_bytes).freeze());
         }
-        // A simple `Query` is self-terminating (origin emits its own RFQ);
-        // only extended-pipeline entries need a synthesized Sync to close the
-        // implicit transaction and produce the single trailing RFQ.
-        if self.extended.dispatch_is_extended {
-            self.origin_write_buf
-                .push_back(Bytes::from_static(SYNC_MESSAGE.as_slice()));
-        }
+        frames.client_frames(Bytes::from_static(SYNC_MESSAGE.as_slice()));
     }
 }

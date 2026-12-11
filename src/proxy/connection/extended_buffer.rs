@@ -12,6 +12,7 @@ use crate::cache::messages::{DescribeReply, MessageSlices, PipelineContext, Pipe
 use crate::cache::query::DigestedQuery;
 use crate::cache::{CacheMessage, QueryParameters};
 use crate::pg::protocol::session::ResultFormats;
+use crate::proxy::exchange::{Audience, Expected, ExpectedReplies, FramesEnd, Reply};
 use crate::query::write::StatementEffects;
 
 /// Each Execute's effects snapshot, in batch order, for a forwarded buffer.
@@ -66,9 +67,23 @@ pub(super) struct AwaitedDescribe {
     pub(super) parameter_description: Option<Bytes>,
 }
 
-/// What origin owes one forwarded request, in wire order. It lives on the
-/// request's egress slot, so a request forwarded while an earlier one is
-/// still being answered cannot take its replies.
+/// What a completed origin reply changes in the connection.
+pub(super) enum ReplyEffect {
+    /// Origin holds the statement of this name.
+    StatementPrepared(EcoString),
+    /// Origin described a statement.
+    StatementDescribed(AwaitedDescribe),
+}
+
+impl ReplyEffect {
+    /// Whether this is origin preparing the statement called `statement_name`.
+    pub(super) fn prepares(&self, statement_name: &str) -> bool {
+        matches!(self, ReplyEffect::StatementPrepared(name) if name == statement_name)
+    }
+}
+
+/// What the Parses and statement Describes of frames about to be forwarded
+/// change once origin answers them, in wire order.
 #[derive(Default)]
 pub(super) struct AwaitedReplies {
     /// Statement name per forwarded Parse; each ParseComplete takes the front.
@@ -78,15 +93,101 @@ pub(super) struct AwaitedReplies {
     pub(super) describes: VecDeque<AwaitedDescribe>,
 }
 
-impl AwaitedReplies {
-    pub(super) fn append(&mut self, mut later: AwaitedReplies) {
-        self.parses.append(&mut later.parses);
-        self.describes.append(&mut later.describes);
+/// Extended-protocol frames bound for origin as one write, with the reply
+/// origin owes each.
+pub(super) struct OriginFrames {
+    pub(super) bytes: SmallVec<[Bytes; 4]>,
+    pub(super) expected: ExpectedReplies<ReplyEffect>,
+    pub(super) end: FramesEnd,
+    awaited: AwaitedReplies,
+}
+
+impl OriginFrames {
+    /// `awaited` belongs to the client frames the write will carry.
+    pub(super) fn new(awaited: AwaitedReplies) -> Self {
+        Self {
+            bytes: SmallVec::new(),
+            expected: ExpectedReplies::new(),
+            end: FramesEnd::Open,
+            awaited,
+        }
+    }
+
+    /// Client frames that carry no Parse or statement Describe the
+    /// connection tracks.
+    pub(super) fn client(frames: Bytes) -> Self {
+        let mut write = Self::new(AwaitedReplies::default());
+        write.client_frames(frames);
+        write
+    }
+
+    /// A Parse of `statement_name` the proxy sends on its own account: its
+    /// ParseComplete is swallowed.
+    pub(super) fn proxy_parse(&mut self, statement_name: EcoString, parse: Bytes) {
+        self.expected.push(Expected {
+            reply: Reply::ParseComplete,
+            audience: Audience::Proxy,
+            effect: Some(ReplyEffect::StatementPrepared(statement_name)),
+        });
+        self.bytes.push(parse);
+    }
+
+    /// What the replies to the frames so far change.
+    pub(super) fn effects(&self) -> impl Iterator<Item = &ReplyEffect> {
+        self.expected
+            .iter()
+            .filter_map(|reply| reply.effect.as_ref())
+    }
+
+    /// Whole client frames. A truncated frame ends the scan.
+    pub(super) fn client_frames(&mut self, frames: Bytes) {
+        let mut rest = frames.as_ref();
+        while let Some((&tag, after_tag)) = rest.split_first() {
+            let Some(len) = after_tag
+                .first_chunk::<4>()
+                .and_then(|len| usize::try_from(u32::from_be_bytes(*len)).ok())
+            else {
+                break;
+            };
+            let Some(body) = after_tag.get(4..len) else {
+                break;
+            };
+            rest = after_tag.get(len..).unwrap_or_default();
+            let (reply, effect) = match tag {
+                b'P' => (
+                    Reply::ParseComplete,
+                    self.awaited
+                        .parses
+                        .pop_front()
+                        .map(ReplyEffect::StatementPrepared),
+                ),
+                b'B' => (Reply::BindComplete, None),
+                b'D' if body.first() == Some(&b'S') => (
+                    Reply::StatementDescription,
+                    self.awaited
+                        .describes
+                        .pop_front()
+                        .map(ReplyEffect::StatementDescribed),
+                ),
+                b'D' => (Reply::PortalDescription, None),
+                b'E' => (Reply::ExecuteResult, None),
+                b'C' => (Reply::CloseComplete, None),
+                b'S' => {
+                    self.end = FramesEnd::Sync;
+                    continue;
+                }
+                _ => continue,
+            };
+            self.expected.push(Expected {
+                reply,
+                audience: Audience::Client,
+                effect,
+            });
+        }
+        self.bytes.push(frames);
     }
 }
 
-/// Parse/Bind/Describe messages accumulated toward the next Execute. Sealed
-/// into an [`ExecuteEntry`] when an Execute arrives.
 #[derive(Default)]
 pub(super) struct Segment {
     /// Raw bytes of the segment's messages, one refcounted slice per message in
@@ -250,11 +351,6 @@ pub(super) struct ExtendedPending {
     /// The Describe('S') of the cache slot in flight, likewise.
     pub(super) slot_describe: Option<AwaitedDescribe>,
 
-    /// What origin owes for bytes this Sync group has already sent it with no
-    /// egress slot opened (a buffer flushed ahead of a forwarded Close). The
-    /// group's slot takes it when it opens.
-    pub(super) group_awaited: AwaitedReplies,
-
     /// Statement name to lazily Parse on the next origin forward. Set at Sync
     /// time for Bind-without-Parse batches against statements origin doesn't
     /// know; consumed by the forward paths in `handle_cache_reply`. Cleared on
@@ -288,11 +384,6 @@ pub(super) struct ExtendedPending {
     /// PGC-234: avoids forwarding useless Close+Sync round-trips to origin for
     /// cache-served statements.
     pub(super) deferred_close_completes: u32,
-
-    /// Whether anything was forwarded to origin in the current Sync group (a
-    /// forwarded Close or a Flush). Gates the bare-Sync local-`ReadyForQuery`
-    /// optimization: only synthesize the RFQ when the group is purely local.
-    pub(super) group_origin_forwarded: bool,
 }
 
 /// Everything needed to dispatch one execute as a cache slot, computed at Sync
@@ -347,14 +438,12 @@ impl ExtendedPending {
         Self {
             slot_parse_statement: None,
             slot_describe: None,
-            group_awaited: AwaitedReplies::default(),
             pending_lazy_parse: None,
             buffer: None,
             pipeline_context: None,
             batch: VecDeque::new(),
             dispatch_is_extended: false,
             deferred_close_completes: 0,
-            group_origin_forwarded: false,
         }
     }
 
@@ -371,24 +460,6 @@ impl ExtendedPending {
     /// Borrow the active buffer, if any — for inspecting entries before a flush.
     pub(super) fn buffer_peek(&self) -> Option<&ExtendedBuffer> {
         self.buffer.as_ref()
-    }
-
-    /// What origin owes for `buffer`, behind whatever this Sync group has
-    /// already sent it.
-    pub(super) fn awaited_take(&mut self, buffer: &mut ExtendedBuffer) -> AwaitedReplies {
-        let mut awaited = std::mem::take(&mut self.group_awaited);
-        awaited.append(buffer.awaited_take());
-        awaited
-    }
-
-    /// Flush any buffered extended protocol messages ahead of a message that
-    /// is forwarded on its own. No egress slot opens here, so what origin
-    /// owes for them waits in `group_awaited`. Returns the buffer's bytes for
-    /// the caller to push to origin.
-    pub(super) fn buffer_flush(&mut self) -> Option<BytesMut> {
-        let mut buffer = self.buffer.take()?;
-        self.group_awaited.append(buffer.awaited_take());
-        Some(buffer.bytes_concat())
     }
 
     /// Take pipeline context (for origin fallback or cache dispatch).

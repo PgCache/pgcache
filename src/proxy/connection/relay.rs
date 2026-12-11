@@ -21,11 +21,11 @@ use tokio_util::{
 };
 use tracing::{debug, error, instrument, trace, warn};
 
-use super::extended_buffer::AwaitedReplies;
+use super::extended_buffer::OriginFrames;
 use super::{
-    ConnectionState, DESCRIBE_CACHE_CAPACITY, ExtendedPending, IsolationState, OriginIntercept,
-    OriginReadHalf, OriginWriteHalf, QueryTelemetry, RawDecision, RawForwardCause,
-    RawForwardReason, TransactionForwardReason, WriteLog, forward_cause, origin_connect,
+    ConnectionState, DESCRIBE_CACHE_CAPACITY, ExtendedPending, IsolationState, OriginReadHalf,
+    OriginWriteHalf, QueryTelemetry, RawDecision, RawForwardCause, RawForwardReason,
+    TransactionForwardReason, WriteLog, forward_cause, origin_connect,
 };
 use crate::cache::query::SubstitutedQuery;
 use crate::catalog::SharedFunctionCatalog;
@@ -51,16 +51,15 @@ use crate::{
     pg::protocol::{
         ProtocolError,
         backend::{
-            AUTHENTICATION_SASL, PgBackendMessage, PgBackendMessageCodec, PgBackendMessageType,
-            TransactionStatus, authentication_type, parameter_status_parse,
+            PgBackendMessage, PgBackendMessageCodec, TransactionStatus, parameter_status_parse,
         },
         frontend::{
             PgFrontendMessage, PgFrontendMessageCodec, PgFrontendMessageType,
             startup_message_parameter,
         },
-        session::PreparedStatement,
     },
     proxy::egress::EgressQueue,
+    proxy::exchange::{ExchangeQueue, ProbeKind},
     settings::SslMode,
     telemetry::pg_version_set,
     timing::QueryTiming,
@@ -99,49 +98,6 @@ impl Drop for ActiveConnectionGuard {
     fn drop(&mut self) {
         crate::metrics::handles().conn.active.decrement(1.0);
     }
-}
-
-/// Prepend a `Parse` to `origin_write_buf` when origin doesn't yet know the
-/// statement. No-op if origin already knows it, if no `parse_bytes` were
-/// captured, if the statement is unnamed (origin's unnamed slot doesn't
-/// persist across Sync), or if another `OriginIntercept` is already active.
-///
-/// Free function (not a method) to allow disjoint field borrows from the
-/// event-loop call sites that work with `state.*` after partial moves.
-pub(super) fn forward_lazy_parse_install(
-    stmt_name: &str,
-    prepared_statements: &HashMap<EcoString, PreparedStatement>,
-    origin_write_buf: &mut VecDeque<Bytes>,
-    origin_intercept: &mut OriginIntercept,
-) {
-    if stmt_name.is_empty() {
-        return;
-    }
-    if !matches!(origin_intercept, OriginIntercept::None) {
-        return;
-    }
-    let Some(stmt) = prepared_statements.get(stmt_name) else {
-        return;
-    };
-    if stmt.origin_prepared {
-        return;
-    }
-    let Some(parse_bytes) = stmt.parse_bytes.clone() else {
-        return;
-    };
-    // Cold lazy-Parse forward: materialize the refcounted slice into the
-    // origin write queue (BytesMut).
-    origin_write_buf.push_back(slices_concat(std::slice::from_ref(&parse_bytes)).freeze());
-    // The prepended Parse's ParseComplete is swallowed by the LazyParseInline
-    // intercept (which marks origin_prepared) — it is NOT a client-awaited
-    // response, so it is not among the forward's awaited ParseCompletes.
-    *origin_intercept = OriginIntercept::LazyParseInline {
-        statement_name: stmt_name.into(),
-    };
-    crate::metrics::handles()
-        .conn
-        .lazy_parse_forwarded
-        .increment(1);
 }
 
 #[instrument(skip_all)]
@@ -217,7 +173,17 @@ async fn handle_connection(
                 // reached the head; until then we drain origin and flush earlier
                 // responses without reading the client (no read-ahead), so the
                 // cache response can't jump ahead of an in-flight origin response.
-                let Some(msg) = state.egress.cache_dispatch() else {
+                // A settings probe in flight resolves what the read is keyed
+                // under, so the slot waits for its reply.
+                let settings_probed = state
+                    .exchanges
+                    .probe_pending(ProbeKind::SessionSettings { seq: 0 });
+                let dispatched = if settings_probed {
+                    None
+                } else {
+                    state.egress.cache_dispatch()
+                };
+                let Some(msg) = dispatched else {
                     if let Err(err) = state
                         .connection_select_drain(
                             &mut origin_framed_read,
@@ -572,7 +538,7 @@ fn read_query_bound(msg: &CacheMessage) -> Option<SubstitutedQuery> {
 /// that falls back to origin is preceded by a NOTICE, so the consistency
 /// harness can tell origin-served reads from cache serves (PGC-483).
 #[cfg(feature = "fault-injection")]
-fn fault_forward_notice_push(egress: &mut EgressQueue<CacheMessage, AwaitedReplies>) {
+fn fault_forward_notice_push(egress: &mut EgressQueue<CacheMessage>) {
     static ENABLED: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("PGCACHE_FAULT_FORWARD_NOTICE").is_some());
     if !*ENABLED {
@@ -584,7 +550,7 @@ fn fault_forward_notice_push(egress: &mut EgressQueue<CacheMessage, AwaitedRepli
     }
 }
 #[cfg(not(feature = "fault-injection"))]
-fn fault_forward_notice_push(_egress: &mut EgressQueue<CacheMessage, AwaitedReplies>) {}
+fn fault_forward_notice_push(_egress: &mut EgressQueue<CacheMessage>) {}
 
 /// The message of the forward tag; the consistency harness matches it verbatim.
 #[cfg(feature = "fault-injection")]
@@ -596,7 +562,7 @@ const FORWARD_NOTICE: &str = "pgcache: forwarded to origin";
 /// excludes the tag byte) is computed before mutating, so an out-of-range
 /// length (unreachable: auth messages are tiny) leaves the message
 /// unmodified rather than panicking — the strip is best-effort anyway.
-fn sasl_plus_mechanism_strip(data: &mut BytesMut) {
+pub(super) fn sasl_plus_mechanism_strip(data: &mut BytesMut) {
     let needle = b"SCRAM-SHA-256-PLUS\0";
     let Some(pos) = data
         .windows(needle.len())
@@ -643,7 +609,7 @@ impl ConnectionState {
         Self {
             origin_write_buf: VecDeque::new(),
             egress: EgressQueue::new(),
-            flush_describe_pending: false,
+            exchanges: ExchangeQueue::new(),
             cacheability_cache: CacheabilityCache::new(cacheability_store),
             transaction_status: TransactionStatus::Idle,
             block_isolation: IsolationState::Unknown,
@@ -654,7 +620,6 @@ impl ConnectionState {
             proxy_status: ProxyStatus::Normal,
             prepared_statements: HashMap::new(),
             portals: HashMap::new(),
-            origin_intercept: OriginIntercept::None,
             session_settings: SessionSettings::new(),
             telemetry: QueryTelemetry::new(),
             function_catalog,
@@ -726,20 +691,10 @@ impl ConnectionState {
         }
     }
 
-    /// Push a Sync-terminated batch to origin, recording the forward in
-    /// telemetry and reserving an ordered client-response slot so locally
-    /// produced responses (synth, cache) can't jump ahead of this one.
-    /// `awaited` is what the response is read against: the batch's Parses and
-    /// statement Describes.
-    pub(super) fn origin_dispatch(
-        &mut self,
-        bytes: BytesMut,
-        timing: Option<QueryTiming>,
-        awaited: AwaitedReplies,
-    ) {
-        self.telemetry.origin_forward(timing);
-        self.egress.origin_open_awaiting(awaited);
-        self.origin_write_buf.push_back(bytes.freeze());
+    /// Forward a simple `Query` to origin.
+    fn simple_query_forward(&mut self, query: BytesMut) {
+        self.telemetry.origin_forward(None);
+        self.origin_stream_write(query.freeze());
     }
 
     /// Handle a message from the client (frontend).
@@ -748,15 +703,6 @@ impl ConnectionState {
     pub(super) async fn handle_client_message(&mut self, msg: PgFrontendMessage) {
         trace!("net: client→proxy {:?}", msg.message_type);
 
-        // A prior Flush forwarded a Describe sub-request whose response carries
-        // no ReadyForQuery. The client only sends this next message after
-        // reading that response, so the describe egress slot is now complete:
-        // seal it so a following cache/forward response stays correctly ordered
-        // behind it instead of being blocked by the unsealed slot.
-        if self.flush_describe_pending {
-            self.flush_describe_pending = false;
-            self.egress.origin_seal();
-        }
         match msg.message_type {
             PgFrontendMessageType::Query => self.simple_query_handle(msg).await,
             PgFrontendMessageType::Parse => {
@@ -800,12 +746,17 @@ impl ConnectionState {
                 // write, and it carries no SQL to classify — record
                 // conservatively so a subsequent read isn't served stale.
                 self.forwarded_effects_apply(&StatementEffects::unknown());
+                self.origin_stream_write(msg.data.freeze());
+            }
+            PgFrontendMessageType::CopyDone | PgFrontendMessageType::CopyFail => {
+                self.exchanges.copy_end();
                 self.origin_write_buf.push_back(msg.data.freeze());
             }
             _ => {
-                // All other message types (CopyData/CopyDone payload, etc.) —
-                // forward to origin. Not writes in their own right (the COPY
-                // statement itself was already classified when forwarded).
+                // All other message types (CopyData payload, etc.) — forward
+                // to origin, which answers none of them. Not writes in their
+                // own right (the COPY statement itself was already classified
+                // when forwarded).
                 self.origin_write_buf.push_back(msg.data.freeze());
             }
         }
@@ -819,7 +770,9 @@ impl ConnectionState {
         m.conn.simple_queries.increment(1);
         self.telemetry.query_receive();
 
-        if self.cache_dispatch_possible() {
+        // A simple Query ends a group origin holds open, so it goes to origin
+        // whatever it reads.
+        if self.cache_dispatch_possible() && self.exchanges.at_rest() {
             let analyzed = handle_query(
                 &msg.data,
                 &mut self.cacheability_cache,
@@ -835,7 +788,7 @@ impl ConnectionState {
             // served stale, and a SET must still be tracked. Analyze
             // here (memoized) purely to classify.
             self.forwarded_statement_effects_apply(&msg.data).await;
-            self.origin_dispatch(msg.data, None, AwaitedReplies::default());
+            self.simple_query_forward(msg.data);
         }
     }
 
@@ -850,7 +803,7 @@ impl ConnectionState {
             Ok(Action::Forward(reason, effects)) => {
                 forward_reason_metric(reason);
                 self.forwarded_effects_apply(&effects);
-                self.origin_dispatch(msg.data, None, AwaitedReplies::default());
+                self.simple_query_forward(msg.data);
                 ProxyMode::Read
             }
             Ok(Action::CacheCheck(ast)) => {
@@ -878,7 +831,7 @@ impl ConnectionState {
                 // Unparseable: can't rule out a write — record
                 // connection-scoped so no read is served stale.
                 self.forwarded_effects_apply(&StatementEffects::unknown());
-                self.origin_dispatch(msg.data, None, AwaitedReplies::default());
+                self.simple_query_forward(msg.data);
                 ProxyMode::Read
             }
         }
@@ -918,49 +871,10 @@ impl ConnectionState {
         // it here (rather than lazily on the first byte back) keeps a request
         // the client pipelines behind the startup ordered after it — and lets
         // a probe injected at the startup ReadyForQuery see it in flight.
-        self.egress.origin_open();
-        self.origin_write_buf.push_back(msg.data.freeze());
+        self.origin_stream_write(msg.data.freeze());
     }
 
-    /// Handle a message from the origin database (backend).
-    /// Updates transaction state, captures parameter OIDs, and forwards to client.
-    #[expect(clippy::wildcard_enum_match_arm)]
-    pub(super) fn handle_origin_message(&mut self, mut msg: PgBackendMessage) {
-        trace!("net: origin→proxy {:?}", msg.message_type);
-
-        // A probe's reply, recognised by its position in origin's reply order,
-        // is consumed whole. Checked before the in-batch intercepts, which
-        // only ever apply to a client request's own response.
-        if self.egress.origin_reply_is_probe() {
-            self.probe_message_handle(&msg);
-            return;
-        }
-        if self.origin_intercept_handle(&msg) {
-            return;
-        }
-
-        match msg.message_type {
-            PgBackendMessageType::ParameterStatus => self.parameter_status_handle(&msg.data),
-            PgBackendMessageType::ParameterDescription => {
-                self.parameter_description_received(&msg.data);
-            }
-            PgBackendMessageType::RowDescription => {
-                self.statement_description_received(Some(&msg.data));
-            }
-            PgBackendMessageType::NoData => self.statement_description_received(None),
-            PgBackendMessageType::ParseComplete => self.parse_complete_received(),
-            PgBackendMessageType::Authentication => {
-                if authentication_type(&msg.data).is_some_and(|v| v == AUTHENTICATION_SASL) {
-                    sasl_plus_mechanism_strip(&mut msg.data);
-                }
-            }
-            PgBackendMessageType::ReadyForQuery => self.ready_for_query_handle(&msg.data),
-            _ => {}
-        }
-        self.origin_message_relay(msg);
-    }
-
-    fn parameter_status_handle(&mut self, data: &BytesMut) {
+    pub(super) fn parameter_status_handle(&mut self, data: &BytesMut) {
         let Some((name, value)) = parameter_status_parse(data) else {
             return;
         };
@@ -978,7 +892,7 @@ impl ConnectionState {
 
     /// Track a `ReadyForQuery`: transaction status (byte 5: 'I' idle, 'T' in
     /// a block, 'E' failed block) and everything that hangs off a block ending.
-    fn ready_for_query_handle(&mut self, data: &BytesMut) {
+    pub(super) fn ready_for_query_handle(&mut self, data: &BytesMut) {
         let previous_status = self.transaction_status;
         self.transaction_status = TransactionStatus::from_ready_for_query(data);
 
@@ -990,25 +904,6 @@ impl ConnectionState {
         }
 
         self.isolation_block_transition(previous_status);
-    }
-
-    /// Relay an origin message to the client's egress queue. ReadyForQuery
-    /// ends this request's response: seal its slot so the next slot (and any
-    /// locally-produced response behind it) can flush.
-    fn origin_message_relay(&mut self, msg: PgBackendMessage) {
-        trace!(
-            "net: origin→client {:?} ({} bytes)",
-            msg.message_type,
-            msg.data.len()
-        );
-        let was_rfq = matches!(msg.message_type, PgBackendMessageType::ReadyForQuery);
-        self.egress.origin_append(msg.data.freeze());
-        if was_rfq {
-            self.egress.origin_seal();
-            // Re-sync unknown session state (search_path on pre-PG18, the
-            // isolation default) and bound pending writes (ADR-048).
-            self.probes_inject();
-        }
     }
 
     /// Handle the outcome of a cache reply (the leased socket has already been
@@ -1078,19 +973,25 @@ impl ConnectionState {
     /// search_path-unknown, cache-unavailable).
     pub(super) fn forward_current_and_rest(&mut self, current_bytes: BytesMut) {
         let awaited = self.batch_awaited_take();
-        self.egress.cache_to_origin(awaited);
+        let slot = self
+            .egress
+            .cache_to_origin()
+            .unwrap_or_else(|| self.egress.origin_open());
         fault_forward_notice_push(&mut self.egress);
-        if let Some(stmt_name) = self.extended.pending_lazy_parse.take() {
-            forward_lazy_parse_install(
-                &stmt_name,
-                &self.prepared_statements,
-                &mut self.origin_write_buf,
-                &mut self.origin_intercept,
-            );
-        }
-        self.origin_write_buf.push_back(current_bytes.freeze());
-        self.batch_remaining_forward();
         self.proxy_mode = ProxyMode::Read;
+        // A simple `Query` is its own request: origin answers it up to its
+        // ReadyForQuery, and nothing is batched behind it.
+        if !self.extended.dispatch_is_extended {
+            self.origin_stream_write_into(slot, current_bytes.freeze());
+            return;
+        }
+        let mut frames = OriginFrames::new(awaited);
+        if let Some(stmt_name) = self.extended.pending_lazy_parse.take() {
+            self.origin_parse_ensure(&mut frames, &stmt_name);
+        }
+        frames.client_frames(current_bytes.freeze());
+        self.batch_remaining_forward(&mut frames);
+        self.origin_frames_write(frames, Some(slot));
     }
 
     /// Forward a cache miss/error to origin: the worker returns the missed

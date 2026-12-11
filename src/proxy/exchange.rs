@@ -1,0 +1,1009 @@
+//! Exchange queue — the single account of what is on a connection's origin
+//! socket, and of who each reply is for.
+//!
+//! Origin answers everything written to it in order, and it answers an
+//! extended-protocol frame only once a Flush or Sync follows. Every write to
+//! origin that expects a reply therefore pushes an **exchange** here, in wire
+//! order, and each origin message is read against the oldest one:
+//! * **frames** — extended-protocol frames, with one [`Expected`] reply per
+//!   frame saying whether the client or the proxy asked for it and what it
+//!   changes once it arrives;
+//! * **stream** — a request whose whole reply runs to its `ReadyForQuery` (a
+//!   simple `Query`, a function call, the startup handshake);
+//! * **probe** — a query of the proxy's own, swallowed whole.
+//!
+//! A reply is matched by position, never by timing: an `ErrorResponse` is
+//! sent ahead of any Flush, so only *when a reply is due* depends on flush
+//! points. After an error origin skips every frame up to the next Sync, and
+//! a simple `Query` sent meanwhile gets no reply at all; the queue voids
+//! those exchanges rather than wait for replies that will not come. The same
+//! goes for a Sync or Flush origin reads while it is taking COPY data: it
+//! ignores them, so the queue does too.
+//!
+//! The queue is generic over `S`, the handle of the client-bound slot an
+//! exchange's replies are relayed into, and `F`, what a completed reply
+//! changes in the connection; it treats both opaquely.
+
+use std::collections::VecDeque;
+use std::mem::discriminant;
+
+use ecow::EcoString;
+use smallvec::SmallVec;
+
+/// A query the proxy injects on the origin socket for its own bookkeeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeKind {
+    /// One `current_setting(…)` column per tracked session setting
+    /// (PGC-287; covers the pre-PG18 search_path discovery of ADR-006 and the
+    /// isolation default of ADR-054). `seq` is the connection's mutation
+    /// sequence at injection: the sample fills only values unknown since
+    /// before it.
+    SessionSettings { seq: u64 },
+    /// `SELECT pg_current_wal_insert_lsn()`: its LSN bounds the writes recorded
+    /// through `stamp_seq` (ADR-048).
+    CommitLsn { stamp_seq: u64 },
+}
+
+/// The columns of a probe's one `DataRow`; `None` is SQL NULL.
+pub(super) type ProbeRow = SmallVec<[Option<EcoString>; 8]>;
+
+impl ProbeKind {
+    fn same_kind(self, other: Self) -> bool {
+        discriminant(&self) == discriminant(&other)
+    }
+}
+
+/// A probe whose `ReadyForQuery` arrived: what it was, and the columns of its
+/// one `DataRow` (`None` if the probe errored or returned nothing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProbeResult {
+    pub(super) kind: ProbeKind,
+    pub(super) row: Option<ProbeRow>,
+}
+
+/// What origin answers one extended-protocol frame with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reply {
+    ParseComplete,
+    BindComplete,
+    CloseComplete,
+    /// ParameterDescription, then RowDescription or NoData.
+    StatementDescription,
+    /// RowDescription or NoData.
+    PortalDescription,
+    /// Rows (or a COPY) up to CommandComplete, PortalSuspended or
+    /// EmptyQueryResponse.
+    ExecuteResult,
+}
+
+impl Reply {
+    /// Whether `message` is the one that ends this reply.
+    fn ended_by(self, message: OriginMessage) -> bool {
+        match self {
+            Reply::ParseComplete => message == OriginMessage::ParseComplete,
+            Reply::BindComplete => message == OriginMessage::BindComplete,
+            Reply::CloseComplete => message == OriginMessage::CloseComplete,
+            Reply::StatementDescription | Reply::PortalDescription => {
+                message == OriginMessage::Description
+            }
+            Reply::ExecuteResult => message == OriginMessage::ExecuteEnd,
+        }
+    }
+}
+
+/// Who asked for a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Audience {
+    Client,
+    /// A frame the proxy put on the wire itself: its reply is swallowed.
+    Proxy,
+}
+
+/// The reply one frame is owed.
+#[derive(Debug)]
+pub(super) struct Expected<F> {
+    pub(super) reply: Reply,
+    pub(super) audience: Audience,
+    /// What the reply changes once it has arrived in full.
+    pub(super) effect: Option<F>,
+}
+
+/// The replies owed to the frames of one write, in wire order.
+pub(super) type ExpectedReplies<F> = SmallVec<[Expected<F>; 4]>;
+
+/// How a run of frames ends on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FramesEnd {
+    /// No Sync: origin's group stays open, and the run is answered once its
+    /// last reply has arrived.
+    Open,
+    /// A Sync: the run is answered by its `ReadyForQuery`.
+    Sync,
+}
+
+/// An origin message, as far as routing needs to tell it apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OriginMessage {
+    ParseComplete,
+    BindComplete,
+    CloseComplete,
+    /// The first half of a statement description.
+    ParameterDescription,
+    /// RowDescription or NoData.
+    Description,
+    /// CommandComplete, PortalSuspended or EmptyQueryResponse.
+    ExecuteEnd,
+    Error,
+    ReadyForQuery,
+    /// Origin now reads COPY data, and ignores a Sync or Flush until the
+    /// copy ends.
+    CopyIn,
+    /// ParameterStatus or NotificationResponse: sent on origin's own
+    /// initiative, whatever it is answering.
+    Unsolicited,
+    /// NoticeResponse: part of the reply in progress, or unsolicited.
+    Notice,
+    /// Part of a reply in progress: rows, COPY traffic, authentication.
+    Part,
+}
+
+/// Where one origin message goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Destination<S> {
+    /// Relayed into this client-bound slot.
+    Client(S),
+    /// Swallowed: the proxy asked for it.
+    Proxy,
+    /// Part of the probe at the head; see [`ExchangeQueue::probe_row`] and
+    /// [`ExchangeQueue::probe_complete`].
+    Probe,
+    /// Nothing on the wire asked for it.
+    Unowned,
+}
+
+/// What to do with one origin message.
+#[derive(Debug)]
+pub(super) struct Routed<S, F> {
+    pub(super) to: Destination<S>,
+    /// The effect of the reply this message completed.
+    pub(super) effect: Option<F>,
+    /// Slots that receive nothing after this message.
+    pub(super) finished: SmallVec<[S; 1]>,
+}
+
+impl<S, F> Routed<S, F> {
+    fn to(to: Destination<S>) -> Self {
+        Self {
+            to,
+            effect: None,
+            finished: SmallVec::new(),
+        }
+    }
+}
+
+enum Exchange<S, F> {
+    Frames {
+        expected: ExpectedReplies<F>,
+        /// How many of `expected` are answered or void.
+        answered: usize,
+        end: FramesEnd,
+        slot: S,
+    },
+    Stream {
+        slot: S,
+    },
+    Probe {
+        kind: ProbeKind,
+        row: Option<ProbeRow>,
+    },
+}
+
+/// What is on one connection's origin socket, oldest first.
+pub(super) struct ExchangeQueue<S, F> {
+    exchanges: VecDeque<Exchange<S, F>>,
+    /// Origin met an error in a group whose Sync is not yet on the wire: it
+    /// answers nothing more until that Sync.
+    skipping: bool,
+    /// The last write left origin's group open (no Sync, no simple Query).
+    group_open: bool,
+    /// Origin is reading COPY data: it ignores a Sync or Flush.
+    copy_in: bool,
+}
+
+impl<S: Copy, F> ExchangeQueue<S, F> {
+    pub(super) fn new() -> Self {
+        Self {
+            exchanges: VecDeque::new(),
+            skipping: false,
+            group_open: false,
+            copy_in: false,
+        }
+    }
+
+    /// Whether origin holds no open extended-protocol group, as of the last
+    /// write: a probe or a simple Query may go on the wire.
+    pub(super) fn at_rest(&self) -> bool {
+        !self.group_open
+    }
+
+    /// Whether nothing on the wire awaits a reply.
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.exchanges.is_empty()
+    }
+
+    // --- Writes ------------------------------------------------------------
+
+    /// Extended-protocol frames were written to origin. Returns `false` when
+    /// origin will not answer them (it is skipping to a Sync that is not
+    /// among them): `slot` then receives nothing.
+    #[must_use]
+    pub(super) fn frames_push(
+        &mut self,
+        expected: ExpectedReplies<F>,
+        end: FramesEnd,
+        slot: S,
+    ) -> bool {
+        if expected.is_empty() && (self.copy_in || end == FramesEnd::Open) {
+            return false;
+        }
+        match end {
+            FramesEnd::Open => {
+                self.group_open = true;
+                if self.skipping {
+                    return false;
+                }
+                self.exchanges.push_back(Exchange::Frames {
+                    expected,
+                    answered: 0,
+                    end,
+                    slot,
+                });
+            }
+            FramesEnd::Sync => {
+                self.group_open = false;
+                // A skipping origin answers the Sync alone.
+                let answered = if self.skipping { expected.len() } else { 0 };
+                self.skipping = false;
+                self.exchanges.push_back(Exchange::Frames {
+                    expected,
+                    answered,
+                    end,
+                    slot,
+                });
+            }
+        }
+        true
+    }
+
+    /// A request answered by everything up to its `ReadyForQuery` was
+    /// written. Returns `false` when origin, skipping to a Sync, discards it
+    /// unanswered.
+    #[must_use]
+    pub(super) fn stream_push(&mut self, slot: S) -> bool {
+        if self.skipping {
+            return false;
+        }
+        self.group_open = false;
+        self.exchanges.push_back(Exchange::Stream { slot });
+        true
+    }
+
+    /// The client's CopyDone or CopyFail was written: origin stops reading
+    /// COPY data.
+    pub(super) fn copy_end(&mut self) {
+        self.copy_in = false;
+    }
+
+    /// The effects of the replies origin still owes, oldest first.
+    pub(super) fn effects_pending(&self) -> impl Iterator<Item = &F> {
+        self.exchanges
+            .iter()
+            .filter_map(|exchange| match exchange {
+                Exchange::Frames {
+                    expected, answered, ..
+                } => expected.get(*answered..),
+                Exchange::Stream { .. } | Exchange::Probe { .. } => None,
+            })
+            .flatten()
+            .filter_map(|reply| reply.effect.as_ref())
+    }
+
+    /// A probe was written. Only at rest, where origin answers it.
+    pub(super) fn probe_push(&mut self, kind: ProbeKind) {
+        debug_assert!(self.at_rest(), "probe written into an open group");
+        self.exchanges
+            .push_back(Exchange::Probe { kind, row: None });
+    }
+
+    // --- Probes ------------------------------------------------------------
+
+    /// Whether a probe of this kind (ignoring its payload) is awaiting a reply.
+    pub(super) fn probe_pending(&self, kind: ProbeKind) -> bool {
+        self.exchanges
+            .iter()
+            .any(|e| matches!(e, Exchange::Probe { kind: k, .. } if k.same_kind(kind)))
+    }
+
+    /// Record the row of the probe origin is answering. No-op if it is not
+    /// answering a probe.
+    pub(super) fn probe_row(&mut self, columns: ProbeRow) {
+        if let Some(Exchange::Probe { row, .. }) = self.exchanges.front_mut() {
+            *row = Some(columns);
+        }
+    }
+
+    /// The `ReadyForQuery` of the probe origin is answering arrived: remove
+    /// it and hand back what it collected.
+    pub(super) fn probe_complete(&mut self) -> Option<ProbeResult> {
+        match self.exchanges.front() {
+            Some(Exchange::Probe { .. }) => {}
+            _ => return None,
+        }
+        match self.exchanges.pop_front() {
+            Some(Exchange::Probe { kind, row }) => Some(ProbeResult { kind, row }),
+            _ => None,
+        }
+    }
+
+    // --- Replies -----------------------------------------------------------
+
+    /// The effect of the reply origin is sending now, to fill in from a
+    /// message that does not complete it.
+    pub(super) fn reply_effect_mut(&mut self) -> Option<&mut F> {
+        match self.exchanges.front_mut() {
+            Some(Exchange::Frames {
+                expected, answered, ..
+            }) => expected.get_mut(*answered)?.effect.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// Route one origin message: where it goes, what it completes, and which
+    /// slots are done.
+    pub(super) fn reply_route(&mut self, message: OriginMessage) -> Routed<S, F> {
+        match message {
+            OriginMessage::ReadyForQuery => self.ready_route(),
+            OriginMessage::Unsolicited => Routed::to(match self.exchanges.front() {
+                Some(Exchange::Frames { slot, .. } | Exchange::Stream { slot }) => {
+                    Destination::Client(*slot)
+                }
+                Some(Exchange::Probe { .. }) | None => Destination::Unowned,
+            }),
+            OriginMessage::Error => self.error_route(),
+            OriginMessage::CopyIn => self.copy_in_route(),
+            OriginMessage::ParameterDescription | OriginMessage::Part | OriginMessage::Notice => {
+                Routed::to(match self.exchanges.front() {
+                    Some(Exchange::Frames {
+                        expected,
+                        answered,
+                        slot,
+                        ..
+                    }) => match expected.get(*answered).map(|e| e.audience) {
+                        Some(Audience::Proxy) => Destination::Proxy,
+                        Some(Audience::Client) | None => Destination::Client(*slot),
+                    },
+                    Some(Exchange::Stream { slot }) => Destination::Client(*slot),
+                    Some(Exchange::Probe { .. }) => Destination::Probe,
+                    None => Destination::Unowned,
+                })
+            }
+            OriginMessage::ParseComplete
+            | OriginMessage::BindComplete
+            | OriginMessage::CloseComplete
+            | OriginMessage::Description
+            | OriginMessage::ExecuteEnd => self.completion_route(message),
+        }
+    }
+
+    /// A message that ends the reply to one frame. One that does not end the
+    /// reply origin owes next is relayed without being counted.
+    fn completion_route(&mut self, message: OriginMessage) -> Routed<S, F> {
+        let (mut routed, done) = match self.exchanges.front_mut() {
+            Some(Exchange::Frames {
+                expected,
+                answered,
+                end,
+                slot,
+            }) => {
+                let slot = *slot;
+                let Some(reply) = expected
+                    .get_mut(*answered)
+                    .filter(|reply| reply.reply.ended_by(message))
+                else {
+                    return Routed::to(Destination::Client(slot));
+                };
+                *answered += 1;
+                let routed = Routed {
+                    to: match reply.audience {
+                        Audience::Client => Destination::Client(slot),
+                        Audience::Proxy => Destination::Proxy,
+                    },
+                    effect: reply.effect.take(),
+                    finished: SmallVec::new(),
+                };
+                let done = *end == FramesEnd::Open && *answered == expected.len();
+                (routed, done.then_some(slot))
+            }
+            // Inside a stream these are part of the one reply.
+            Some(Exchange::Stream { slot }) => return Routed::to(Destination::Client(*slot)),
+            Some(Exchange::Probe { .. }) => return Routed::to(Destination::Probe),
+            None => return Routed::to(Destination::Unowned),
+        };
+        if let Some(slot) = done {
+            self.exchanges.pop_front();
+            routed.finished.push(slot);
+        }
+        routed
+    }
+
+    /// A `CopyInResponse`: origin reads COPY data from here on, so a Sync
+    /// already written behind the COPY's Execute is read as part of it and
+    /// ignored.
+    fn copy_in_route(&mut self) -> Routed<S, F> {
+        let slot = match self.exchanges.front_mut() {
+            Some(Exchange::Frames { end, slot, .. }) => {
+                *end = FramesEnd::Open;
+                *slot
+            }
+            Some(Exchange::Stream { slot }) => *slot,
+            Some(Exchange::Probe { .. }) => return Routed::to(Destination::Probe),
+            None => return Routed::to(Destination::Unowned),
+        };
+        self.copy_in = true;
+        let mut routed = Routed::to(Destination::Client(slot));
+        while let Some(Exchange::Frames { expected, slot, .. }) = self.exchanges.get(1)
+            && expected.is_empty()
+        {
+            routed.finished.push(*slot);
+            self.exchanges.remove(1);
+        }
+        if self.exchanges.len() == 1
+            && matches!(self.exchanges.front(), Some(Exchange::Frames { .. }))
+        {
+            self.group_open = true;
+        }
+        routed
+    }
+
+    /// An `ErrorResponse`: the client's, whoever asked for the failed frame,
+    /// and the end of every reply origin owed up to the next Sync.
+    fn error_route(&mut self) -> Routed<S, F> {
+        self.copy_in = false;
+        let (slot, open) = match self.exchanges.front_mut() {
+            Some(Exchange::Frames {
+                expected,
+                answered,
+                end,
+                slot,
+            }) => {
+                *answered = expected.len();
+                (*slot, *end == FramesEnd::Open)
+            }
+            Some(Exchange::Stream { slot }) => return Routed::to(Destination::Client(*slot)),
+            Some(Exchange::Probe { .. }) => return Routed::to(Destination::Probe),
+            None => return Routed::to(Destination::Unowned),
+        };
+        let mut routed = Routed::to(Destination::Client(slot));
+        if open {
+            self.exchanges.pop_front();
+            routed.finished.push(slot);
+            self.skipped_void(&mut routed.finished);
+        }
+        routed
+    }
+
+    /// Origin is skipping to the next Sync: void what is on the wire up to
+    /// it, or remember to void what is written before it.
+    fn skipped_void(&mut self, finished: &mut SmallVec<[S; 1]>) {
+        loop {
+            match self.exchanges.front_mut() {
+                Some(Exchange::Frames {
+                    expected,
+                    answered,
+                    end: FramesEnd::Sync,
+                    ..
+                }) => {
+                    *answered = expected.len();
+                    return;
+                }
+                Some(Exchange::Frames { slot, .. } | Exchange::Stream { slot }) => {
+                    finished.push(*slot);
+                    self.exchanges.pop_front();
+                }
+                Some(Exchange::Probe { .. }) => {
+                    self.exchanges.pop_front();
+                }
+                None => {
+                    self.skipping = true;
+                    self.group_open = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A `ReadyForQuery` ends the oldest exchange that a Sync or a stream
+    /// ended on the wire; an open run still ahead of it was skipped.
+    fn ready_route(&mut self) -> Routed<S, F> {
+        let mut finished = SmallVec::new();
+        loop {
+            match self.exchanges.front() {
+                Some(Exchange::Frames {
+                    end: FramesEnd::Open,
+                    slot,
+                    ..
+                }) => {
+                    finished.push(*slot);
+                    self.exchanges.pop_front();
+                }
+                Some(Exchange::Frames { slot, .. } | Exchange::Stream { slot }) => {
+                    let slot = *slot;
+                    self.exchanges.pop_front();
+                    finished.push(slot);
+                    return Routed {
+                        to: Destination::Client(slot),
+                        effect: None,
+                        finished,
+                    };
+                }
+                Some(Exchange::Probe { .. }) => {
+                    return Routed {
+                        to: Destination::Probe,
+                        effect: None,
+                        finished,
+                    };
+                }
+                None => {
+                    return Routed {
+                        to: Destination::Unowned,
+                        effect: None,
+                        finished,
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smallvec::smallvec;
+
+    use super::*;
+
+    type TestQueue = ExchangeQueue<u8, &'static str>;
+
+    fn expected(reply: Reply) -> Expected<&'static str> {
+        Expected {
+            reply,
+            audience: Audience::Client,
+            effect: None,
+        }
+    }
+
+    fn effect(reply: Reply, audience: Audience, effect: &'static str) -> Expected<&'static str> {
+        Expected {
+            reply,
+            audience,
+            effect: Some(effect),
+        }
+    }
+
+    fn client(routed: &Routed<u8, &'static str>) -> Option<u8> {
+        match routed.to {
+            Destination::Client(slot) => Some(slot),
+            Destination::Proxy | Destination::Probe | Destination::Unowned => None,
+        }
+    }
+
+    #[test]
+    fn test_replies_go_to_the_oldest_exchange_in_frame_order() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![
+                effect(Reply::ParseComplete, Audience::Client, "s1 prepared"),
+                expected(Reply::BindComplete),
+                expected(Reply::ExecuteResult),
+            ],
+            FramesEnd::Sync,
+            1,
+        ));
+        assert!(q.frames_push(
+            smallvec![effect(
+                Reply::ParseComplete,
+                Audience::Client,
+                "s2 prepared"
+            )],
+            FramesEnd::Sync,
+            2,
+        ));
+
+        let parse = q.reply_route(OriginMessage::ParseComplete);
+        assert_eq!(client(&parse), Some(1));
+        assert_eq!(parse.effect, Some("s1 prepared"));
+        assert_eq!(client(&q.reply_route(OriginMessage::BindComplete)), Some(1));
+        assert_eq!(client(&q.reply_route(OriginMessage::Part)), Some(1));
+        assert_eq!(client(&q.reply_route(OriginMessage::ExecuteEnd)), Some(1));
+        let ready = q.reply_route(OriginMessage::ReadyForQuery);
+        assert_eq!(client(&ready), Some(1));
+        assert_eq!(ready.finished.as_slice(), &[1]);
+
+        let parse = q.reply_route(OriginMessage::ParseComplete);
+        assert_eq!(client(&parse), Some(2));
+        assert_eq!(parse.effect, Some("s2 prepared"));
+        assert_eq!(
+            q.reply_route(OriginMessage::ReadyForQuery)
+                .finished
+                .as_slice(),
+            &[2]
+        );
+        assert!(q.is_empty());
+    }
+
+    /// A Parse the proxy put ahead of a client's frames is swallowed at its
+    /// own position, however many forwards are in flight ahead of it.
+    #[test]
+    fn test_proxy_frame_is_swallowed_at_its_own_position() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![
+                expected(Reply::ParseComplete),
+                expected(Reply::BindComplete)
+            ],
+            FramesEnd::Sync,
+            1,
+        ));
+        assert!(q.frames_push(
+            smallvec![
+                effect(Reply::ParseComplete, Audience::Proxy, "s2 prepared"),
+                expected(Reply::BindComplete),
+            ],
+            FramesEnd::Sync,
+            2,
+        ));
+
+        assert_eq!(
+            client(&q.reply_route(OriginMessage::ParseComplete)),
+            Some(1)
+        );
+        assert_eq!(client(&q.reply_route(OriginMessage::BindComplete)), Some(1));
+        q.reply_route(OriginMessage::ReadyForQuery);
+
+        let lazy = q.reply_route(OriginMessage::ParseComplete);
+        assert_eq!(lazy.to, Destination::Proxy);
+        assert_eq!(lazy.effect, Some("s2 prepared"));
+        assert_eq!(client(&q.reply_route(OriginMessage::BindComplete)), Some(2));
+    }
+
+    #[test]
+    fn test_statement_description_completes_on_its_second_half() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![effect(
+                Reply::StatementDescription,
+                Audience::Client,
+                "described"
+            )],
+            FramesEnd::Sync,
+            1,
+        ));
+        let first = q.reply_route(OriginMessage::ParameterDescription);
+        assert_eq!(client(&first), Some(1));
+        assert_eq!(first.effect, None);
+        assert_eq!(q.reply_effect_mut(), Some(&mut "described"));
+        let second = q.reply_route(OriginMessage::Description);
+        assert_eq!(second.effect, Some("described"));
+        assert_eq!(q.reply_effect_mut(), None);
+    }
+
+    /// A run with no Sync is answered once its last reply is in; its slot is
+    /// done without a `ReadyForQuery`.
+    #[test]
+    fn test_open_run_finishes_on_its_last_reply() {
+        let mut q = TestQueue::new();
+        assert!(q.at_rest());
+        assert!(q.frames_push(
+            smallvec![
+                expected(Reply::ParseComplete),
+                expected(Reply::StatementDescription),
+            ],
+            FramesEnd::Open,
+            1,
+        ));
+        assert!(!q.at_rest());
+        assert!(
+            q.reply_route(OriginMessage::ParseComplete)
+                .finished
+                .is_empty()
+        );
+        q.reply_route(OriginMessage::ParameterDescription);
+        let last = q.reply_route(OriginMessage::Description);
+        assert_eq!(last.finished.as_slice(), &[1]);
+        assert!(q.is_empty());
+
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 2));
+        assert!(q.at_rest());
+        assert_eq!(
+            client(&q.reply_route(OriginMessage::ReadyForQuery)),
+            Some(2)
+        );
+    }
+
+    /// An error in an open run voids everything origin was sent up to the
+    /// next Sync: later open runs, a simple Query, and the frames ahead of
+    /// that Sync.
+    #[test]
+    fn test_error_in_an_open_run_voids_up_to_the_sync() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![
+                expected(Reply::ExecuteResult),
+                expected(Reply::CloseComplete)
+            ],
+            FramesEnd::Open,
+            1,
+        ));
+        assert!(q.frames_push(
+            smallvec![expected(Reply::CloseComplete)],
+            FramesEnd::Open,
+            2,
+        ));
+        assert!(q.stream_push(3));
+        assert!(q.frames_push(
+            smallvec![effect(Reply::ParseComplete, Audience::Client, "prepared")],
+            FramesEnd::Sync,
+            4,
+        ));
+
+        let error = q.reply_route(OriginMessage::Error);
+        assert_eq!(client(&error), Some(1));
+        assert_eq!(error.finished.as_slice(), &[1, 2, 3]);
+
+        // The skipped Parse is never answered: the Sync's ReadyForQuery is
+        // the next thing origin sends.
+        let ready = q.reply_route(OriginMessage::ReadyForQuery);
+        assert_eq!(client(&ready), Some(4));
+        assert_eq!(ready.effect, None);
+        assert!(q.is_empty());
+        assert!(q.at_rest());
+    }
+
+    /// Writes that reach a skipping origin before its Sync are discarded by
+    /// it; the Sync is answered alone.
+    #[test]
+    fn test_writes_to_a_skipping_origin_are_void() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![expected(Reply::ExecuteResult)],
+            FramesEnd::Open,
+            1,
+        ));
+        assert_eq!(
+            q.reply_route(OriginMessage::Error).finished.as_slice(),
+            &[1]
+        );
+        assert!(!q.at_rest());
+
+        assert!(!q.frames_push(
+            smallvec![expected(Reply::CloseComplete)],
+            FramesEnd::Open,
+            2,
+        ));
+        assert!(!q.stream_push(3));
+        assert!(!q.at_rest());
+        assert!(q.frames_push(smallvec![expected(Reply::BindComplete)], FramesEnd::Sync, 4,));
+        assert!(q.at_rest());
+        let ready = q.reply_route(OriginMessage::ReadyForQuery);
+        assert_eq!(client(&ready), Some(4));
+        assert!(q.is_empty());
+
+        // The group is over: origin answers again.
+        assert!(q.stream_push(5));
+    }
+
+    /// An error in a run its own Sync ends leaves the rest of the queue
+    /// alone.
+    #[test]
+    fn test_error_before_its_own_sync_voids_only_its_run() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![
+                expected(Reply::ParseComplete),
+                effect(Reply::BindComplete, Audience::Client, "bound"),
+            ],
+            FramesEnd::Sync,
+            1,
+        ));
+        assert!(q.frames_push(
+            smallvec![effect(Reply::ParseComplete, Audience::Client, "prepared")],
+            FramesEnd::Sync,
+            2,
+        ));
+        let error = q.reply_route(OriginMessage::Error);
+        assert_eq!(client(&error), Some(1));
+        assert!(error.finished.is_empty());
+        assert_eq!(
+            client(&q.reply_route(OriginMessage::ReadyForQuery)),
+            Some(1)
+        );
+        assert_eq!(
+            q.reply_route(OriginMessage::ParseComplete).effect,
+            Some("prepared")
+        );
+    }
+
+    /// Origin ignores the Sync that follows a COPY's Execute: the copy's
+    /// result and the `ReadyForQuery` come only after the Sync that follows
+    /// the data.
+    #[test]
+    fn test_sync_read_during_copy_in_is_ignored() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![
+                expected(Reply::ParseComplete),
+                expected(Reply::BindComplete),
+                expected(Reply::ExecuteResult),
+            ],
+            FramesEnd::Sync,
+            1,
+        ));
+        assert!(q.at_rest());
+        q.reply_route(OriginMessage::ParseComplete);
+        q.reply_route(OriginMessage::BindComplete);
+        assert_eq!(client(&q.reply_route(OriginMessage::CopyIn)), Some(1));
+        assert!(!q.at_rest());
+        // A Sync sent while origin reads the data is ignored as well.
+        assert!(!q.frames_push(smallvec![], FramesEnd::Sync, 2));
+
+        q.copy_end();
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 3));
+        assert!(q.at_rest());
+        let complete = q.reply_route(OriginMessage::ExecuteEnd);
+        assert_eq!(client(&complete), Some(1));
+        assert_eq!(complete.finished.as_slice(), &[1]);
+        let ready = q.reply_route(OriginMessage::ReadyForQuery);
+        assert_eq!(client(&ready), Some(3));
+        assert!(q.is_empty());
+    }
+
+    /// A copy that fails while origin reads its data leaves origin skipping
+    /// to the Sync that follows the data.
+    #[test]
+    fn test_error_during_copy_in_skips_to_the_sync_after_the_data() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![expected(Reply::ExecuteResult)],
+            FramesEnd::Sync,
+            1,
+        ));
+        q.reply_route(OriginMessage::CopyIn);
+        let error = q.reply_route(OriginMessage::Error);
+        assert_eq!(client(&error), Some(1));
+        assert_eq!(error.finished.as_slice(), &[1]);
+        q.copy_end();
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 2));
+        assert_eq!(
+            client(&q.reply_route(OriginMessage::ReadyForQuery)),
+            Some(2)
+        );
+        assert!(q.is_empty());
+    }
+
+    /// A reply that is not the one owed next leaves the account as it was.
+    #[test]
+    fn test_reply_out_of_place_is_relayed_uncounted() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![effect(Reply::BindComplete, Audience::Proxy, "bound")],
+            FramesEnd::Sync,
+            1,
+        ));
+        let stray = q.reply_route(OriginMessage::ParseComplete);
+        assert_eq!(client(&stray), Some(1));
+        assert_eq!(stray.effect, None);
+        let bound = q.reply_route(OriginMessage::BindComplete);
+        assert_eq!(bound.to, Destination::Proxy);
+        assert_eq!(bound.effect, Some("bound"));
+    }
+
+    #[test]
+    fn test_effects_pending_lists_unanswered_replies() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![
+                effect(Reply::ParseComplete, Audience::Client, "s1"),
+                effect(Reply::ParseComplete, Audience::Proxy, "s2"),
+            ],
+            FramesEnd::Sync,
+            1,
+        ));
+        assert_eq!(
+            q.effects_pending().copied().collect::<Vec<_>>(),
+            ["s1", "s2"]
+        );
+        q.reply_route(OriginMessage::ParseComplete);
+        assert_eq!(q.effects_pending().copied().collect::<Vec<_>>(), ["s2"]);
+        q.reply_route(OriginMessage::Error);
+        assert_eq!(q.effects_pending().count(), 0);
+    }
+
+    #[test]
+    fn test_stream_takes_everything_up_to_its_ready_for_query() {
+        let mut q = TestQueue::new();
+        assert!(q.stream_push(1));
+        for message in [
+            OriginMessage::Description,
+            OriginMessage::Part,
+            OriginMessage::ExecuteEnd,
+            OriginMessage::Error,
+            OriginMessage::Unsolicited,
+            OriginMessage::Notice,
+        ] {
+            let routed = q.reply_route(message);
+            assert_eq!(client(&routed), Some(1));
+            assert!(routed.finished.is_empty());
+        }
+        assert_eq!(
+            q.reply_route(OriginMessage::ReadyForQuery)
+                .finished
+                .as_slice(),
+            &[1]
+        );
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn test_probe_is_answered_at_its_place_in_wire_order() {
+        let mut q = TestQueue::new();
+        assert!(q.stream_push(1));
+        q.probe_push(ProbeKind::SessionSettings { seq: 0 });
+        assert!(q.probe_pending(ProbeKind::SessionSettings { seq: 9 }));
+        assert!(!q.probe_pending(ProbeKind::CommitLsn { stamp_seq: 0 }));
+        assert!(q.probe_complete().is_none());
+
+        assert_eq!(client(&q.reply_route(OriginMessage::Part)), Some(1));
+        q.reply_route(OriginMessage::ReadyForQuery);
+
+        assert_eq!(q.reply_route(OriginMessage::Part).to, Destination::Probe);
+        q.probe_row(smallvec![Some("public".into()), None]);
+        assert_eq!(
+            q.reply_route(OriginMessage::ReadyForQuery).to,
+            Destination::Probe
+        );
+        let done = q.probe_complete().expect("probe at the head");
+        assert_eq!(done.kind, ProbeKind::SessionSettings { seq: 0 });
+        assert_eq!(done.row, Some(smallvec![Some("public".into()), None]));
+        assert!(q.is_empty());
+    }
+
+    /// What origin sends on its own initiative is the client's even while a
+    /// probe is being answered, and has no owner on an idle socket.
+    #[test]
+    fn test_unsolicited_message_is_never_a_probe_reply() {
+        let mut q = TestQueue::new();
+        assert_eq!(
+            q.reply_route(OriginMessage::Unsolicited).to,
+            Destination::Unowned
+        );
+        q.probe_push(ProbeKind::CommitLsn { stamp_seq: 1 });
+        assert_eq!(
+            q.reply_route(OriginMessage::Unsolicited).to,
+            Destination::Unowned
+        );
+        assert_eq!(q.reply_route(OriginMessage::Notice).to, Destination::Probe);
+        assert!(q.probe_pending(ProbeKind::CommitLsn { stamp_seq: 0 }));
+    }
+
+    #[test]
+    fn test_reply_with_nothing_on_the_wire_is_unowned() {
+        let mut q = TestQueue::new();
+        for message in [
+            OriginMessage::Error,
+            OriginMessage::Part,
+            OriginMessage::ReadyForQuery,
+        ] {
+            assert_eq!(q.reply_route(message).to, Destination::Unowned);
+        }
+    }
+}

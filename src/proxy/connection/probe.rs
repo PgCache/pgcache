@@ -4,12 +4,12 @@
 //! Two probes exist — the session-settings sample (PGC-287: one
 //! `current_setting` column per tracked setting, covering the pre-PG18
 //! search_path discovery of ADR-006 and the isolation default of ADR-054) and
-//! `SELECT pg_current_wal_insert_lsn()` (ADR-048). Each takes a `Probe` slot
-//! in the egress queue at its position in origin's reply order, so its reply
-//! is recognised by position however many client requests are in flight
-//! around it (see `proxy::egress`). No probe needs a quiescent socket: it is
-//! injected at any origin `ReadyForQuery`, client-visible or a probe's own,
-//! and the conditions are purely state-based. The settings probe runs inside
+//! `SELECT pg_current_wal_insert_lsn()` (ADR-048). Each is an exchange of its
+//! own on the origin socket, so its reply is recognised by position however
+//! many client requests are in flight around it (see `proxy::exchange`). No
+//! probe needs a quiescent socket: it is injected at any origin
+//! `ReadyForQuery`, client-visible or a probe's own, and the conditions are
+//! purely state-based. The settings probe runs inside
 //! blocks too — a `SET LOCAL` value is what an in-block read must honour —
 //! and its own `ReadyForQuery` status scopes the sample. The commit-LSN probe
 //! must not run inside a block and is skipped while one is open or a
@@ -27,7 +27,7 @@ use crate::pg::protocol::{
     backend::{PgBackendMessage, PgBackendMessageType, TransactionStatus, data_row_columns},
     frontend::ProbeQuery,
 };
-use crate::proxy::egress::{ProbeKind, ProbeResult};
+use crate::proxy::exchange::{ProbeKind, ProbeResult};
 use crate::proxy::session_settings::SETTINGS_PROBE_SQL;
 
 const SETTINGS_PROBE: ProbeQuery = ProbeQuery::new(SETTINGS_PROBE_SQL);
@@ -39,12 +39,11 @@ static WAL_INSERT_LSN_PROBE_MESSAGE: LazyLock<Bytes> =
 
 impl ConnectionState {
     /// Inject every probe the connection's state calls for. Run after each
-    /// origin `ReadyForQuery`. Skipped while an extended-protocol group has
-    /// bytes on the socket outside any egress slot (a Flush-terminated
-    /// Describe, or a Close/Flush ahead of its Sync): their replies carry no
-    /// `ReadyForQuery` to order a probe against.
+    /// origin `ReadyForQuery`. Skipped while origin holds an open
+    /// extended-protocol group: a simple Query would end the group, and a
+    /// failed one discards it unanswered.
     pub(super) fn probes_inject(&mut self) {
-        if self.flush_describe_pending || self.extended.group_origin_forwarded {
+        if !self.exchanges.at_rest() {
             return;
         }
         if self.settings_probe_wanted() {
@@ -84,7 +83,7 @@ impl ConnectionState {
             return false;
         }
         !self
-            .egress
+            .exchanges
             .probe_pending(ProbeKind::SessionSettings { seq: 0 })
     }
 
@@ -105,7 +104,7 @@ impl ConnectionState {
         }
         if self.forwarding_into_block()
             || self
-                .egress
+                .exchanges
                 .probe_pending(ProbeKind::CommitLsn { stamp_seq: 0 })
         {
             return;
@@ -120,25 +119,25 @@ impl ConnectionState {
     }
 
     fn probe_send(&mut self, kind: ProbeKind, message: Bytes) {
-        self.egress.probe_push(kind);
+        self.exchanges.probe_push(kind);
         self.origin_write_buf.push_back(message);
     }
 
-    /// Consume one origin message that belongs to the probe at the head of
-    /// origin's reply order. Its `ReadyForQuery` completes the probe and runs
+    /// Consume one origin message that belongs to the probe origin is
+    /// answering. Its `ReadyForQuery` completes the probe and runs
     /// another injection pass.
     #[expect(clippy::wildcard_enum_match_arm)]
     pub(super) fn probe_message_handle(&mut self, msg: &PgBackendMessage) {
         match msg.message_type {
             PgBackendMessageType::DataRows => {
                 if let Some(columns) = data_row_columns(&msg.data) {
-                    self.egress
+                    self.exchanges
                         .probe_row(columns.iter().map(|c| c.map(Into::into)).collect());
                 }
             }
             PgBackendMessageType::ReadyForQuery => {
                 let status = TransactionStatus::from_ready_for_query(&msg.data);
-                if let Some(result) = self.egress.probe_complete() {
+                if let Some(result) = self.exchanges.probe_complete() {
                     self.probe_apply(result, status);
                 }
                 self.probes_inject();
