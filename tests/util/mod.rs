@@ -36,8 +36,10 @@ pub(crate) use process::{
     pgtemp_start, proxy_wait_for_ready, start_databases,
 };
 pub(crate) use wire::{
-    WireClient, WireMessage, WireResponse, bind_message_build, describe_message_build,
-    execute_message_build, flush_message_build, parse_message_build, sync_message_build,
+    WireClient, WireMessage, WireResponse, bind_message_build, bind_portal_message_build,
+    close_message_build, describe_message_build, execute_message_build,
+    execute_portal_message_build, flush_message_build, parse_message_build, query_message_build,
+    sync_message_build,
 };
 
 // --- Standalone helpers that don't belong to a specific submodule ---

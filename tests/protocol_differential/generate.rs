@@ -1,0 +1,523 @@
+//! Where scripts come from: the shapes real clients send, and a seeded
+//! generator that wanders the same message set.
+
+use std::collections::HashMap;
+
+use crate::script::{Flight, Message, Name, Parameter, Portal, SLOTS, Script, SimpleQuery, Sql};
+
+/// The batch shapes of the clients the proxy is known to meet, and the
+/// sequences that have diverged before. Flights only: each is replayed cold,
+/// warm, and several times over.
+pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
+    (
+        "Bun, named statement reused",
+        "P:s1:R1:t DS:s1 B:s1:I0:bt E S | B:s1:I0:bt E S | B:s1:I1:bt E S | CS:s1 S",
+    ),
+    (
+        "named statement described on every execution",
+        "P:s1:R1:t DS:s1 B:s1:I0:bt E S | DS:s1 B:s1:I0:bt E S | B:s1:I0:bt DS:s1 E S | CS:s1 S",
+    ),
+    (
+        "Bun and postgres.js with prepare: false",
+        "P:_:R1:t DS:_ B:_:I0:bt E S | P:_:R1:t DS:_ B:_:I0:bt E S | P:_:R2:t DS:_ B:_:I0:b E S",
+    ),
+    (
+        "postgres.js with a parameter type it must ask for",
+        "P:_:R1 DS:_ H | B:_:I0:bt E S | P:_:R1 DS:_ H | B:_:I0:bt E S",
+    ),
+    (
+        "node-postgres, unnamed with a portal Describe",
+        "P:_:R1 B:_:i0 DP E S | P:_:R1 B:_:i1 DP E S",
+    ),
+    (
+        "JDBC, Flush ahead of Execute",
+        "P:_:R1:t B:_:I0 DP H | E S | P:_:R1:t B:_:I0 DP H | E S",
+    ),
+    (
+        "pgx, unnamed statement described then executed",
+        "P:_:R1 DS:_ S | B:_:I0:bt E S | B:_:I1:bt E S",
+    ),
+    (
+        "named statement prepared, executed, closed",
+        "P:s1:R1:t DS:s1 S | B:s1:I0 E S | B:s1:I0 E S | CS:s1 S",
+    ),
+    (
+        "pipelined named prepares",
+        "P:s1:R1:t DS:s1 S + P:s2:R2:t DS:s2 S | P:s3:R2:t DS:s3 S | CS:s1 CS:s2 CS:s3 S",
+    ),
+    (
+        "pipelined reads on the unnamed statement",
+        "P:_:R1:t DS:_ B:_:I0:bt E S + P:_:R2:t DS:_ B:_:I0:b E S | P:_:R2:t DS:_ B:_:I0:b E S",
+    ),
+    (
+        "forward of a statement origin lacks, pipelined behind another forward",
+        "P:s1:R1:t DS:s1 S | P:s2:R1:t DS:s2 S | P:_:U1 B:_:i0 E S + B:s2:I0:bt B:s2:I0:bt E S | CS:s1 CS:s2 S",
+    ),
+    (
+        "unnamed statement bound again with no Parse",
+        "P:_:R2:t B:_:I0 E S | P:_:R1:t B:_:I0:bt E S | B:_:I1:bt E S",
+    ),
+    (
+        "two executions in one batch",
+        "P:_:R1:t B:_:I0 E B:_:I1 E S",
+    ),
+    (
+        "statement closed and its name parsed again",
+        "P:s1:R1:t B:s1:I0 E S | CS:s1 P:s1:R2:t B:s1:I0 E S | B:s1:I1 E S | CS:s1 S",
+    ),
+    (
+        "simple query between a Parse and its Bind",
+        "P:_:R1:t B:_:I0 E S | Q:1 | B:_:I0 E S",
+    ),
+    ("batch split across two writes", "P:_:R1:t | B:_:I0 E S"),
+    (
+        "named prepare split across three writes",
+        "P:s1:R1:t | DS:s1 | S | B:s1:I0 | E | S | CS:s1 S",
+    ),
+    (
+        "error ahead of a Sync",
+        "P:_:X1 | B:_:i0 E | S | P:_:R1:t B:_:I0 | DP E S",
+    ),
+    (
+        "statement origin refuses, then one it accepts",
+        "P:_:X1 B:_:i0 E S | P:_:R1:t B:_:I0 E S",
+    ),
+    (
+        "Bind with no parameter value",
+        "P:s1:R1:t S | B:s1:- E S | B:s1:I0 E S | CS:s1 S",
+    ),
+    (
+        "name parsed again while its statement still exists",
+        "P:s1:R1:t B:s1:I0 E S | P:s1:R2:t B:s1:I0 E S | B:s1:I0 E S | CS:s1 S",
+    ),
+    (
+        "statement parsed with no Describe, then bound with no Execute",
+        "P:s1:R1:t DS:s1 S | P:s2:R1:t S | B:s2:I0:bt S | CS:s1 CS:s2 S",
+    ),
+    (
+        "refused unnamed Parse drops the statement before it",
+        "P:_:R1:t S | P:_:X1 S | B:_:I0 E S",
+    ),
+    (
+        "Parse skipped behind an error leaves the statement before it",
+        "P:_:R1:t S | E P:_:R2:t S | B:_:I0 E S",
+    ),
+    (
+        "second statement over a text origin has described",
+        "P:s1:R1:t DS:s1 S | P:s2:R1:t DS:s2 S | B:s2:I0 E S | CS:s1 CS:s2 S",
+    ),
+    ("Close of names that do not exist", "CS:s3 CP CP>p1 S"),
+    (
+        "statement closed while a portal is bound to it",
+        "P:s1:R1:t B:s1:I0 CS:s1 E S | B:s1:I0 E S",
+    ),
+    (
+        "refused simple Query drops the unnamed statement",
+        "P:_:R1:t S | Q:X1:0 | B:_:I0 E S",
+    ),
+    (
+        "simple read between a Parse and its Bind",
+        "P:_:R1:t B:_:I0 E S | Q:R1:0 | B:_:I0 E S",
+    ),
+    (
+        "write pipelined ahead of an unnamed prepare",
+        "P:s1:W1:t B:s1:I0 E S + P:_:R1:t DS:_ S | B:_:I0 E S | CS:s1 S",
+    ),
+    (
+        "portal bound in one group, executed in the next",
+        "P:s1:R1:t B:s1:I0 S | E S | CS:s1 S",
+    ),
+    (
+        "named portal executed after its group",
+        "P:s1:R4:t B:s1:I0>p1 E:1>p1 S | E>p1 S | CS:s1 S",
+    ),
+    (
+        "portal fetched a row at a time inside a block",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | E:1>p1 S | E>p1 S | CP>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "row-limited Execute, then the rest in the same group",
+        "P:_:R4:t B:_:I0 E:1 E:1 E S",
+    ),
+    (
+        "row-limited Execute behind a Flush",
+        "P:_:R4:t B:_:I0 E:2 H | E S",
+    ),
+    (
+        "parameter no integer parses from",
+        "P:_:R1:t B:_:x E S | P:_:R1 B:_:x E S | P:_:R1:t B:_:I0 E S",
+    ),
+    (
+        "read, write, read in a block",
+        "Q:begin | P:_:R2:t B:_:I0 E S | P:_:W1:t B:_:I0 E S | P:_:R2:t B:_:I0 E S | Q:commit | P:_:R2:t B:_:I0 E S",
+    ),
+    (
+        "read in a failed block",
+        "Q:begin | Q:X1:0 | P:_:R1:t B:_:I0 E S | Q:rollback | P:_:R1:t B:_:I0 E S",
+    ),
+    (
+        "block rolled back",
+        "Q:begin | P:s1:R1:t B:s1:I0 E S | Q:rollback | B:s1:I0 E S | CS:s1 S",
+    ),
+    (
+        "write, then a read of the same row",
+        "P:_:W1:t B:_:I0 E S | P:_:R2:t B:_:I0 E S | Q:W1:0 | Q:R2:0",
+    ),
+    (
+        "read and write in one group",
+        "P:_:R1:t B:_:I0 E P:_:W1:t B:_:I0 E P:_:R1:t B:_:I1 E S",
+    ),
+    (
+        "prepare in a block, flushed",
+        "Q:begin | P:_:R1 DS:_ H | B:_:I0:bt E S | Q:commit",
+    ),
+];
+
+/// How a shape's flights are replayed.
+pub(crate) const SHAPE_HEADERS: &[&str] = &["cold x1", "warm x1", "cold x3", "warm x3"];
+
+/// SplitMix64: small, seedable and the same on every platform, so a seed
+/// names one script.
+pub(crate) struct Rng(u64);
+
+impl Rng {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+
+    /// An index into something `len` long.
+    fn index(&mut self, len: usize) -> usize {
+        usize::try_from(self.below(len.max(1) as u64)).unwrap_or(0)
+    }
+
+    /// A count below `bound`.
+    fn small(&mut self, bound: u8) -> u8 {
+        u8::try_from(self.below(u64::from(bound.max(1)))).unwrap_or(0)
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+
+    /// One of `choices`, each weighted by its count.
+    fn weighted<T: Copy>(&mut self, choices: &[(u64, T)]) -> T {
+        let total: u64 = choices.iter().map(|(weight, _)| weight).sum();
+        let mut pick = self.below(total);
+        for (weight, choice) in choices {
+            if pick < *weight {
+                return *choice;
+            }
+            pick -= weight;
+        }
+        choices[0].1
+    }
+}
+
+/// A script under construction, with what the client believes each name
+/// holds, so most Binds target a statement that exists.
+struct Builder<'a> {
+    rng: &'a mut Rng,
+    statements: HashMap<Name, Sql>,
+    flights: Vec<Flight>,
+    current: Flight,
+    /// The client believes a transaction block is open.
+    in_block: bool,
+    /// The script opened a block at some point.
+    began: bool,
+}
+
+impl Builder<'_> {
+    fn name_any(&mut self) -> Name {
+        self.rng
+            .weighted(&[(50, Name::Unnamed), (25, Name::S1), (25, Name::S2)])
+    }
+
+    /// A name the client has parsed, most of the time.
+    fn name_known(&mut self) -> Name {
+        let mut known: Vec<Name> = self.statements.keys().copied().collect();
+        known.sort_by_key(|name| name.as_str());
+        if known.is_empty() || self.rng.chance(10) {
+            return self.name_any();
+        }
+        known[self.rng.index(known.len())]
+    }
+
+    fn slot(&mut self) -> u8 {
+        self.rng.small(SLOTS)
+    }
+
+    fn portal(&mut self) -> Portal {
+        self.rng
+            .weighted(&[(85, Portal::Unnamed), (15, Portal::P1)])
+    }
+
+    fn max_rows(&mut self) -> u32 {
+        self.rng.weighted(&[(88, 0), (8, 1), (4, 2)])
+    }
+
+    fn parse_push(&mut self) {
+        let name = self.name_any();
+        let sql = self.rng.weighted(&[
+            (28, Sql::NameById),
+            (20, Sql::QuantityById),
+            (15, Sql::IdByName),
+            (10, Sql::IdsFrom),
+            (10, Sql::Arithmetic),
+            (9, Sql::Touch),
+            (8, Sql::Invalid),
+        ]);
+        self.statements.insert(name, sql);
+        self.current.messages.push(Message::Parse {
+            name,
+            sql,
+            typed: self.rng.chance(50),
+        });
+    }
+
+    fn bind_push(&mut self) {
+        let name = self.name_known();
+        let sql = self.statements.get(&name).copied();
+        let slot = self.slot();
+        let parameter = match sql {
+            _ if self.rng.chance(4) => Parameter::None,
+            _ if self.rng.chance(3) => Parameter::Invalid,
+            Some(Sql::IdByName) => Parameter::Name(slot),
+            _ if self.rng.chance(50) => Parameter::IntBinary(slot),
+            _ => Parameter::IntText(slot),
+        };
+        let columns = sql.map_or(1, Sql::column_count);
+        let result_formats = match self.rng.below(100) {
+            0..40 => Vec::new(),
+            40..60 => vec![1],
+            60..70 => vec![0],
+            70..95 => (0..columns)
+                .map(|column| i16::from(column % 2 == 0))
+                .collect(),
+            // One code too many: origin refuses the Bind.
+            _ => vec![1; columns + 1],
+        };
+        let portal = self.portal();
+        self.current.messages.push(Message::Bind {
+            name,
+            portal,
+            parameter,
+            result_formats,
+        });
+        if self.rng.chance(25) {
+            self.current.messages.push(Message::DescribePortal(portal));
+        }
+        if self.rng.chance(95) {
+            let max_rows = self.max_rows();
+            self.current
+                .messages
+                .push(Message::Execute { portal, max_rows });
+        }
+    }
+
+    /// End the write here; the next one is pipelined some of the time.
+    fn flight_end(&mut self) {
+        let pipelined = self.rng.chance(30);
+        let ended = std::mem::replace(
+            &mut self.current,
+            Flight {
+                pipelined,
+                messages: Vec::new(),
+            },
+        );
+        self.flights.push(ended);
+    }
+
+    fn query_push(&mut self) {
+        let query = match self.rng.below(100) {
+            0..35 => SimpleQuery::One,
+            35..80 => {
+                let sql = self.rng.weighted(&[
+                    (4, Sql::NameById),
+                    (4, Sql::QuantityById),
+                    (2, Sql::Touch),
+                    (1, Sql::Invalid),
+                ]);
+                SimpleQuery::Statement(sql, self.slot())
+            }
+            80..90 => {
+                self.in_block = false;
+                SimpleQuery::Commit
+            }
+            _ => {
+                self.in_block = false;
+                SimpleQuery::Rollback
+            }
+        };
+        self.current.messages.push(Message::Query(query));
+        self.flight_end();
+    }
+
+    /// One group of messages up to its Sync, perhaps flushed or split across
+    /// writes on the way; or one simple Query.
+    fn group_push(&mut self) {
+        if !self.in_block && self.rng.chance(8) {
+            self.in_block = true;
+            self.began = true;
+            self.current
+                .messages
+                .push(Message::Query(SimpleQuery::Begin));
+            self.flight_end();
+            return;
+        }
+        if self.in_block && self.rng.chance(25) {
+            let query = if self.rng.chance(60) {
+                SimpleQuery::Commit
+            } else {
+                SimpleQuery::Rollback
+            };
+            self.in_block = false;
+            self.current.messages.push(Message::Query(query));
+            self.flight_end();
+            return;
+        }
+        if self.rng.chance(10) {
+            self.query_push();
+            return;
+        }
+        for _ in 0..1 + self.rng.below(4) {
+            match self.rng.below(100) {
+                0..30 => self.parse_push(),
+                30..45 => {
+                    let name = self.name_known();
+                    self.current.messages.push(Message::DescribeStatement(name));
+                }
+                45..80 => self.bind_push(),
+                80..85 => {
+                    let (portal, max_rows) = (self.portal(), self.max_rows());
+                    self.current
+                        .messages
+                        .push(Message::Execute { portal, max_rows });
+                }
+                85..90 => {
+                    let name = self.name_known();
+                    self.statements.remove(&name);
+                    self.current.messages.push(Message::CloseStatement(name));
+                }
+                90..92 => {
+                    let portal = self.portal();
+                    self.current.messages.push(Message::ClosePortal(portal));
+                }
+                92..97 => {
+                    self.current.messages.push(Message::Flush);
+                    self.flight_end();
+                }
+                _ => self.flight_end(),
+            }
+        }
+        self.current.messages.push(Message::Sync);
+        self.flight_end();
+    }
+}
+
+/// What every generated script ends with: each name described and bound with
+/// no Parse, so a name the proxy and origin disagree about shows; then any
+/// block ended and the named statements closed, so the next pass starts
+/// afresh.
+fn epilogue_flights(began: bool) -> Vec<Flight> {
+    let mut flights = Vec::new();
+    for name in [Name::Unnamed, Name::S1, Name::S2] {
+        flights.push(Flight {
+            pipelined: false,
+            messages: vec![Message::DescribeStatement(name), Message::Sync],
+        });
+        flights.push(Flight {
+            pipelined: false,
+            messages: vec![
+                Message::Bind {
+                    name,
+                    portal: Portal::Unnamed,
+                    parameter: Parameter::IntText(0),
+                    result_formats: Vec::new(),
+                },
+                Message::execute(),
+                Message::Sync,
+            ],
+        });
+    }
+    if began {
+        flights.push(Flight {
+            pipelined: false,
+            messages: vec![Message::Query(SimpleQuery::Rollback)],
+        });
+    }
+    flights.push(Flight {
+        pipelined: false,
+        messages: vec![
+            Message::CloseStatement(Name::S1),
+            Message::CloseStatement(Name::S2),
+            Message::Sync,
+        ],
+    });
+    flights
+}
+
+/// The script `seed` names.
+pub(crate) fn script_generate(seed: u64) -> Script {
+    let mut rng = Rng::new(seed);
+    let warm = rng.chance(35);
+    let passes = 1 + rng.small(3);
+    let groups = 1 + rng.below(5);
+    let mut builder = Builder {
+        rng: &mut rng,
+        statements: HashMap::new(),
+        flights: Vec::new(),
+        current: Flight {
+            pipelined: false,
+            messages: Vec::new(),
+        },
+        in_block: false,
+        began: false,
+    };
+    for _ in 0..groups {
+        builder.group_push();
+    }
+    let began = builder.began;
+    let mut flights = builder.flights;
+    flights.extend(epilogue_flights(began));
+    Script {
+        warm,
+        passes,
+        flights,
+    }
+    .normalized()
+}
+
+#[test]
+fn test_client_shapes_parse() {
+    for (label, flights) in CLIENT_SHAPES {
+        for header in SHAPE_HEADERS {
+            let text = format!("{header}: {flights}");
+            let script: Script = text
+                .parse()
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(script.to_string(), text, "{label}");
+        }
+    }
+}
+
+#[test]
+fn test_a_seed_names_one_script() {
+    for seed in 0..200 {
+        let script = script_generate(seed);
+        assert_eq!(script, script_generate(seed));
+        let text = script.to_string();
+        assert_eq!(text.parse::<Script>().as_ref(), Ok(&script), "{text}");
+    }
+}

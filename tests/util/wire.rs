@@ -229,7 +229,8 @@ impl WireClient {
         }
     }
 
-    async fn message_read(&mut self) -> Result<WireMessage, Error> {
+    /// Read one backend message.
+    pub(crate) async fn message_read(&mut self) -> Result<WireMessage, Error> {
         let mut header = [0u8; 5];
         self.stream.read_exact(&mut header).await?;
         let tag = header[0];
@@ -264,7 +265,7 @@ fn startup_message_build() -> Result<Vec<u8>, Error> {
 }
 
 /// A simple `Query` message carrying `sql`.
-fn query_message_build(sql: &str) -> Result<Vec<u8>, Error> {
+pub(crate) fn query_message_build(sql: &str) -> Result<Vec<u8>, Error> {
     let len = u32::try_from(sql.len() + 5).map_err(Error::other)?;
     let mut out = Vec::with_capacity(sql.len() + 6);
     out.push(b'Q');
@@ -313,7 +314,25 @@ pub(crate) fn bind_message_build(
     parameter_values: &[&[u8]],
     result_formats: &[i16],
 ) -> Result<Vec<u8>, Error> {
-    let mut body = vec![0];
+    bind_portal_message_build(
+        "",
+        statement,
+        parameter_formats,
+        parameter_values,
+        result_formats,
+    )
+}
+
+/// A `Bind` of `statement` to the portal called `portal`.
+pub(crate) fn bind_portal_message_build(
+    portal: &str,
+    statement: &str,
+    parameter_formats: &[i16],
+    parameter_values: &[&[u8]],
+    result_formats: &[i16],
+) -> Result<Vec<u8>, Error> {
+    let mut body = portal.as_bytes().to_vec();
+    body.push(0);
     body.extend_from_slice(statement.as_bytes());
     body.push(0);
     format_codes_write(&mut body, parameter_formats)?;
@@ -346,9 +365,26 @@ pub(crate) fn describe_message_build(target: u8, name: &str) -> Result<Vec<u8>, 
     frontend_message_build(b'D', &body)
 }
 
+/// A `Close` of the statement (`b'S'`) or portal (`b'P'`) called `name`.
+pub(crate) fn close_message_build(target: u8, name: &str) -> Result<Vec<u8>, Error> {
+    let mut body = vec![target];
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    frontend_message_build(b'C', &body)
+}
+
 /// An `Execute` of the unnamed portal with no row limit.
 pub(crate) fn execute_message_build() -> Result<Vec<u8>, Error> {
-    frontend_message_build(b'E', &[0, 0, 0, 0, 0])
+    execute_portal_message_build("", 0)
+}
+
+/// An `Execute` of the portal called `portal` for at most `max_rows` rows
+/// (0 for all of them).
+pub(crate) fn execute_portal_message_build(portal: &str, max_rows: u32) -> Result<Vec<u8>, Error> {
+    let mut body = portal.as_bytes().to_vec();
+    body.push(0);
+    body.extend_from_slice(&max_rows.to_be_bytes());
+    frontend_message_build(b'E', &body)
 }
 
 pub(crate) fn sync_message_build() -> Result<Vec<u8>, Error> {
