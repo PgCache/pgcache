@@ -374,3 +374,119 @@ async fn test_pipelined_prepares_keep_their_own_descriptions() -> Result<(), Err
     assert_eq!(reply.messages, expected.messages);
     Ok(())
 }
+
+/// A forwarded batch whose statement origin has not yet been given, sent
+/// right behind another forwarded batch: each reply keeps its own
+/// ParseComplete. `lazy` is prepared from the describe cache, so origin
+/// learns it only when the proxy prepends its Parse to the forward.
+#[tokio::test]
+async fn test_pipelined_forward_of_a_statement_origin_lacks() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    items_create(&mut ctx).await?;
+
+    // Two Binds make the batch one the cache is never asked for.
+    fn pipelined_messages() -> Result<Vec<Vec<u8>>, Error> {
+        let bind = bind_message_build("lazy", &[1], &[NAME_BY_ID.parameter], &[1, 0])?;
+        Ok(vec![
+            parse_message_build("", "select now() is not null", &[])?,
+            bind_message_build("", &[], &[], &[])?,
+            execute_message_build()?,
+            sync_message_build()?,
+            bind.clone(),
+            bind,
+            execute_message_build()?,
+            sync_message_build()?,
+        ])
+    }
+
+    let mut origin = WireClient::connect(ctx.dbs.origin.db_port()).await?;
+    origin
+        .messages_send(&named_prepare_messages("lazy", NAME_BY_ID)?)
+        .await?;
+    let expected_first = origin.messages_send(&pipelined_messages()?).await?;
+    let expected_second = origin.response_read().await?;
+    assert_eq!(expected_first.tags(), ['1', '2', 'D', 'C', 'Z']);
+    assert_eq!(expected_second.tags(), ['2', '2', 'D', 'C', 'Z']);
+
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    client
+        .messages_send(&named_prepare_messages("warm", NAME_BY_ID)?)
+        .await?;
+    let before = ctx.metrics().await?;
+    client
+        .messages_send(&named_prepare_messages("lazy", NAME_BY_ID)?)
+        .await?;
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(
+        delta.protocol_describe_cache_hits, 1,
+        "lazy is prepared without origin"
+    );
+
+    let first = client.messages_send(&pipelined_messages()?).await?;
+    let second = client.response_read().await?;
+    assert_eq!(first.messages, expected_first.messages);
+    assert_eq!(second.messages, expected_second.messages);
+    Ok(())
+}
+
+/// Parse of the unnamed statement, Bind, Execute, Sync, for `id`.
+fn unnamed_parse_execute_messages(read: Read, id: i32) -> Result<Vec<Vec<u8>>, Error> {
+    Ok(vec![
+        parse_message_build("", read.sql, read.parameter_oids)?,
+        bind_message_build("", &[1], &[&id.to_be_bytes()], read.result_formats)?,
+        execute_message_build()?,
+        sync_message_build()?,
+    ])
+}
+
+/// A Bind of the unnamed statement with no Parse in its batch runs the
+/// statement the client last parsed, even when that Parse was answered from
+/// the cache and origin still holds an earlier unnamed statement.
+#[tokio::test]
+async fn test_unnamed_statement_bound_again_after_a_hit() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    items_create(&mut ctx).await?;
+
+    async fn sequence_send(client: &mut WireClient) -> Result<Vec<WireResponse>, Error> {
+        let mut replies = Vec::new();
+        let earlier = unnamed_parse_execute_messages(QUANTITY_BY_ID, 1)?;
+        replies.push(client.messages_send(&earlier).await?);
+        let parsed = unnamed_parse_execute_messages(NAME_BY_ID, 1)?;
+        replies.push(client.messages_send(&parsed).await?);
+        let bound_again = [
+            bind_message_build("", &[1], &[&2i32.to_be_bytes()], NAME_BY_ID.result_formats)?,
+            execute_message_build()?,
+            sync_message_build()?,
+        ];
+        replies.push(client.messages_send(&bound_again).await?);
+        Ok(replies)
+    }
+
+    let mut origin = WireClient::connect(ctx.dbs.origin.db_port()).await?;
+    let expected = sequence_send(&mut origin).await?;
+
+    // Another connection caches the read for `id = 1`, so this one's Parse of
+    // it is answered without origin.
+    let mut other = WireClient::connect(ctx.cache_port).await?;
+    for _ in 0..2 {
+        other
+            .messages_send(&unnamed_parse_execute_messages(NAME_BY_ID, 1)?)
+            .await?;
+        ctx.cache_settle().await?;
+    }
+
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    let replies = sequence_send(&mut client).await?;
+    for (step, (reply, expected)) in replies.iter().zip(&expected).enumerate() {
+        assert_eq!(
+            (reply.tags(), reply.error_sqlstate(), reply.data_rows()),
+            (
+                expected.tags(),
+                expected.error_sqlstate(),
+                expected.data_rows()
+            ),
+            "step {step}"
+        );
+    }
+    Ok(())
+}
