@@ -9,7 +9,7 @@ use super::{ProxyMode, ProxyStatus};
 use crate::catalog::SharedFunctionCatalog;
 use crate::query::write::IsolationLevel;
 use crate::{
-    cache::{CacheDispatchHandle, CacheMessage},
+    cache::CacheDispatchHandle,
     pg::protocol::backend::TransactionStatus,
     proxy::egress::{EgressQueue, SlotId},
     proxy::exchange::ExchangeQueue,
@@ -33,6 +33,7 @@ mod write_log;
 
 use super::origin_stream::{OriginReadHalf, OriginWriteHalf, origin_connect};
 use crate::proxy::session_settings::{IsolationState, SessionSettings};
+use cache_batch::CacheSlot;
 use describe_cache::{DESCRIBE_CACHE_CAPACITY, DescribeCacheEntry, DescribeKey};
 use extended_buffer::{ExtendedPending, ReplyEffect};
 pub use relay::connection_task;
@@ -50,7 +51,7 @@ pub(super) struct ConnectionState {
     /// Ordered queue of pending client-bound responses (origin relay, synth,
     /// cache). The single source of truth for client response ordering; see
     /// [`EgressQueue`].
-    egress: EgressQueue<CacheMessage>,
+    egress: EgressQueue<CacheSlot>,
 
     /// What is on the origin socket, in wire order, and who each reply is
     /// for; see [`ExchangeQueue`]. Everything written to `origin_write_buf`

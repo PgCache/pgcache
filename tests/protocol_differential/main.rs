@@ -4,8 +4,12 @@
 //! or Sync asks for it, and to leave origin's backend at rest whenever the
 //! client is at ReadyForQuery.
 //!
+//! The suite's proxy runs with its read-after-write gate off, and so do most
+//! tests here. The tests named for a write run with it on: the client shapes
+//! behind a write, and generated scripts that write.
+//!
 //! - `PGCACHE_DIFFERENTIAL_SCRIPT` replays one script in the text form of
-//!   [`script`], as a report prints it.
+//!   [`script`], as a report prints it, with the gate off and with it on.
 //! - `PGCACHE_DIFFERENTIAL_COUNT` sets how many generated scripts each
 //!   generated test replays, `PGCACHE_DIFFERENTIAL_SEED` the first seed.
 //!
@@ -16,7 +20,7 @@ use std::io::Error;
 
 use crate::generate::{CLIENT_SHAPES, SHAPE_HEADERS, script_generate};
 use crate::report::{Finding, findings_report, report_path};
-use crate::run::Harness;
+use crate::run::{Harness, ReadAfterWrite};
 use crate::script::Script;
 
 mod generate;
@@ -34,8 +38,12 @@ fn environment_number(name: &str) -> Option<u64> {
 }
 
 /// Replay every labelled script and fail with a report if any diverged.
-async fn scripts_check(test: &str, scripts: Vec<(String, Script)>) -> Result<(), Error> {
-    let mut harness = Harness::setup().await?;
+async fn scripts_check(
+    test: &str,
+    gate: ReadAfterWrite,
+    scripts: Vec<(String, Script)>,
+) -> Result<(), Error> {
+    let mut harness = Harness::setup(gate).await?;
     let mut findings = Vec::new();
     for (label, script) in &scripts {
         if let Some(divergence) = harness.script_run(script).await? {
@@ -45,6 +53,14 @@ async fn scripts_check(test: &str, scripts: Vec<(String, Script)>) -> Result<(),
                 divergence,
             });
         }
+    }
+    // A gate that never probed would make these scripts a repeat of the
+    // gate-off ones.
+    if gate == ReadAfterWrite::On && scripts.iter().any(|(_, script)| script.writes()) {
+        assert!(
+            harness.commit_probes().await? > 0,
+            "commit-LSN probes sent with the read-after-write gate on"
+        );
     }
     if findings.is_empty() {
         return Ok(());
@@ -65,22 +81,63 @@ async fn generated_check(test: &str, lane: u64) -> Result<(), Error> {
     let scripts = (first..first + count)
         .map(|seed| (format!("seed {seed}"), script_generate(seed)))
         .collect();
-    scripts_check(test, scripts).await
+    scripts_check(test, ReadAfterWrite::Off, scripts).await
 }
 
-/// The batch shapes of known clients, and sequences that diverged before.
-#[tokio::test]
-async fn test_client_shapes_answer_as_origin() -> Result<(), Error> {
+/// Every client shape under every header, with `lead` written ahead of its
+/// flights.
+fn client_shapes(lead: &str) -> Result<Vec<(String, Script)>, Error> {
     let mut scripts = Vec::new();
     for (label, flights) in CLIENT_SHAPES {
         for header in SHAPE_HEADERS {
-            let script = format!("{header}: {flights}")
+            let script = format!("{header}: {lead}{flights}")
                 .parse::<Script>()
                 .map_err(Error::other)?;
             scripts.push((format!("{label} ({header})"), script));
         }
     }
-    scripts_check("client_shapes", scripts).await
+    Ok(scripts)
+}
+
+/// The batch shapes of known clients, and sequences that diverged before.
+#[tokio::test]
+async fn test_client_shapes_answer_as_origin() -> Result<(), Error> {
+    scripts_check("client_shapes", ReadAfterWrite::Off, client_shapes("")?).await
+}
+
+/// The client shapes once a write on the connection is answered: the gate's
+/// probe is in flight, or answered, as the shape arrives.
+#[tokio::test]
+async fn test_client_shapes_after_a_write_answer_as_origin() -> Result<(), Error> {
+    let scripts = client_shapes("Q:W1:1 | ")?;
+    scripts_check("client_shapes_after_a_write", ReadAfterWrite::On, scripts).await
+}
+
+/// The client shapes in one write with a write ahead of them: the gate's
+/// probe goes to origin behind frames already sent.
+#[tokio::test]
+async fn test_client_shapes_pipelined_behind_a_write_answer_as_origin() -> Result<(), Error> {
+    let scripts = client_shapes("Q:W1:1 + ")?;
+    scripts_check(
+        "client_shapes_pipelined_behind_a_write",
+        ReadAfterWrite::On,
+        scripts,
+    )
+    .await
+}
+
+/// Generated scripts that write, with the gate on. A script that writes
+/// nothing runs the same with the gate on as off.
+#[tokio::test]
+async fn test_generated_scripts_that_write_answer_as_origin() -> Result<(), Error> {
+    let count = environment_number("PGCACHE_DIFFERENTIAL_COUNT").unwrap_or(GENERATED_COUNT);
+    let first = environment_number("PGCACHE_DIFFERENTIAL_SEED").unwrap_or(0);
+    let scripts = (first..)
+        .map(|seed| (format!("seed {seed}"), script_generate(seed)))
+        .filter(|(_, script)| script.writes())
+        .take(usize::try_from(count).map_err(Error::other)?)
+        .collect();
+    scripts_check("generated_that_write", ReadAfterWrite::On, scripts).await
 }
 
 #[tokio::test]
@@ -110,5 +167,12 @@ async fn test_script_from_environment_answers_as_origin() -> Result<(), Error> {
         return Ok(());
     };
     let script = text.parse::<Script>().map_err(Error::other)?;
-    scripts_check("script", vec![("from the environment".to_owned(), script)]).await
+    for (test, gate) in [
+        ("script", ReadAfterWrite::Off),
+        ("script_read_after_write", ReadAfterWrite::On),
+    ] {
+        let scripts = vec![("from the environment".to_owned(), script.clone())];
+        scripts_check(test, gate, scripts).await?;
+    }
+    Ok(())
 }

@@ -41,7 +41,7 @@ use tokio_util::bytes::Bytes;
 pub(super) struct SlotId(u64);
 
 /// One pending client-bound response, in receive order. Generic over the cache
-/// payload `C` (the proxy uses `CacheMessage`), which the queue treats
+/// payload `C` (the proxy uses its `CacheSlot`), which the queue treats
 /// opaquely.
 enum EgressSlot<C> {
     /// Response relayed from origin. `buf` accumulates relayed bytes; `sealed`

@@ -21,7 +21,7 @@ use tokio_util::{
 };
 use tracing::{debug, error, instrument, trace, warn};
 
-use super::extended_buffer::OriginFrames;
+use super::cache_batch::{CacheSlot, ExtendedServing, ServingSlot};
 use super::session::Session;
 use super::unit::UnitEnd;
 use super::{
@@ -48,7 +48,8 @@ use crate::result::ReportExt;
 use crate::{
     cache::{
         CacheDispatchHandle, CacheMessage, CacheOutcome, CacheReply, Delivery, ProxyMessage,
-        ReplySlot, messages::slices_concat,
+        ReplySlot,
+        messages::{PipelineContext, slices_concat},
     },
     pg::protocol::{
         ProtocolError,
@@ -205,7 +206,7 @@ async fn handle_connection(
                 } else {
                     state.egress.cache_dispatch()
                 };
-                let Some(msg) = dispatched else {
+                let Some(slot) = dispatched else {
                     if let Err(err) = state
                         .connection_select_drain(
                             &mut origin_framed_read,
@@ -219,6 +220,8 @@ async fn handle_connection(
                     }
                     continue;
                 };
+
+                let (msg, pipeline, serving) = slot.dispatch();
 
                 // The cache query is in hand and its slot is serving. Resolve
                 // search_path; if unknown, forward to origin instead of caching —
@@ -234,7 +237,7 @@ async fn handle_connection(
                     Err(reason) => {
                         debug!("{}, forwarding to origin", reason.describe());
                         crate::metrics::handles().query.uncacheable.increment(1);
-                        state.cache_slot_forward_to_origin(msg);
+                        state.cache_slot_forward_to_origin(msg, pipeline, serving);
                         continue;
                     }
                 };
@@ -254,7 +257,7 @@ async fn handle_connection(
                             } else {
                                 m.query.rls_forward_setting_unknown.increment(1);
                             }
-                            state.cache_slot_forward_to_origin(msg);
+                            state.cache_slot_forward_to_origin(msg, pipeline, serving);
                             continue;
                         }
                     },
@@ -294,7 +297,7 @@ async fn handle_connection(
                         }
                     }
                     debug!(?reason, "in-transaction read forwarded to origin");
-                    state.cache_slot_forward_to_origin(msg);
+                    state.cache_slot_forward_to_origin(msg, pipeline, serving);
                     continue;
                 }
 
@@ -359,7 +362,7 @@ async fn handle_connection(
                                         }
                                     }
                                 }
-                                state.cache_slot_forward_to_origin(msg);
+                                state.cache_slot_forward_to_origin(msg, pipeline, serving);
                                 continue;
                             }
                             RawDecision::ServeDisjoint(kinds) => {
@@ -391,7 +394,7 @@ async fn handle_connection(
                     output_settings: state.session_settings.output_settings(in_block),
                     effective_role: state.session_settings.effective_role(in_block),
                     timing,
-                    pipeline: state.extended.pipeline_take(),
+                    pipeline,
                     transaction_status: state.transaction_status,
                 };
 
@@ -418,6 +421,7 @@ async fn handle_connection(
                                 &mut origin_framed_read,
                                 &mut origin_write,
                                 &reply_slot,
+                                serving,
                             )
                             .await
                         {
@@ -459,7 +463,7 @@ async fn handle_connection(
                             || proxy_msg.message.into_data(),
                             |p| slices_concat(&p.buffered_bytes),
                         );
-                        state.forward_current_and_rest(bytes);
+                        state.forward_current_and_rest(bytes, serving);
                     }
                 }
             }
@@ -560,7 +564,7 @@ fn read_query_bound(msg: &CacheMessage) -> Option<SubstitutedQuery> {
 /// that falls back to origin is preceded by a NOTICE, so the consistency
 /// harness can tell origin-served reads from cache serves (PGC-483).
 #[cfg(feature = "fault-injection")]
-fn fault_forward_notice_push(egress: &mut EgressQueue<CacheMessage>) {
+fn fault_forward_notice_push(egress: &mut EgressQueue<CacheSlot>) {
     static ENABLED: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("PGCACHE_FAULT_FORWARD_NOTICE").is_some());
     if !*ENABLED {
@@ -572,7 +576,7 @@ fn fault_forward_notice_push(egress: &mut EgressQueue<CacheMessage>) {
     }
 }
 #[cfg(not(feature = "fault-injection"))]
-fn fault_forward_notice_push(_egress: &mut EgressQueue<CacheMessage>) {}
+fn fault_forward_notice_push(_egress: &mut EgressQueue<CacheSlot>) {}
 
 /// The message of the forward tag; the consistency harness matches it verbatim.
 #[cfg(feature = "fault-injection")]
@@ -826,19 +830,21 @@ impl ConnectionState {
             }
             Ok(Action::CacheCheck(ast)) => {
                 self.telemetry.cache_timing_start();
-                self.extended.dispatch_is_extended = false;
-                self.egress.cache_push(CacheMessage::Query(msg.data, ast));
+                self.egress
+                    .cache_push(CacheSlot::simple(CacheMessage::Query(msg.data, ast)));
                 ProxyMode::OriginDrain
             }
             // `SELECT pgcache_explain(...)` — route to the cache to explain a
             // cached query's cache-side plan (PGC-345) rather than forward to
             // origin like a normal statement the cache can't serve.
             Ok(Action::Explain(spec)) => {
-                self.extended.dispatch_is_extended = false;
                 // Carry the original bytes so a cache-unavailable fallback can
                 // forward to origin instead of an empty frame (PGC-345).
                 self.egress
-                    .cache_push(CacheMessage::Explain(spec.as_ref().clone(), msg.data));
+                    .cache_push(CacheSlot::simple(CacheMessage::Explain(
+                        spec.as_ref().clone(),
+                        msg.data,
+                    )));
                 ProxyMode::OriginDrain
             }
             Err(e) => {
@@ -925,9 +931,10 @@ impl ConnectionState {
     }
 
     /// Handle the outcome of a cache reply (the leased socket has already been
-    /// recovered by `cache_serve_wait`). If the cache indicates error or needs
-    /// forwarding, send the query to origin instead.
-    pub(super) fn handle_cache_outcome(&mut self, outcome: CacheOutcome) {
+    /// recovered by `cache_serve_wait`), which ends the slot `serving` was.
+    /// If the cache indicates error or needs forwarding, send the query to
+    /// origin instead.
+    pub(super) fn handle_cache_outcome(&mut self, outcome: CacheOutcome, serving: ServingSlot) {
         trace!(
             "net: cache→proxy reply={}",
             match &outcome {
@@ -951,18 +958,22 @@ impl ConnectionState {
                 // flush. Origin saw nothing; lazy-Parse-on-forward catches up the
                 // next time we actually have to forward.
                 self.egress.cache_done();
-                // The worker answered the slot's Parse: the statement exists,
-                // and origin has not seen it.
-                if let Some(statement) = self.extended.slot_parse_statement.take() {
-                    self.session.parse_accepted_locally(statement);
-                }
-                self.extended.slot_describe = None;
-                self.extended.pending_lazy_parse.take();
-                if let Some(portal) = self.extended.slot_portal.take() {
-                    self.session.portal_served_locally(&portal);
-                }
-                if !self.extended.dispatch_is_extended {
-                    self.session.simple_query(false);
+                match serving {
+                    ServingSlot::Simple => self.session.simple_query(false),
+                    ServingSlot::Extended(ExtendedServing {
+                        parse_statement,
+                        portal,
+                        ..
+                    }) => {
+                        // The worker answered the slot's Parse: the statement
+                        // exists, and origin has not seen it.
+                        if let Some(statement) = parse_statement {
+                            self.session.parse_accepted_locally(statement);
+                        }
+                        if let Some(portal) = portal {
+                            self.session.portal_served_locally(&portal);
+                        }
+                    }
                 }
 
                 // Advance to the next batched execute, or finish.
@@ -975,7 +986,7 @@ impl ConnectionState {
             CacheOutcome::Error(buf) => {
                 crate::metrics::handles().query.cache_error.increment(1);
                 debug!("forwarding to origin");
-                self.cache_reply_forward(buf, None);
+                self.cache_reply_forward(buf, None, serving);
             }
             // A serve failed after bytes reached the client inside a block:
             // the client got an ErrorResponse but origin's block is healthy,
@@ -993,58 +1004,66 @@ impl ConnectionState {
             CacheOutcome::Forward(buf, timing) => {
                 crate::metrics::handles().query.cache_miss.increment(1);
                 debug!("forwarding to origin");
-                self.cache_reply_forward(buf, Some(timing));
+                self.cache_reply_forward(buf, Some(timing), serving);
             }
         }
     }
 
-    /// Convert the serving `Cache` slot to an `Origin` slot in place, lazy-Parse
-    /// the current entry if origin doesn't yet know its statement, forward its
-    /// bytes followed by the rest of the batch and a single trailing Sync, and
-    /// return to `Read`. Shared by every cache→origin fallback (miss/error,
-    /// search_path-unknown, cache-unavailable).
-    pub(super) fn forward_current_and_rest(&mut self, current_bytes: BytesMut) {
-        let awaited = self.batch_awaited_take();
-        self.batch_portals_sent();
+    /// Convert the serving `Cache` slot to an `Origin` slot in place and
+    /// forward what `serving` was to origin, with `current_bytes` its frames:
+    /// a simple Query on its own, an Execute with the rest of its batch (see
+    /// [`Self::batch_forward`]). Returns to `Read`. Shared by every
+    /// cache→origin fallback (miss/error, search_path-unknown,
+    /// cache-unavailable).
+    pub(super) fn forward_current_and_rest(
+        &mut self,
+        current_bytes: BytesMut,
+        serving: ServingSlot,
+    ) {
         let slot = self
             .egress
             .cache_to_origin()
             .unwrap_or_else(|| self.egress.origin_open());
         fault_forward_notice_push(&mut self.egress);
         self.proxy_mode = ProxyMode::Read;
-        // A simple `Query` is its own request: origin answers it up to its
-        // ReadyForQuery, and nothing is batched behind it.
-        if !self.extended.dispatch_is_extended {
-            if self.origin_stream_write_into(slot, current_bytes.freeze()) {
-                self.session.simple_query(true);
+        match serving {
+            // A simple `Query` is its own request: origin answers it up to
+            // its ReadyForQuery, and nothing is batched behind it.
+            ServingSlot::Simple => {
+                if self.origin_stream_write_into(slot, current_bytes.freeze()) {
+                    self.session.simple_query(true);
+                }
             }
-            return;
+            ServingSlot::Extended(serving) => {
+                let frames = self.batch_forward(serving, current_bytes.freeze());
+                self.origin_frames_write(frames, Some(slot));
+            }
         }
-        let mut frames = OriginFrames::new(awaited);
-        if let Some(statement) = self.extended.pending_lazy_parse.take() {
-            self.origin_statement_ensure(&mut frames, statement);
-        }
-        frames.client_frames(current_bytes.freeze());
-        self.batch_remaining_forward(&mut frames);
-        self.origin_frames_write(frames, Some(slot));
     }
 
     /// Forward a cache miss/error to origin: the worker returns the missed
     /// entry's bytes, which we forward along with the rest of the batch.
-    pub(super) fn cache_reply_forward(&mut self, buf: BytesMut, timing: Option<QueryTiming>) {
+    pub(super) fn cache_reply_forward(
+        &mut self,
+        buf: BytesMut,
+        timing: Option<QueryTiming>,
+        serving: ServingSlot,
+    ) {
         self.telemetry.origin_forward(timing);
-        self.forward_current_and_rest(buf);
+        self.forward_current_and_rest(buf, serving);
     }
 
-    /// Fall back to forwarding a cacheable query to origin after it was taken
-    /// from its egress slot (search_path unknown or client-socket creation
-    /// failed): forward the pipeline/raw bytes plus the rest of the batch.
-    pub(super) fn cache_slot_forward_to_origin(&mut self, msg: CacheMessage) {
-        let bytes = self
-            .extended
-            .pipeline_take()
-            .map_or_else(|| msg.into_data(), |p| slices_concat(&p.buffered_bytes));
-        self.forward_current_and_rest(bytes);
+    /// Fall back to forwarding a cacheable query to origin before it reached
+    /// a worker (search_path unknown, a gate that refuses the read): forward
+    /// the pipeline/raw bytes plus the rest of the batch.
+    pub(super) fn cache_slot_forward_to_origin(
+        &mut self,
+        msg: CacheMessage,
+        pipeline: Option<PipelineContext>,
+        serving: ServingSlot,
+    ) {
+        let bytes = pipeline.map_or_else(|| msg.into_data(), |p| slices_concat(&p.buffered_bytes));
+        self.forward_current_and_rest(bytes, serving);
     }
 
     /// Whether a cacheable read may be queued for cache dispatch at all. Inside
@@ -1183,6 +1202,7 @@ impl ConnectionState {
         origin_read: &mut Pin<&mut FramedRead<OriginReadHalf<'b>, PgBackendMessageCodec>>,
         origin_write: &mut Pin<&mut OriginWriteHalf<'b>>,
         reply_slot: &ReplySlot<CacheReply>,
+        serving: ServingSlot,
     ) -> ConnectionResult<ClientSocket> {
         // One pinned `Notified` polled across the whole loop: recreating it per
         // iteration would race with `notify_one` and drop the wakeup.
@@ -1196,7 +1216,7 @@ impl ConnectionState {
                 _ = &mut notified => {
                     match reply_slot.take() {
                         Some(Delivery::Sent(reply)) => {
-                            self.handle_cache_outcome(reply.outcome);
+                            self.handle_cache_outcome(reply.outcome, serving);
                             return Ok(reply.socket);
                         }
                         Some(Delivery::Dropped) => {

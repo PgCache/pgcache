@@ -187,57 +187,57 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "Close and Parse of one name in flight",
         "P:s1:R1:t B:s1:I0 E S | CS:s1 S + P:s1:R2:t B:s1:I0 E S | CS:s1 S",
     ),
-    // The smallest script of each divergence a generated seed found.
+    // The smallest script of each divergence a generated script found.
     (
-        "seed 83: synthesized Parse answers a Describe of another statement",
+        "synthesized Parse answers a Describe of another statement",
         "DS:s2 P:s1:R1 S | P:_:R1 E B:_:i0:b DP E B:_:i0:bt>p1 DP>p1 E>p1 S | DS:_ S",
     ),
     (
-        "seed 47: origin keeps an unnamed statement a cached simple query dropped",
+        "origin keeps an unnamed statement a cached simple query dropped",
         "P:_:R4:t B:_:I0 DP E S + B:_:I0:bb DP E P:s2:R2 S + Q:R2:0 | B:_:x:b>p1 E>p1 B:_:i1 E:1 P:_:U1:t CS:_ S | CS:s2 S",
     ),
     (
-        "seed 25: two result format codes for one column, named statement",
+        "two result format codes for one column, named statement",
         "P:s2:R2:t S | B:s2:I1:bb DP E B:s2:I1:b E S | CS:s2 S",
     ),
     (
-        "seed 193: three result format codes for two columns",
+        "three result format codes for two columns",
         "P:_:R1:t | B:_:I1:bbb DP E B:_:i0>p1 E>p1 S",
     ),
     (
-        "seed 143: Bind behind a Parse origin then skips",
+        "Bind behind a Parse origin then skips",
         "E P:_:U1 S + B:_:i1:bb>p1 S | P:_:R2 E S",
     ),
     (
-        "seed 239: row limit on a named statement",
+        "row limit on a named statement",
         "P:s1:R2 B:s1:i0 E:1 S | CS:s1 S",
     ),
     (
-        "seed 148: row limit, then the whole result",
+        "row limit, then the whole result",
         "P:_:R3:t B:_:n1 E:1 B:_:n0 E S",
     ),
     (
-        "seed 121: row limit on a named portal",
+        "row limit on a named portal",
         "P:_:R3 B:_:n0:b>p1 DP>p1 E:1>p1 B:_:n0 E S",
     ),
     (
-        "seed 165: Parse of one statement, Bind of another origin lacks",
+        "Parse of one statement, Bind of another origin lacks",
         "P:_:R4 E>p1 S | P:s2:R3:t DS:_ B:_:i1:b E S | CS:s1 CS:s2 S",
     ),
     (
-        "seed 406: Bind behind a Close of the unnamed statement",
+        "Bind behind a Close of the unnamed statement",
         "P:_:R2:t S | CS:_ S + B:_:I1:b E S",
     ),
     (
-        "seed 2136: Parse and Describe behind a begin still in flight",
+        "Parse and Describe behind a begin still in flight",
         "Q:begin + P:s2:R2:t DS:s2 S | Q:rollback | CS:s2 S",
     ),
     (
-        "seed 3697: portal run again in a block after the cache served it, statement kept",
+        "portal run again in a block after the cache served it, statement kept",
         "Q:begin + P:s2:R1:t S | B:s2:i0:bt E S | E S | Q:rollback | CS:s1 CS:s2 S",
     ),
     (
-        "seed 3697: portal run again after its statement is closed",
+        "portal run again after its statement is closed",
         "Q:begin + P:s2:R1:t S | B:s2:i0:bt E S | CS:s2 S | E S | Q:rollback",
     ),
     (

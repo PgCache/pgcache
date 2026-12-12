@@ -267,6 +267,23 @@ impl Script {
         }
         self
     }
+
+    /// Whether the script sends a write, which the read-after-write gate
+    /// answers with a probe and a hold on the connection's later reads.
+    pub(crate) fn writes(&self) -> bool {
+        self.flights
+            .iter()
+            .flat_map(|flight| &flight.messages)
+            .any(|message| {
+                matches!(
+                    message,
+                    Message::Parse {
+                        sql: Sql::Touch,
+                        ..
+                    } | Message::Query(SimpleQuery::Statement(Sql::Touch, _))
+                )
+            })
+    }
 }
 
 impl fmt::Display for Message {

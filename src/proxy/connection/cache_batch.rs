@@ -1,18 +1,124 @@
-//! Serving an extended-protocol batch from the cache: one cache slot per
-//! Execute, dispatched in order, with the remainder forwarded to origin as one
-//! run on a miss.
+//! Cache slots: a cacheable read waiting its turn in the egress queue, and
+//! what the connection settles once the cache has answered or refused it. An
+//! extended-protocol batch is one slot per Execute, dispatched in order, with
+//! the remainder forwarded to origin as one run on a miss.
 
 use std::collections::VecDeque;
 
+use ecow::EcoString;
 use smallvec::SmallVec;
-use tokio_util::bytes::Bytes;
+use tokio_util::bytes::{Bytes, BytesMut};
 
 use super::ConnectionState;
 use super::extended_buffer::{
-    AwaitedReplies, DispatchContext, ExecuteEntry, OriginFrames, SYNC_MESSAGE,
+    AwaitedDescribe, AwaitedReplies, CacheCandidate, ExecuteEntry, OriginFrames, SYNC_MESSAGE,
 };
-use crate::cache::messages::slices_concat;
+use super::session::StatementId;
+use crate::cache::CacheMessage;
+use crate::cache::messages::{PipelineContext, slices_concat};
 use crate::proxy::ProxyMode;
+
+/// A cacheable read queued until it reaches the head of the egress queue.
+pub(super) struct CacheSlot {
+    msg: CacheMessage,
+    /// The frames the worker answers and what the outcome settles, for one
+    /// Execute of an extended-protocol batch. `None` for a simple Query or
+    /// `pgcache_explain`, which is its own request.
+    extended: Option<(PipelineContext, ExtendedServing)>,
+}
+
+impl CacheSlot {
+    pub(super) fn simple(msg: CacheMessage) -> Self {
+        Self {
+            msg,
+            extended: None,
+        }
+    }
+
+    fn extended(ctx: DispatchContext) -> Self {
+        Self {
+            msg: ctx.msg,
+            extended: Some((ctx.pipeline, ctx.serving)),
+        }
+    }
+
+    /// Split a slot that reached the head into the message for the worker,
+    /// the frames the worker answers, and what the outcome settles.
+    pub(super) fn dispatch(self) -> (CacheMessage, Option<PipelineContext>, ServingSlot) {
+        match self.extended {
+            None => (self.msg, None, ServingSlot::Simple),
+            Some((pipeline, serving)) => (self.msg, Some(pipeline), ServingSlot::Extended(serving)),
+        }
+    }
+}
+
+/// The connection's side of the cache slot in flight. It is handed to
+/// whichever of a hit or a fallback to origin ends the slot, so nothing of
+/// one slot is left for the next.
+pub(super) enum ServingSlot {
+    Simple,
+    Extended(ExtendedServing),
+}
+
+/// What one Execute's Parse, Describe and Bind leave to settle: a hit
+/// confirms them, a fallback sends them to origin.
+pub(super) struct ExtendedServing {
+    /// The statement the entry binds without parsing it: origin must hold it
+    /// before a fallback's frames reach it.
+    pub(super) lazy_parse: Option<StatementId>,
+    /// The entry's Parse, which origin answers on a fallback.
+    pub(super) parse_statement: Option<StatementId>,
+    /// The entry's Describe('S'), likewise.
+    pub(super) describe: Option<AwaitedDescribe>,
+    /// The portal the entry binds and runs.
+    pub(super) portal: Option<EcoString>,
+}
+
+/// Everything needed to dispatch one execute as a cache slot, computed at Sync
+/// from an [`ExecuteEntry`]'s snapshot.
+pub(super) struct DispatchContext {
+    pub(super) msg: CacheMessage,
+    pub(super) pipeline: PipelineContext,
+    pub(super) serving: ExtendedServing,
+}
+
+impl DispatchContext {
+    /// Assemble a dispatch context from an entry and its cache candidate.
+    /// `is_last` carries the single trailing `ReadyForQuery` for the batch.
+    pub(super) fn build(entry: ExecuteEntry, candidate: CacheCandidate, is_last: bool) -> Self {
+        let prep = entry.prep;
+        let lazy_parse = (!prep.has_parse).then_some(candidate.statement);
+        let pipeline = PipelineContext {
+            buffered_bytes: prep.bytes,
+            describe: candidate.describe,
+            has_parse: prep.has_parse,
+            has_bind: prep.has_bind,
+            emit_rfq: is_last,
+        };
+        let msg = CacheMessage::QueryParameterized(
+            BytesMut::new(),
+            candidate.cacheable_query,
+            candidate.parameters,
+            candidate.result_formats,
+        );
+        Self {
+            msg,
+            pipeline,
+            serving: ExtendedServing {
+                lazy_parse,
+                // A cacheable (non-dirty) entry has at most one Parse /
+                // Describe('S').
+                parse_statement: if prep.has_parse {
+                    prep.parses.into_iter().next()
+                } else {
+                    None
+                },
+                describe: prep.describes.into_iter().next(),
+                portal: entry.portal_name,
+            },
+        }
+    }
+}
 
 impl ConnectionState {
     /// Build a dispatch context per entry, queue them, and begin the first slot.
@@ -47,18 +153,10 @@ impl ConnectionState {
         }
     }
 
-    /// Apply a dispatch context as the current in-flight cache slot: stamp
-    /// timing, install pipeline + forward-fallback state, and push the egress
-    /// Cache slot.
+    /// Queue a dispatch context as the next cache slot.
     pub(super) fn cache_slot_begin(&mut self, ctx: DispatchContext) {
         self.telemetry.cache_timing_start();
-        self.extended.dispatch_is_extended = true;
-        self.extended.pipeline_context = Some(ctx.pipeline);
-        self.extended.slot_parse_statement = ctx.parse_statement;
-        self.extended.slot_describe = ctx.describe;
-        self.extended.slot_portal = ctx.portal;
-        self.extended.pending_lazy_parse = ctx.lazy_parse;
-        self.egress.cache_push(ctx.msg);
+        self.egress.cache_push(CacheSlot::extended(ctx));
     }
 
     /// Advance the batch after a cache hit: begin the next queued slot (staying
@@ -72,49 +170,43 @@ impl ConnectionState {
         }
     }
 
-    /// What origin owes when the cache slot in flight and the batch entries
-    /// behind it are forwarded as one run: each one's Parse and Describe('S'),
-    /// in wire order.
-    pub(super) fn batch_awaited_take(&mut self) -> AwaitedReplies {
+    /// Forward the slot `serving` was, with `current_bytes` its frames, and
+    /// the batch entries behind it to origin as one run ended by one Sync, so
+    /// origin runs them in a single implicit transaction and sends one
+    /// ReadyForQuery. Each entry's Parse and Describe('S') become origin's
+    /// to answer, a statement an entry binds without parsing goes ahead of
+    /// it, and origin holds every portal the run binds.
+    pub(super) fn batch_forward(
+        &mut self,
+        serving: ExtendedServing,
+        current_bytes: Bytes,
+    ) -> OriginFrames {
         let mut awaited = AwaitedReplies::default();
-        awaited
-            .parses
-            .extend(self.extended.slot_parse_statement.take());
-        awaited.describes.extend(self.extended.slot_describe.take());
+        awaited.parses.extend(serving.parse_statement);
+        awaited.describes.extend(serving.describe);
         for next in &mut self.extended.batch {
-            awaited.parses.extend(next.parse_statement.take());
-            awaited.describes.extend(next.describe.take());
+            awaited.parses.extend(next.serving.parse_statement.take());
+            awaited.describes.extend(next.serving.describe.take());
         }
-        awaited
-    }
 
-    /// The cache slot in flight and the batch entries behind it go to origin
-    /// with their Binds: origin holds each portal they bind.
-    pub(super) fn batch_portals_sent(&mut self) {
-        if let Some(portal) = self.extended.slot_portal.take() {
-            self.session.portal_sent(&portal);
+        let mut frames = OriginFrames::new(awaited);
+        if let Some(statement) = serving.lazy_parse {
+            self.origin_statement_ensure(&mut frames, statement);
         }
-        for portal in self
-            .extended
-            .batch
-            .iter()
-            .filter_map(|next| next.portal.as_ref())
-        {
+        if let Some(portal) = &serving.portal {
             self.session.portal_sent(portal);
         }
-    }
-
-    /// Add the remaining batch entries (each without a Sync) and one
-    /// synthesized `Sync` to `frames`, so origin runs them in a single implicit
-    /// transaction and emits exactly one ReadyForQuery. Puts a lazy Parse ahead
-    /// of any entry that needs one.
-    pub(super) fn batch_remaining_forward(&mut self, frames: &mut OriginFrames) {
+        frames.client_frames(current_bytes);
         while let Some(next) = self.extended.batch.pop_front() {
-            if let Some(statement) = next.lazy_parse {
-                self.origin_statement_ensure(frames, statement);
+            if let Some(statement) = next.serving.lazy_parse {
+                self.origin_statement_ensure(&mut frames, statement);
+            }
+            if let Some(portal) = &next.serving.portal {
+                self.session.portal_sent(portal);
             }
             frames.client_frames(slices_concat(&next.pipeline.buffered_bytes).freeze());
         }
         frames.client_frames(Bytes::from_static(SYNC_MESSAGE.as_slice()));
+        frames
     }
 }

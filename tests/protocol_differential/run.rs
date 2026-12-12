@@ -453,6 +453,16 @@ fn replays_compare(expected: &Replay, actual: &Replay) -> Option<Divergence> {
         })
 }
 
+/// Whether the proxy runs its read-after-write gate (PGC-124): on, a write
+/// is followed by a commit-LSN probe on the client's origin connection, and
+/// the connection's reads go to origin until the write is applied. The
+/// integration suite runs with it off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadAfterWrite {
+    Off,
+    On,
+}
+
 /// One origin and one proxy to replay scripts against.
 pub(crate) struct Harness {
     ctx: TestContext,
@@ -462,8 +472,13 @@ pub(crate) struct Harness {
 }
 
 impl Harness {
-    pub(crate) async fn setup() -> Result<Self, Error> {
-        let mut ctx = TestContext::setup().await?;
+    pub(crate) async fn setup(gate: ReadAfterWrite) -> Result<Self, Error> {
+        let mut ctx = match gate {
+            ReadAfterWrite::Off => TestContext::setup().await?,
+            ReadAfterWrite::On => {
+                TestContext::setup_fault(&[("PGCACHE_FAULT_READ_YOUR_WRITES_OFF", "0")]).await?
+            }
+        };
         ctx.query(
             "create table items (id integer primary key, name text not null, quantity integer)",
             &[],
@@ -481,6 +496,11 @@ impl Harness {
             next_id: 1,
             runs: 0,
         })
+    }
+
+    /// Commit-LSN probes the proxy has sent behind writes.
+    pub(crate) async fn commit_probes(&mut self) -> Result<u64, Error> {
+        Ok(self.ctx.metrics().await?.raw_probes)
     }
 
     fn values_take(&mut self) -> Values {

@@ -8,11 +8,12 @@ use ecow::EcoString;
 use smallvec::SmallVec;
 use tokio_util::bytes::{Bytes, BytesMut};
 
+use super::cache_batch::DispatchContext;
 use super::session::StatementId;
 use super::unit::{Unit, UnitEnd};
-use crate::cache::messages::{DescribeReply, MessageSlices, PipelineContext, PipelineDescribe};
+use crate::cache::QueryParameters;
+use crate::cache::messages::{DescribeReply, MessageSlices, PipelineDescribe};
 use crate::cache::query::DigestedQuery;
-use crate::cache::{CacheMessage, QueryParameters};
 use crate::pg::protocol::session::ResultFormats;
 use crate::proxy::exchange::{Audience, Expected, ExpectedReplies, FramesEnd, Reply};
 use crate::query::write::StatementEffects;
@@ -386,24 +387,9 @@ impl ExtendedBuffer {
     }
 }
 
-/// State for the extended query protocol pipeline.
-/// Accumulates messages until Sync/Flush, then tracks pending origin responses
-/// and pipeline context for cache dispatch.
+/// State for the extended query protocol pipeline: the unit accumulated
+/// until Sync/Flush, and the cache batch entries still to dispatch.
 pub(super) struct ExtendedPending {
-    /// The Parse of the cache slot in flight, awaited from origin if the slot
-    /// falls back to a forward.
-    pub(super) slot_parse_statement: Option<StatementId>,
-
-    /// The Describe('S') of the cache slot in flight, likewise.
-    pub(super) slot_describe: Option<AwaitedDescribe>,
-
-    /// The portal the cache slot in flight runs.
-    pub(super) slot_portal: Option<EcoString>,
-
-    /// The statement the cache slot in flight binds without parsing it: if
-    /// the slot falls back to a forward, origin must hold it first.
-    pub(super) pending_lazy_parse: Option<StatementId>,
-
     /// The client's frames since its last flush point.
     pub(super) unit: Unit,
 
@@ -419,21 +405,10 @@ pub(super) struct ExtendedPending {
     /// unit's end to its plan.
     pub(super) buffer: Option<ExtendedBuffer>,
 
-    /// Pipeline context ready for cache dispatch.
-    /// Built at Sync time from ExtendedBuffer, consumed by ProxyMessage.
-    pub(super) pipeline_context: Option<PipelineContext>,
-
     /// Remaining cache slots of a multi-execute batch, queued in order. The
-    /// current in-flight slot lives in `pipeline_context` (+ the egress Cache
-    /// slot); each hit advances to the next here. On a miss the remainder is
-    /// forwarded to origin as one run.
+    /// slot in flight is the egress queue's; each hit advances to the next
+    /// here. On a miss the remainder is forwarded to origin as one run.
     pub(super) batch: VecDeque<DispatchContext>,
-
-    /// Whether the in-flight cache dispatch is an extended-protocol pipeline (vs
-    /// a self-terminating simple `Query`). Gates the synthesized trailing `Sync`
-    /// on the forward-fallback path: extended entries carry no `Sync`, a simple
-    /// `Query` already triggers its own `ReadyForQuery`.
-    pub(super) dispatch_is_extended: bool,
 
     /// Count of `Close(statement)` messages handled locally (statement absent
     /// on origin, so origin has nothing to close) whose `CloseComplete` is
@@ -444,70 +419,14 @@ pub(super) struct ExtendedPending {
     pub(super) deferred_close_completes: u32,
 }
 
-/// Everything needed to dispatch one execute as a cache slot, computed at Sync
-/// from an [`ExecuteEntry`]'s snapshot. Held in `ExtendedPending::batch` until
-/// its turn; on dispatch the pipeline/statement state is applied to the
-/// connection and the message is leased to a worker.
-pub(super) struct DispatchContext {
-    pub(super) msg: CacheMessage,
-    pub(super) pipeline: PipelineContext,
-    /// The statement the entry binds without parsing it.
-    pub(super) lazy_parse: Option<StatementId>,
-    pub(super) parse_statement: Option<StatementId>,
-    pub(super) describe: Option<AwaitedDescribe>,
-    /// The portal the entry binds and runs.
-    pub(super) portal: Option<EcoString>,
-}
-
-impl DispatchContext {
-    /// Assemble a dispatch context from an entry and its cache candidate.
-    /// `is_last` carries the single trailing `ReadyForQuery` for the batch.
-    pub(super) fn build(entry: ExecuteEntry, candidate: CacheCandidate, is_last: bool) -> Self {
-        let prep = entry.prep;
-        let lazy_parse = (!prep.has_parse).then_some(candidate.statement);
-        let pipeline = PipelineContext {
-            buffered_bytes: prep.bytes,
-            describe: candidate.describe,
-            has_parse: prep.has_parse,
-            has_bind: prep.has_bind,
-            emit_rfq: is_last,
-        };
-        let msg = CacheMessage::QueryParameterized(
-            BytesMut::new(),
-            candidate.cacheable_query,
-            candidate.parameters,
-            candidate.result_formats,
-        );
-        Self {
-            msg,
-            pipeline,
-            lazy_parse,
-            // A cacheable (non-dirty) entry has at most one Parse / Describe('S').
-            parse_statement: if prep.has_parse {
-                prep.parses.into_iter().next()
-            } else {
-                None
-            },
-            describe: prep.describes.into_iter().next(),
-            portal: entry.portal_name,
-        }
-    }
-}
-
 impl ExtendedPending {
     pub(super) fn new() -> Self {
         Self {
-            slot_parse_statement: None,
-            slot_describe: None,
-            slot_portal: None,
-            pending_lazy_parse: None,
             unit: Unit::default(),
             held: None,
             group_failed: false,
             buffer: None,
-            pipeline_context: None,
             batch: VecDeque::new(),
-            dispatch_is_extended: false,
             deferred_close_completes: 0,
         }
     }
@@ -525,10 +444,5 @@ impl ExtendedPending {
     /// Borrow the active buffer, if any — for inspecting entries before a flush.
     pub(super) fn buffer_peek(&self) -> Option<&ExtendedBuffer> {
         self.buffer.as_ref()
-    }
-
-    /// Take pipeline context (for origin fallback or cache dispatch).
-    pub(super) fn pipeline_take(&mut self) -> Option<PipelineContext> {
-        self.pipeline_context.take()
     }
 }
