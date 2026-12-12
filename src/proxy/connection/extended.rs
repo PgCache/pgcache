@@ -133,7 +133,7 @@ impl ConnectionState {
                 self.origin_statement_ensure(&mut frames, statement);
             }
             for portal in std::mem::take(&mut buffer.portal_needs) {
-                self.origin_portal_ensure(&mut frames, &portal);
+                self.origin_portal_ensure(&mut frames, portal);
             }
             frames.client_frames(buffer.bytes_concat().freeze());
             self.origin_frames_write(frames, None);
@@ -170,7 +170,7 @@ impl ConnectionState {
             self.origin_statement_ensure(&mut frames, statement);
         }
         for portal in std::mem::take(&mut buffer.portal_needs) {
-            self.origin_portal_ensure(&mut frames, &portal);
+            self.origin_portal_ensure(&mut frames, portal);
         }
         let mut bytes = buffer.bytes_concat();
         if let ForwardEnd::Client(terminator) = end {
@@ -297,6 +297,7 @@ impl ConnectionState {
                 .filter(|_| !portal_name.is_empty())
                 .map(|portal| portal.local_only);
             let portal_taken = taken.is_some();
+            let bring = self.portal_bring(&portal_name);
             if taken != Some(true) {
                 self.portal_bind(parsed, statement, data.clone());
             }
@@ -306,7 +307,7 @@ impl ConnectionState {
             buffer.unnamed_missing |= unnamed && statement.is_none();
             if portal_taken {
                 buffer.forward_only = true;
-                buffer.portal_use(&portal_name);
+                buffer.portal_use(&portal_name, bring);
             }
             buffer.pending.bind_portal = Some(portal_name);
             if let Some(needed) = needed {
@@ -385,9 +386,13 @@ impl ConnectionState {
             effects: self.execute_effects(portal_name.as_deref()),
             portal_name,
         };
+        let bring = snapshot
+            .portal_name
+            .as_deref()
+            .and_then(|portal_name| self.portal_bring(portal_name));
         let buffer = self.extended.buffer_get_or_create();
         if let Some(portal_name) = &snapshot.portal_name {
-            buffer.portal_use(portal_name);
+            buffer.portal_use(portal_name, bring);
         }
         buffer.pending_seal(data, snapshot);
         trace!("net: Execute buffered");
@@ -505,11 +510,14 @@ impl ConnectionState {
 
             let unnamed_missing =
                 parsed.describe_type == b'S' && parsed.name.is_empty() && statement.is_none();
+            let bring = (parsed.describe_type == b'P')
+                .then(|| self.portal_bring(&parsed.name))
+                .flatten();
             let buffer = self.extended.buffer_get_or_create();
             buffer.unnamed_missing |= unnamed_missing;
             if parsed.describe_type == b'P' {
                 buffer.portal_described = true;
-                buffer.portal_use(&parsed.name);
+                buffer.portal_use(&parsed.name, bring);
             }
             if let Some(needed) = needed {
                 buffer.need_add(needed);

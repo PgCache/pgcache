@@ -18,7 +18,9 @@
 //! a simple `Query` sent meanwhile gets no reply at all; the queue voids
 //! those exchanges rather than wait for replies that will not come. The same
 //! goes for a Sync or Flush origin reads while it is taking COPY data: it
-//! ignores them, so the queue does too.
+//! ignores them, so the queue does too. A client may write its copy data and
+//! the copy's end before origin's `CopyInResponse` is read, so each exchange
+//! records whether a copy's end was written ahead of it.
 //!
 //! The queue is generic over `S`, the handle of the client-bound slot an
 //! exchange's replies are relayed into, and `F`, what a completed reply
@@ -216,14 +218,29 @@ enum Exchange<S, F> {
         answered: usize,
         end: FramesEnd,
         slot: S,
+        after_copy_end: bool,
     },
     Stream {
         slot: S,
+        after_copy_end: bool,
     },
     Probe {
         kind: ProbeKind,
         row: Option<ProbeRow>,
+        after_copy_end: bool,
     },
+}
+
+impl<S, F> Exchange<S, F> {
+    /// Whether this is the first write behind a copy's end that reached the
+    /// wire before origin's `CopyInResponse` was read.
+    fn after_copy_end_mut(&mut self) -> &mut bool {
+        match self {
+            Exchange::Frames { after_copy_end, .. }
+            | Exchange::Stream { after_copy_end, .. }
+            | Exchange::Probe { after_copy_end, .. } => after_copy_end,
+        }
+    }
 }
 
 /// What is on one connection's origin socket, oldest first.
@@ -236,6 +253,9 @@ pub(super) struct ExchangeQueue<S, F> {
     group_open: bool,
     /// Origin is reading COPY data: it ignores a Sync or Flush.
     copy_in: bool,
+    /// A copy's end was written before origin's `CopyInResponse` was read,
+    /// and nothing has been written behind it yet.
+    copy_end_last: bool,
     /// Effects of frames origin skipped, until [`Self::skipped_take`].
     skipped: Skipped<F>,
 }
@@ -247,6 +267,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
             skipping: false,
             group_open: false,
             copy_in: false,
+            copy_end_last: false,
             skipped: SmallVec::new(),
         }
     }
@@ -323,11 +344,13 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     effects_skip(&mut self.skipped, &mut expected, 0);
                     return false;
                 }
+                let after_copy_end = std::mem::take(&mut self.copy_end_last);
                 self.exchanges.push_back(Exchange::Frames {
                     expected,
                     answered: 0,
                     end,
                     slot,
+                    after_copy_end,
                 });
             }
             FramesEnd::Sync | FramesEnd::ProxySync => {
@@ -340,11 +363,13 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     0
                 };
                 self.skipping = false;
+                let after_copy_end = std::mem::take(&mut self.copy_end_last);
                 self.exchanges.push_back(Exchange::Frames {
                     expected,
                     answered,
                     end,
                     slot,
+                    after_copy_end,
                 });
             }
         }
@@ -360,21 +385,33 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
             return false;
         }
         self.group_open = false;
-        self.exchanges.push_back(Exchange::Stream { slot });
+        let after_copy_end = std::mem::take(&mut self.copy_end_last);
+        self.exchanges.push_back(Exchange::Stream {
+            slot,
+            after_copy_end,
+        });
         true
     }
 
     /// The client's CopyDone or CopyFail was written: origin stops reading
-    /// COPY data.
+    /// COPY data. Written before the `CopyInResponse` of a copy on the wire
+    /// is read, it is remembered for [`Self::copy_in_route`].
     pub(super) fn copy_end(&mut self) {
+        if !self.copy_in && !self.exchanges.is_empty() {
+            self.copy_end_last = true;
+        }
         self.copy_in = false;
     }
 
     /// A probe was written. Only at rest, where origin answers it.
     pub(super) fn probe_push(&mut self, kind: ProbeKind) {
         debug_assert!(self.at_rest(), "probe written into an open group");
-        self.exchanges
-            .push_back(Exchange::Probe { kind, row: None });
+        let after_copy_end = std::mem::take(&mut self.copy_end_last);
+        self.exchanges.push_back(Exchange::Probe {
+            kind,
+            row: None,
+            after_copy_end,
+        });
     }
 
     // --- Probes ------------------------------------------------------------
@@ -402,7 +439,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
             _ => return None,
         }
         match self.exchanges.pop_front() {
-            Some(Exchange::Probe { kind, row }) => Some(ProbeResult { kind, row }),
+            Some(Exchange::Probe { kind, row, .. }) => Some(ProbeResult { kind, row }),
             _ => None,
         }
     }
@@ -426,7 +463,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
         match message {
             OriginMessage::ReadyForQuery => self.ready_route(),
             OriginMessage::Unsolicited => Routed::to(match self.exchanges.front() {
-                Some(Exchange::Frames { slot, .. } | Exchange::Stream { slot }) => {
+                Some(Exchange::Frames { slot, .. } | Exchange::Stream { slot, .. }) => {
                     Destination::Client(*slot)
                 }
                 Some(Exchange::Probe { .. }) | None => Destination::Unowned,
@@ -444,7 +481,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                         Some(Audience::Proxy) => Destination::Proxy,
                         Some(Audience::Client) | None => Destination::Client(*slot),
                     },
-                    Some(Exchange::Stream { slot }) => Destination::Client(*slot),
+                    Some(Exchange::Stream { slot, .. }) => Destination::Client(*slot),
                     Some(Exchange::Probe { .. }) => Destination::Probe,
                     None => Destination::Unowned,
                 })
@@ -466,6 +503,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                 answered,
                 end,
                 slot,
+                ..
             }) => {
                 let slot = *slot;
                 let Some(reply) = expected
@@ -487,7 +525,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                 (routed, done.then_some(slot))
             }
             // Inside a stream these are part of the one reply.
-            Some(Exchange::Stream { slot }) => return Routed::to(Destination::Client(*slot)),
+            Some(Exchange::Stream { slot, .. }) => return Routed::to(Destination::Client(*slot)),
             Some(Exchange::Probe { .. }) => return Routed::to(Destination::Probe),
             None => return Routed::to(Destination::Unowned),
         };
@@ -498,26 +536,40 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
         routed
     }
 
-    /// A `CopyInResponse`: origin reads COPY data from here on, so a Sync
-    /// already written behind the COPY's Execute is read as part of it and
-    /// ignored.
+    /// A `CopyInResponse`: origin reads COPY data until the copy's end, so a
+    /// Sync written behind the COPY's Execute and ahead of that end is read
+    /// as part of the copy and ignored. The end may be on the wire already.
     fn copy_in_route(&mut self) -> Routed<S, F> {
         let slot = match self.exchanges.front_mut() {
             Some(Exchange::Frames { end, slot, .. }) => {
                 *end = FramesEnd::Open;
                 *slot
             }
-            Some(Exchange::Stream { slot }) => *slot,
+            Some(Exchange::Stream { slot, .. }) => *slot,
             Some(Exchange::Probe { .. }) => return Routed::to(Destination::Probe),
             None => return Routed::to(Destination::Unowned),
         };
-        self.copy_in = true;
+        // The first exchange written behind the copy's end, if the end is
+        // on the wire with something behind it.
+        let behind_end = self
+            .exchanges
+            .iter_mut()
+            .skip(1)
+            .map(Exchange::after_copy_end_mut)
+            .position(std::mem::take);
+        let ended = behind_end.is_some() || std::mem::take(&mut self.copy_end_last);
+        self.copy_in = !ended;
+        // How many of the exchanges behind the COPY's were written ahead
+        // of its end.
+        let mut during_copy = behind_end.unwrap_or(self.exchanges.len());
         let mut routed = Routed::to(Destination::Client(slot));
-        while let Some(Exchange::Frames { expected, slot, .. }) = self.exchanges.get(1)
+        while during_copy > 0
+            && let Some(Exchange::Frames { expected, slot, .. }) = self.exchanges.get(1)
             && expected.is_empty()
         {
             routed.finished.push(*slot);
             self.exchanges.remove(1);
+            during_copy -= 1;
         }
         if self.exchanges.len() == 1
             && matches!(self.exchanges.front(), Some(Exchange::Frames { .. }))
@@ -537,6 +589,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                 answered,
                 end,
                 slot,
+                ..
             }) => {
                 let refused = expected
                     .get_mut(*answered)
@@ -545,7 +598,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                 *answered = expected.len();
                 (*slot, *end, refused)
             }
-            Some(Exchange::Stream { slot }) => return Routed::to(Destination::Client(*slot)),
+            Some(Exchange::Stream { slot, .. }) => return Routed::to(Destination::Client(*slot)),
             Some(Exchange::Probe { .. }) => return Routed::to(Destination::Probe),
             None => return Routed::to(Destination::Unowned),
         };
@@ -589,7 +642,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     finished.push(*slot);
                     self.exchanges.pop_front();
                 }
-                Some(Exchange::Stream { slot }) => {
+                Some(Exchange::Stream { slot, .. }) => {
                     finished.push(*slot);
                     self.exchanges.pop_front();
                 }
@@ -616,6 +669,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     answered,
                     end,
                     slot,
+                    ..
                 }) => {
                     // Whatever is still unanswered here, origin skipped.
                     effects_skip(&mut self.skipped, expected, *answered);
@@ -628,7 +682,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                         FramesEnd::Open => {}
                     }
                 }
-                Some(Exchange::Stream { slot }) => {
+                Some(Exchange::Stream { slot, .. }) => {
                     let slot = *slot;
                     self.exchanges.pop_front();
                     finished.push(slot);
@@ -967,6 +1021,146 @@ mod tests {
             Some(2)
         );
         assert!(q.is_empty());
+    }
+
+    /// A client that writes the data, the copy's end and the Sync behind
+    /// them before origin's CopyInResponse is read: origin answers that Sync,
+    /// and is not reading COPY data afterwards.
+    #[test]
+    fn test_copy_end_written_ahead_of_copy_in_keeps_the_sync_behind_it() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![expected(Reply::ExecuteResult)],
+            FramesEnd::Sync,
+            1,
+        ));
+        q.copy_end();
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 2));
+
+        let copy_in = q.reply_route(OriginMessage::CopyIn);
+        assert_eq!(client(&copy_in), Some(1));
+        assert!(copy_in.finished.is_empty());
+        assert!(q.at_rest());
+        assert_eq!(
+            q.reply_route(OriginMessage::ExecuteEnd).finished.as_slice(),
+            &[1]
+        );
+        assert_eq!(
+            client(&q.reply_route(OriginMessage::ReadyForQuery)),
+            Some(2)
+        );
+        assert!(q.is_empty());
+
+        // The copy is over: a bare Sync is answered again.
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 3));
+        assert_eq!(
+            client(&q.reply_route(OriginMessage::ReadyForQuery)),
+            Some(3)
+        );
+    }
+
+    /// Of two Syncs written ahead of the CopyInResponse, origin ignores the
+    /// one ahead of the copy's end and answers the one behind it.
+    #[test]
+    fn test_sync_ahead_of_a_copy_end_written_early_is_ignored() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![expected(Reply::ExecuteResult)],
+            FramesEnd::Sync,
+            1,
+        ));
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 2));
+        q.copy_end();
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 3));
+
+        assert_eq!(
+            q.reply_route(OriginMessage::CopyIn).finished.as_slice(),
+            &[2]
+        );
+        assert_eq!(
+            q.reply_route(OriginMessage::ExecuteEnd).finished.as_slice(),
+            &[1]
+        );
+        assert_eq!(
+            client(&q.reply_route(OriginMessage::ReadyForQuery)),
+            Some(3)
+        );
+        assert!(q.is_empty());
+    }
+
+    /// A copy's end written ahead of the CopyInResponse with nothing behind
+    /// it: the Sync behind the Execute was ignored, so the group is open.
+    #[test]
+    fn test_copy_end_written_last_ahead_of_copy_in_leaves_the_group_open() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![expected(Reply::ExecuteResult)],
+            FramesEnd::Sync,
+            1,
+        ));
+        q.copy_end();
+        assert!(q.at_rest());
+
+        q.reply_route(OriginMessage::CopyIn);
+        assert!(!q.at_rest());
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 2));
+        assert!(q.at_rest());
+        assert_eq!(
+            q.reply_route(OriginMessage::ExecuteEnd).finished.as_slice(),
+            &[1]
+        );
+        assert_eq!(
+            client(&q.reply_route(OriginMessage::ReadyForQuery)),
+            Some(2)
+        );
+        assert!(q.is_empty());
+    }
+
+    /// A simple-Query copy whose end is written ahead of the CopyInResponse
+    /// does not leave the queue believing origin still reads COPY data.
+    #[test]
+    fn test_simple_copy_end_written_ahead_of_copy_in_ends_the_copy() {
+        let mut q = TestQueue::new();
+        assert!(q.stream_push(1));
+        q.copy_end();
+        assert_eq!(client(&q.reply_route(OriginMessage::CopyIn)), Some(1));
+        assert_eq!(client(&q.reply_route(OriginMessage::ExecuteEnd)), Some(1));
+        assert_eq!(
+            q.reply_route(OriginMessage::ReadyForQuery)
+                .finished
+                .as_slice(),
+            &[1]
+        );
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 2));
+    }
+
+    /// Two copies in one write, each with its data, end and Sync: each
+    /// copy's end is matched to its own CopyInResponse.
+    #[test]
+    fn test_two_copies_written_ahead_each_keep_their_own_sync() {
+        let mut q = TestQueue::new();
+        for slot in [1, 3] {
+            assert!(q.frames_push(
+                smallvec![expected(Reply::ExecuteResult)],
+                FramesEnd::Sync,
+                slot,
+            ));
+            q.copy_end();
+            assert!(q.frames_push(smallvec![], FramesEnd::Sync, slot + 1));
+        }
+        for slot in [1, 3] {
+            assert!(q.reply_route(OriginMessage::CopyIn).finished.is_empty());
+            assert_eq!(
+                q.reply_route(OriginMessage::ExecuteEnd).finished.as_slice(),
+                &[slot]
+            );
+            assert_eq!(
+                client(&q.reply_route(OriginMessage::ReadyForQuery)),
+                Some(slot + 1)
+            );
+        }
+        assert!(q.is_empty());
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 5));
     }
 
     /// A reply that is not the one owed next leaves the account as it was.

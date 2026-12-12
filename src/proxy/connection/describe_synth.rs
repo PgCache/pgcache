@@ -8,10 +8,9 @@ use super::describe_cache::describe_cache_get;
 use super::extended_buffer::ExtendedBuffer;
 use super::session::StatementId;
 use crate::cache::messages::PipelineDescribe;
+use crate::pg::protocol::encode::PARSE_COMPLETE_MSG;
 use crate::pg::protocol::session::StatementType;
 
-/// ParseComplete.
-const PARSE_COMPLETE: &[u8] = &[b'1', 0, 0, 0, 4];
 /// ParseComplete + ReadyForQuery('I').
 const PARSE_COMPLETE_RFQ_IDLE: &[u8] = &[b'1', 0, 0, 0, 4, b'Z', 0, 0, 0, 5, b'I'];
 /// Length of a ReadyForQuery message.
@@ -77,7 +76,7 @@ impl ConnectionState {
                 describe_response.slice(..end)
             }
             (false, true) => Bytes::from_static(PARSE_COMPLETE_RFQ_IDLE),
-            (false, false) => Bytes::from_static(PARSE_COMPLETE),
+            (false, false) => Bytes::from_static(PARSE_COMPLETE_MSG),
         };
 
         // Enqueue as an ordered slot: the egress queue keeps it behind any

@@ -6,7 +6,10 @@
 use std::io::Error;
 use std::sync::Arc;
 
-use crate::util::TestContext;
+use crate::util::{
+    TestContext, WireClient, assert_cache_miss, bind_message_build, describe_message_build,
+    execute_message_build, metrics_delta, parse_message_build, sync_message_build,
+};
 
 mod util;
 
@@ -136,5 +139,70 @@ async fn test_cache_hits_seq_single_sql() -> Result<(), Error> {
         commits < 50,
         "origin saw {commits} commits — PGC-195 regression"
     );
+    Ok(())
+}
+
+/// Scans of `t` the connection's origin backend has run in its open
+/// transaction.
+async fn table_scans(client: &mut WireClient) -> Result<i64, Error> {
+    client
+        .query(
+            "select coalesce(seq_scan, 0) + coalesce(idx_scan, 0) \
+             from pg_stat_xact_user_tables where relname = 't'",
+        )
+        .await?
+        .first_value()
+        .and_then(|scans| scans.parse().ok())
+        .ok_or_else(|| Error::other("no scan count for t"))
+}
+
+/// Origin runs a read the cache missed once. Inside a block the hit ahead of
+/// it in the batch bound the same unnamed portal, and a later Describe of
+/// that portal must not have origin bind and run it a second time.
+#[tokio::test]
+async fn test_forwarded_portal_is_not_run_again_on_origin() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    setup_table(&mut ctx).await?;
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+
+    let before = ctx.metrics().await?;
+    client.extended_query_text(Q1, &[(23, "1")]).await?;
+    assert_cache_miss(&mut ctx, before).await?;
+    ctx.cache_settle().await?;
+
+    client.query("begin").await?;
+    let scans = table_scans(&mut client).await?;
+    let before = ctx.metrics().await?;
+    let cached: [&[u8]; 1] = [b"1"];
+    let uncached: [&[u8]; 1] = [b"2"];
+    let reply = client
+        .messages_send(&[
+            parse_message_build("", Q1, &[23])?,
+            bind_message_build("", &[], &cached, &[])?,
+            execute_message_build()?,
+            bind_message_build("", &[], &uncached, &[])?,
+            execute_message_build()?,
+            sync_message_build()?,
+        ])
+        .await?;
+    assert_eq!(reply.tags(), ['1', '2', 'D', 'C', '2', 'D', 'C', 'Z']);
+    let after = ctx.metrics_after_outcomes(&before, 2).await?;
+    let delta = metrics_delta(&before, &after);
+    assert_eq!(
+        (delta.queries_cache_hit, delta.queries_cache_miss),
+        (1, 1),
+        "expected a hit, then a miss"
+    );
+
+    let reply = client
+        .messages_send(&[describe_message_build(b'P', "")?, sync_message_build()?])
+        .await?;
+    assert_eq!(reply.tags(), ['T', 'Z']);
+    assert_eq!(
+        table_scans(&mut client).await? - scans,
+        1,
+        "origin ran the forwarded read more than once"
+    );
+    client.query("rollback").await?;
     Ok(())
 }

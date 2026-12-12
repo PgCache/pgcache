@@ -289,6 +289,39 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "node-postgres, named statement",
         "P:s1:R1 B:s1:i0:t DP E S | B:s1:i0:t DP E S | CS:s1 S",
     ),
+    // Found in review.
+    (
+        "named portal forwarded on a miss, run again after a simple read the cache served",
+        "Q:begin | P:s1:R1:t S | B:s1:I1>p1 E>p1 S | Q:R1:0 | E>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "unnamed portal bound twice in a block, a hit then a miss, then used again",
+        "Q:begin | P:_:R1:t S | B:_:I0 E B:_:I1 E S | DP E S | Q:rollback",
+    ),
+    (
+        "portal Describe of a portal the unit does not bind",
+        "P:_:R1:t S | B:_:I0 DP>p1 E S",
+    ),
+    (
+        "portal Describe of another portal that exists",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | P:_:R1:t B:_:I0 DP>p1 E S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "portal Describe ahead of the Bind",
+        "P:_:R1:t S | DP B:_:I0 E S",
+    ),
+    (
+        "portal Describe between an Execute and the next Bind",
+        "P:_:R1:t S | B:_:I0 E DP B:_:I1 E S",
+    ),
+    (
+        "portal the cache served, described ahead of the unit's own Bind",
+        "Q:begin | P:_:R1:t S | B:_:I0 E S | DP B:_:I1 E S | DP E S | Q:rollback",
+    ),
+    (
+        "portal the cache served, run again ahead of the unit's own Bind",
+        "Q:begin | P:_:R1:t S | B:_:I0 E S | E B:_:I0 E S | Q:rollback",
+    ),
 ];
 
 /// How a shape's flights are replayed.
@@ -433,8 +466,17 @@ impl Builder<'_> {
             parameter,
             result_formats,
         });
-        if self.rng.chance(25) {
-            self.current.messages.push(Message::DescribePortal(portal));
+        // A Describe of the portal just bound, or now and then of the other.
+        let described = match (self.rng.below(100), portal) {
+            (0..22, portal) => Some(portal),
+            (22..25, Portal::Unnamed) => Some(Portal::P1),
+            (22..25, Portal::P1) => Some(Portal::Unnamed),
+            _ => None,
+        };
+        if let Some(described) = described {
+            self.current
+                .messages
+                .push(Message::DescribePortal(described));
         }
         if self.rng.chance(95) {
             let max_rows = self.max_rows();
@@ -512,9 +554,14 @@ impl Builder<'_> {
         for _ in 0..1 + self.rng.below(4) {
             match self.rng.below(100) {
                 0..30 => self.parse_push(),
-                30..45 => {
+                30..43 => {
                     let name = self.name_known();
                     self.current.messages.push(Message::DescribeStatement(name));
+                }
+                // A portal Describe on its own: of whatever the name holds.
+                43..45 => {
+                    let portal = self.portal();
+                    self.current.messages.push(Message::DescribePortal(portal));
                 }
                 45..80 => self.bind_push(),
                 80..85 => {

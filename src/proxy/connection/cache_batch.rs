@@ -88,6 +88,22 @@ impl ConnectionState {
         awaited
     }
 
+    /// The cache slot in flight and the batch entries behind it go to origin
+    /// with their Binds: origin holds each portal they bind.
+    pub(super) fn batch_portals_sent(&mut self) {
+        if let Some(portal) = self.extended.slot_portal.take() {
+            self.session.portal_sent(&portal);
+        }
+        for portal in self
+            .extended
+            .batch
+            .iter()
+            .filter_map(|next| next.portal.as_ref())
+        {
+            self.session.portal_sent(portal);
+        }
+    }
+
     /// Add the remaining batch entries (each without a Sync) and one
     /// synthesized `Sync` to `frames`, so origin runs them in a single implicit
     /// transaction and emits exactly one ReadyForQuery. Puts a lazy Parse ahead

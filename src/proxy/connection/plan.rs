@@ -182,11 +182,13 @@ impl ConnectionState {
 
     /// Whether every Execute in the unit can be answered from the cache:
     /// global cache gating, no trailing frames, nothing only origin can
-    /// answer, and each entry certain — see [`Self::cache_entry_certain`].
+    /// answer, no portal used that the frame's own segment does not bind,
+    /// and each entry certain — see [`Self::cache_entry_certain`].
     fn cache_batch_eligible(&self, buffer: &ExtendedBuffer) -> bool {
         !buffer.entries.is_empty()
             && buffer.pending.bytes.is_empty()
             && !buffer.forward_only
+            && buffer.portal_needs.is_empty()
             && self.cache_dispatch_possible()
             && self.proxy_status == ProxyStatus::Normal
             && buffer

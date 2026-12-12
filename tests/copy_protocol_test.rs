@@ -127,3 +127,30 @@ async fn test_extended_copy_in_that_fails_leaves_the_connection_in_step() -> Res
 
     read_hits(&mut ctx, &mut client, &expected).await
 }
+
+/// The COPY, its data and both Syncs in one write, so the data and the
+/// copy's end reach origin before the proxy reads its CopyInResponse.
+#[tokio::test]
+async fn test_extended_copy_in_written_in_one_write_leaves_the_connection_in_step()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    let (mut client, expected) = copy_setup(&mut ctx).await?;
+
+    let no_values: [&[u8]; 0] = [];
+    let reply = client
+        .messages_send(&[
+            parse_message_build("", "copy loaded from stdin", &[])?,
+            bind_message_build("", &[], &no_values, &[])?,
+            execute_message_build()?,
+            sync_message_build()?,
+            copy_data_message_build(b"1\n")?,
+            copy_data_message_build(b"2\n")?,
+            copy_done_message_build(),
+            sync_message_build()?,
+        ])
+        .await?;
+    assert_eq!(reply.tags(), ['1', '2', 'G', 'C', 'Z']);
+    assert_eq!(reply.command_tags(), ["COPY 2"]);
+
+    read_hits(&mut ctx, &mut client, &expected).await
+}

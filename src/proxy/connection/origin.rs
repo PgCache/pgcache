@@ -7,7 +7,7 @@ use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use tracing::trace;
 
 use super::ConnectionState;
-use super::extended_buffer::{OriginFrames, ReplyEffect};
+use super::extended_buffer::{OriginFrames, PortalBring, PortalNeed, ReplyEffect};
 use super::relay::sasl_plus_mechanism_strip;
 use super::session::{StatementId, StatementState};
 use crate::pg::protocol::backend::{
@@ -193,31 +193,34 @@ impl ConnectionState {
             .increment(1);
     }
 
-    /// Bring the portal called `name` onto origin ahead of client frames that
-    /// use it, when the cache ran it and origin never saw its Bind: bind it
-    /// there and run it to its end, as it stands for the client.
-    pub(super) fn origin_portal_ensure(&mut self, frames: &mut OriginFrames, name: &str) {
-        let Some((portal, statement)) = self
+    /// What brings the portal called `name` onto origin, when the cache ran
+    /// it and origin never saw its Bind.
+    pub(super) fn portal_bring(&self, name: &str) -> Option<PortalBring> {
+        let (portal, statement) = self
             .session
             .portal_statement(name)
-            .filter(|(portal, _)| portal.local_only)
-        else {
-            return;
-        };
-        let (Some(parse), Some(bind)) = (
-            frame_name_replace(&statement.parse_frame, 0, PORTAL_STATEMENT_NAME),
-            frame_name_replace(&portal.bind_frame, 1, PORTAL_STATEMENT_NAME),
-        ) else {
+            .filter(|(portal, _)| portal.local_only)?;
+        Some(PortalBring {
+            parse: frame_name_replace(&statement.parse_frame, 0, PORTAL_STATEMENT_NAME)?,
+            bind: frame_name_replace(&portal.bind_frame, 1, PORTAL_STATEMENT_NAME)?,
+        })
+    }
+
+    /// Bring a portal the cache ran onto origin ahead of client frames that
+    /// use it: bind it there and run it to its end, as it stood for the
+    /// client when it read the frame that uses it.
+    pub(super) fn origin_portal_ensure(&mut self, frames: &mut OriginFrames, need: PortalNeed) {
+        let Some(bring) = need.bring else {
             return;
         };
         // A Bind that failed on an earlier connection use leaves the name.
         let close = statement_close_frame_build(PORTAL_STATEMENT_NAME);
         frames.proxy_frame(Reply::CloseComplete, close.clone());
-        frames.proxy_frame(Reply::ParseComplete, parse);
-        frames.proxy_frame(Reply::BindComplete, bind);
-        frames.proxy_frame(Reply::ExecuteResult, execute_frame_build(name));
+        frames.proxy_frame(Reply::ParseComplete, bring.parse);
+        frames.proxy_frame(Reply::BindComplete, bring.bind);
+        frames.proxy_frame(Reply::ExecuteResult, execute_frame_build(&need.name));
         frames.proxy_frame(Reply::CloseComplete, close);
-        self.session.portal_sent(name);
+        self.session.portal_sent(&need.name);
     }
 
     /// Handle a message from the origin database (backend): apply what it

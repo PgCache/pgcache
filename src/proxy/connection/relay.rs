@@ -1005,6 +1005,7 @@ impl ConnectionState {
     /// search_path-unknown, cache-unavailable).
     pub(super) fn forward_current_and_rest(&mut self, current_bytes: BytesMut) {
         let awaited = self.batch_awaited_take();
+        self.batch_portals_sent();
         let slot = self
             .egress
             .cache_to_origin()

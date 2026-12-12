@@ -81,10 +81,11 @@ pub(super) struct AwaitedReplies {
     pub(super) describes: VecDeque<AwaitedDescribe>,
 }
 
-/// Extended-protocol frames bound for origin as one write, with the reply
-/// origin owes each.
+/// A Sync.
 pub(super) const SYNC_MESSAGE: [u8; 5] = [b'S', 0, 0, 0, 4];
 
+/// Extended-protocol frames bound for origin as one write, with the reply
+/// origin owes each.
 pub(super) struct OriginFrames {
     pub(super) bytes: SmallVec<[Bytes; 4]>,
     pub(super) expected: ExpectedReplies<ReplyEffect>,
@@ -195,6 +196,8 @@ fn close_effect(body: &[u8]) -> Option<ReplyEffect> {
     Some(ReplyEffect::Closed(name.into()))
 }
 
+/// Parse/Bind/Describe messages accumulated toward the next Execute. Sealed
+/// into an [`ExecuteEntry`] when an Execute arrives.
 #[derive(Default)]
 pub(super) struct Segment {
     /// Raw bytes of the segment's messages, one refcounted slice per message in
@@ -236,6 +239,22 @@ impl Segment {
         }
         self.parses.first().copied()
     }
+}
+
+/// The Parse and Bind that make a portal the cache ran, under the proxy's own
+/// statement name.
+pub(super) struct PortalBring {
+    pub(super) parse: Bytes,
+    pub(super) bind: Bytes,
+}
+
+/// A portal the frames use and do not bind themselves.
+pub(super) struct PortalNeed {
+    pub(super) name: EcoString,
+    /// What brings the portal onto origin, when the cache ran it and origin
+    /// never saw its Bind. Read when the frame that uses the portal is: a
+    /// later Bind of the unit may take the name.
+    pub(super) bring: Option<PortalBring>,
 }
 
 /// What an Execute snapshots at arrival (see [`ExecuteEntry`]).
@@ -284,7 +303,7 @@ pub(super) struct ExtendedBuffer {
     pub(super) forward_only: bool,
     /// Portals the frames use and do not bind themselves. Origin must hold
     /// each when the frames reach it.
-    pub(super) portal_needs: SmallVec<[EcoString; 1]>,
+    pub(super) portal_needs: SmallVec<[PortalNeed; 1]>,
     /// A portal is described.
     pub(super) portal_described: bool,
 }
@@ -347,10 +366,15 @@ impl ExtendedBuffer {
     }
 
     /// Note that the frames use the portal called `name` without binding
-    /// it, if that is so.
-    pub(super) fn portal_use(&mut self, name: &EcoString) {
-        if self.pending.bind_portal.as_ref() != Some(name) && !self.portal_needs.contains(name) {
-            self.portal_needs.push(name.clone());
+    /// it, if that is so. `bring` is what brings the portal onto origin as
+    /// it stands now.
+    pub(super) fn portal_use(&mut self, name: &EcoString, bring: Option<PortalBring>) {
+        let bound_here = self.pending.bind_portal.as_ref() == Some(name);
+        if !bound_here && !self.portal_needs.iter().any(|need| need.name == *name) {
+            self.portal_needs.push(PortalNeed {
+                name: name.clone(),
+                bring,
+            });
         }
     }
 
