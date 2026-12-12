@@ -279,7 +279,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
     }
 
     /// Whether origin holds no open extended-protocol group, as of the last
-    /// write: a probe or a simple Query may go on the wire.
+    /// write: a simple Query may go on the wire.
     pub(super) fn at_rest(&self) -> bool {
         !self.group_open
     }

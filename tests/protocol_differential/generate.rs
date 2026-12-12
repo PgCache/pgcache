@@ -322,6 +322,11 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "portal the cache served, run again ahead of the unit's own Bind",
         "Q:begin | P:_:R1:t S | B:_:I0 E S | E B:_:I0 E S | Q:rollback",
     ),
+    // Found by a generated script with the read-after-write gate on.
+    (
+        "settings probe behind a group that fails its block",
+        "Q:begin + P:_:W1 E S | DS:_ S | Q:rollback",
+    ),
 ];
 
 /// How a shape's flights are replayed.

@@ -6,11 +6,18 @@
 //! search_path discovery of ADR-006 and the isolation default of ADR-054) and
 //! `SELECT pg_current_wal_insert_lsn()` (ADR-048). Each is an exchange of its
 //! own on the origin socket, so its reply is recognised by position however
-//! many client requests are in flight around it (see `proxy::exchange`). No
-//! probe needs a quiescent socket: it is injected at any origin
-//! `ReadyForQuery`, client-visible or a probe's own, and the conditions are
-//! purely state-based. The settings probe runs inside
-//! blocks too — a `SET LOCAL` value is what an in-block read must honour —
+//! many client requests are in flight around it (see `proxy::exchange`). A
+//! probe is injected at an origin `ReadyForQuery`, client-visible or a
+//! probe's own, once origin has answered every client request written so
+//! far: one still in flight can change what origin does with a probe behind
+//! it (a `COPY ... FROM STDIN` has origin read the probe as copy data; a
+//! failure inside a block has it refused after it dropped the unnamed
+//! statement). A client request may still arrive behind a probe. A cached
+//! read does not wait long for one: the client is not read past a queued
+//! cache slot, so the last `ReadyForQuery` ahead of it has nothing behind
+//! it. Block entry reads the isolation default as well, so a block begun
+//! while that probe is held forwards its reads. The settings probe runs
+//! inside blocks too — a `SET LOCAL` value is what an in-block read must honour —
 //! and its own `ReadyForQuery` status scopes the sample. The commit-LSN probe
 //! must not run inside a block and is skipped while one is open or a
 //! forwarded `BEGIN` is unacknowledged; its status is the final check.
@@ -40,10 +47,11 @@ static WAL_INSERT_LSN_PROBE_MESSAGE: LazyLock<Bytes> =
 impl ConnectionState {
     /// Inject every probe the connection's state calls for. Run after each
     /// origin `ReadyForQuery`. Skipped while origin holds an open
-    /// extended-protocol group: a simple Query would end the group, and a
-    /// failed one discards it unanswered.
+    /// extended-protocol group (a simple Query would end the group, and a
+    /// failed one discards it unanswered) and while a client request is
+    /// unanswered: its `ReadyForQuery` runs the pass again.
     pub(super) fn probes_inject(&mut self) {
-        if !self.exchanges.at_rest() {
+        if !self.exchanges.at_rest() || self.exchanges.client_replies_pending() {
             return;
         }
         if self.settings_probe_wanted() {

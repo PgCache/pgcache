@@ -297,7 +297,9 @@ impl ConnectionState {
                 .filter(|_| !portal_name.is_empty())
                 .map(|portal| portal.local_only);
             let portal_taken = taken.is_some();
-            let bring = self.portal_bring(&portal_name);
+            let bring = (taken == Some(true))
+                .then(|| self.portal_bring(&portal_name))
+                .flatten();
             if taken != Some(true) {
                 self.portal_bind(parsed, statement, data.clone());
             }

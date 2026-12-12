@@ -491,16 +491,32 @@ impl Harness {
             &[],
         )
         .await?;
-        Ok(Self {
+        let mut harness = Self {
             ctx,
             next_id: 1,
             runs: 0,
-        })
+        };
+        if gate == ReadAfterWrite::On {
+            harness.gate_check().await?;
+        }
+        Ok(harness)
     }
 
-    /// Commit-LSN probes the proxy has sent behind writes.
-    pub(crate) async fn commit_probes(&mut self) -> Result<u64, Error> {
-        Ok(self.ctx.metrics().await?.raw_probes)
+    /// A gate that never probed would make every script a repeat of its
+    /// gate-off run: one write must be followed by a commit-LSN probe.
+    async fn gate_check(&mut self) -> Result<(), Error> {
+        let write = "cold x1: Q:W1:1".parse::<Script>().map_err(Error::other)?;
+        if let Some(divergence) = self.script_run(&write).await? {
+            return Err(Error::other(format!(
+                "a single write diverged: {divergence}"
+            )));
+        }
+        if self.ctx.metrics().await?.raw_probes == 0 {
+            return Err(Error::other(
+                "the read-after-write gate is on and a write was followed by no probe",
+            ));
+        }
+        Ok(())
     }
 
     fn values_take(&mut self) -> Values {

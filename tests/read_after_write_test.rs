@@ -121,9 +121,10 @@ async fn test_commit_lsn_probe_fires_and_preserves_results() -> Result<(), Error
 }
 
 /// A statement pipelined behind a write is in flight at the write's
-/// ReadyForQuery, where the commit-LSN probe is injected. The probe still
-/// fires, the pipelined statement gets its own response, and the write is
-/// bounded and cleared so a later read on the connection serves from cache.
+/// ReadyForQuery, so the commit-LSN probe waits for it. The pipelined
+/// statement gets its own response, the probe goes out once it is answered,
+/// and the write is bounded and cleared so a later read on the connection
+/// serves from cache.
 #[tokio::test]
 async fn test_commit_lsn_probe_with_pipelined_statement_behind_write() -> Result<(), Error> {
     let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;

@@ -54,14 +54,6 @@ async fn scripts_check(
             });
         }
     }
-    // A gate that never probed would make these scripts a repeat of the
-    // gate-off ones.
-    if gate == ReadAfterWrite::On && scripts.iter().any(|(_, script)| script.writes()) {
-        assert!(
-            harness.commit_probes().await? > 0,
-            "commit-LSN probes sent with the read-after-write gate on"
-        );
-    }
     if findings.is_empty() {
         return Ok(());
     }
@@ -114,7 +106,7 @@ async fn test_client_shapes_after_a_write_answer_as_origin() -> Result<(), Error
 }
 
 /// The client shapes in one write with a write ahead of them: the gate's
-/// probe goes to origin behind frames already sent.
+/// probe waits for the shape's first group to be answered.
 #[tokio::test]
 async fn test_client_shapes_pipelined_behind_a_write_answer_as_origin() -> Result<(), Error> {
     let scripts = client_shapes("Q:W1:1 + ")?;

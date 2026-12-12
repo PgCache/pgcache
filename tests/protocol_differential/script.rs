@@ -268,8 +268,9 @@ impl Script {
         self
     }
 
-    /// Whether the script sends a write, which the read-after-write gate
-    /// answers with a probe and a hold on the connection's later reads.
+    /// Whether the script names a write. Executed, the read-after-write
+    /// gate answers it with a probe and a hold on the connection's later
+    /// reads.
     pub(crate) fn writes(&self) -> bool {
         self.flights
             .iter()

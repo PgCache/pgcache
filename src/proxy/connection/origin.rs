@@ -256,7 +256,7 @@ impl ConnectionState {
             self.extended.group_failed = true;
         }
 
-        let client_ready = match routed.to {
+        let request_answered = match routed.to {
             Destination::Probe => {
                 self.probe_message_handle(&msg);
                 false
@@ -264,11 +264,12 @@ impl ConnectionState {
             Destination::Proxy => {
                 trace!("net: origin reply swallowed {:?}", msg.message_type);
                 // The ReadyForQuery of the proxy's own Sync still says where
-                // the transaction stands.
-                if msg.message_type == PgBackendMessageType::ReadyForQuery {
+                // the transaction stands, and may be the one a probe waits on.
+                let ready = msg.message_type == PgBackendMessageType::ReadyForQuery;
+                if ready {
                     self.ready_for_query_handle(&msg.data);
                 }
-                false
+                ready
             }
             Destination::Client(slot) => self.origin_message_relay(slot, &mut msg),
             // Nothing asked for it (a notification on an idle socket, a
@@ -284,7 +285,7 @@ impl ConnectionState {
         for slot in routed.finished {
             self.egress.origin_seal(slot);
         }
-        if client_ready {
+        if request_answered {
             // Re-sync unknown session state (search_path on pre-PG18, the
             // isolation default) and bound pending writes (ADR-048).
             self.probes_inject();
