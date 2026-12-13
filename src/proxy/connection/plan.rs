@@ -5,7 +5,8 @@
 //! 1. the client's group has failed: the unit is discarded, as origin would
 //!    skip it, and the group's Sync is answered;
 //! 2. a statement name in the unit is waiting on origin's answer to an
-//!    earlier Parse or Close: the unit waits for it;
+//!    earlier Parse or Close, the client's or a Parse the proxy sent for a
+//!    statement origin lacked: the unit waits for it;
 //! 3. origin holds part of the group: the unit goes to origin;
 //! 4. the proxy can answer every frame itself (Close of a statement origin
 //!    does not hold, Parse and Describe from a stored description);

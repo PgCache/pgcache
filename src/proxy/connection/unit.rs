@@ -59,7 +59,8 @@ fn frame_name_use(frame: &[u8]) -> Option<NameUse<'_>> {
 impl ConnectionState {
     /// Whether the unit names a statement whose Parse or Close, sent in an
     /// earlier unit, origin has not answered: which statement the name
-    /// means, if any, is not known until it does.
+    /// means, if any, and whether origin holds it, is not known until it
+    /// does.
     pub(super) fn unit_speculative(&self) -> bool {
         if !self.session.names_in_flight() {
             return false;

@@ -344,6 +344,25 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "settings change with reads pipelined behind it in a block",
         "Q:begin + Q:G1:0 + Q:R1:0 + P:_:R2:t B:_:I1 E S | Q:R1:0 | Q:commit",
     ),
+    // Found by a generated script: a statement the proxy prepares again in
+    // a group whose first frame fails, used by the group pipelined behind.
+    (
+        "unnamed statement used behind a group that fails ahead of its use",
+        "P:s1:R1:t S | P:_:R4 E S | B:s1:-:bt E B:_:i0:b>p1 E>p1 B:s1:i1 E S + B:_:I0:bb S | CS:s1 S",
+    ),
+    (
+        "statement the cache answered, used behind a group that fails ahead of its use",
+        "P:s2:R2:t S | P:s1:R1:t B:s1:I0 E S | B:s2:-:bt E B:s1:I0 E S + B:s1:I1:bbb E S | CS:s1 CS:s2 S",
+    ), // The same, with the failing frame flushed ahead: the group is already
+    // being skipped when the proxy's Parse is written.
+    (
+        "unnamed statement used behind a group that failed before its use was written",
+        "P:s1:R1:t S | P:_:R4 E S | B:s1:-:bt E H + B:_:i0:b>p1 E>p1 S + B:_:I0:bb S | CS:s1 S",
+    ),
+    (
+        "statement the cache answered, used behind a group that failed before its use was written",
+        "P:s2:R2:t S | P:s1:R1:t B:s1:I0 E S | B:s2:-:bt E H + B:s1:I0 E S + B:s1:I1:bbb E S | CS:s1 CS:s2 S",
+    ),
 ];
 
 /// How a shape's flights are replayed.

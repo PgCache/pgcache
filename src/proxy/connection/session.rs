@@ -142,6 +142,9 @@ pub(super) struct Session {
     names: HashMap<EcoString, StatementId>,
     /// Statements whose Parse nothing has answered yet, oldest first.
     unanswered: SmallVec<[StatementId; 2]>,
+    /// Statements the client holds whose Parse the proxy put on the wire to
+    /// origin, unanswered: origin may yet skip it.
+    resent: SmallVec<[StatementId; 2]>,
     portals: HashMap<EcoString, Portal>,
     /// The statement origin's unnamed slot holds. It may be one the client
     /// no longer has.
@@ -157,6 +160,7 @@ impl Session {
             free: Vec::new(),
             names: HashMap::new(),
             unanswered: SmallVec::new(),
+            resent: SmallVec::new(),
             portals: HashMap::new(),
             origin_unnamed: None,
             closing: SmallVec::new(),
@@ -216,18 +220,20 @@ impl Session {
         self.origin_unnamed.is_some() && self.statement_bound("").is_none()
     }
 
-    /// Whether origin has yet to answer a Parse or a statement Close the
-    /// client sent: what some name means is not settled.
+    /// Whether origin has yet to answer a Parse or a statement Close: what
+    /// some name means, or whether origin holds it, is not settled.
     pub(super) fn names_in_flight(&self) -> bool {
-        !self.unanswered.is_empty() || !self.closing.is_empty()
+        !self.unanswered.is_empty() || !self.resent.is_empty() || !self.closing.is_empty()
     }
 
-    /// Whether origin has yet to answer a Parse or a Close of `name`.
+    /// Whether origin has yet to answer a Parse or a Close of `name`, the
+    /// client's or one the proxy sent for a statement origin lacked.
     pub(super) fn name_in_flight(&self, name: &str) -> bool {
         self.closing.iter().any(|closing| closing == name)
             || self
                 .unanswered
                 .iter()
+                .chain(&self.resent)
                 .any(|id| self.statement(*id).is_some_and(|stmt| stmt.name == name))
     }
 
@@ -285,13 +291,16 @@ impl Session {
 
     /// The Parse of `id` was written to origin.
     pub(super) fn parse_sent(&mut self, id: StatementId) {
-        if let Some(statement) = self.statement_mut(id)
-            && matches!(
-                statement.state,
-                StatementState::Received | StatementState::Absent
-            )
-        {
-            statement.state = StatementState::Proposed;
+        let Some(statement) = self.statement_mut(id) else {
+            return;
+        };
+        match statement.state {
+            StatementState::Received => statement.state = StatementState::Proposed,
+            StatementState::Absent => {
+                statement.state = StatementState::Proposed;
+                self.resent.push(id);
+            }
+            StatementState::Proposed | StatementState::Present => {}
         }
     }
 
@@ -307,7 +316,7 @@ impl Session {
     }
 
     fn parse_accept(&mut self, id: StatementId, origin: bool) {
-        let unanswered = self.unanswered_remove(id);
+        let unanswered = self.parse_settle(id);
         let Some(statement) = self.statement_mut(id) else {
             return;
         };
@@ -347,7 +356,7 @@ impl Session {
     /// already dropped the unnamed statement before it; a refused named one
     /// changes nothing.
     pub(super) fn parse_refused(&mut self, id: StatementId) {
-        let unanswered = self.unanswered_remove(id);
+        let unanswered = self.parse_settle(id);
         let Some(statement) = self.statement_mut(id) else {
             return;
         };
@@ -370,7 +379,7 @@ impl Session {
     /// Origin skipped the Parse of `id` on its way to a Sync: nothing
     /// changed there.
     pub(super) fn parse_skipped(&mut self, id: StatementId) {
-        if self.unanswered_remove(id) {
+        if self.parse_settle(id) {
             self.statement_release(id);
         } else if let Some(statement) = self.statement_mut(id)
             && statement.state == StatementState::Proposed
@@ -379,7 +388,10 @@ impl Session {
         }
     }
 
-    fn unanswered_remove(&mut self, id: StatementId) -> bool {
+    /// The Parse of `id` is no longer on the wire. Whether it was the
+    /// client's own, unanswered until now.
+    fn parse_settle(&mut self, id: StatementId) -> bool {
+        self.resent.retain(|other| *other != id);
         match self.unanswered.iter().position(|other| *other == id) {
             Some(position) => {
                 self.unanswered.remove(position);
@@ -718,6 +730,32 @@ mod tests {
         session.close_skipped("s2");
         assert!(!session.names_in_flight());
         assert_eq!(session.statement_bound("s2"), Some(id));
+    }
+
+    #[test]
+    fn test_name_is_in_flight_while_a_parse_the_proxy_sent_is_unanswered() {
+        let mut session = Session::new();
+        let id = session.parse_receive(statement("s1", "select 1"));
+        session.parse_accepted_locally(id);
+        assert!(!session.names_in_flight());
+
+        // Skipped behind a failed frame, origin still lacks it.
+        session.parse_sent(id);
+        assert!(session.name_in_flight("s1"));
+        assert!(!session.name_in_flight("s2"));
+        session.parse_skipped(id);
+        assert!(!session.names_in_flight());
+        assert_eq!(state(&session, "s1"), Some(StatementState::Absent));
+
+        session.parse_sent(id);
+        assert!(session.name_in_flight("s1"));
+        session.parse_refused(id);
+        assert!(!session.names_in_flight());
+
+        session.parse_sent(id);
+        session.parse_answered(id);
+        assert!(!session.names_in_flight());
+        assert_eq!(state(&session, "s1"), Some(StatementState::Present));
     }
 
     #[test]
