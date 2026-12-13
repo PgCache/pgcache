@@ -1,6 +1,10 @@
 use std::io::Error;
 
-use crate::util::{TestContext, WireClient, assert_cache_hit, assert_cache_miss, metrics_delta};
+use crate::util::{
+    TestContext, WireClient, assert_cache_hit, assert_cache_miss, bind_message_build,
+    bind_portal_message_build, execute_message_build, execute_portal_message_build,
+    flush_message_build, metrics_delta, parse_message_build, sync_message_build,
+};
 
 mod util;
 
@@ -574,5 +578,208 @@ async fn test_unbound_placeholder_read_never_reaches_the_writer() -> Result<(), 
     let m = ctx.metrics().await?;
     client.extended_query_text(sql, &[(INT4, "1")]).await?;
     let _ = assert_cache_hit(&mut ctx, m).await?;
+    Ok(())
+}
+
+/// The read whose column is dropped under the statement that holds it.
+fn dropped_column_read(table: &str) -> String {
+    format!("select id, name from {table} where id = $1")
+}
+
+/// On `port`: prepare `first` and the read of `table`, run the read, drop
+/// its column on origin, then run `first` and the read as one batch ended
+/// by `end`. Returns the batch's reply tags, its SQLSTATE, and how many
+/// Parses the proxy sent origin of its own accord for it.
+async fn dropped_column_batch_run(
+    ctx: &mut TestContext,
+    port: u16,
+    table: &str,
+    first: &str,
+    end: &[Vec<u8>],
+) -> Result<(Vec<char>, Option<String>, u64), Error> {
+    let mut client = WireClient::connect(port).await?;
+    client
+        .messages_send(&[
+            parse_message_build("first", first, &[23])?,
+            sync_message_build()?,
+        ])
+        .await?;
+    client
+        .messages_send(&[
+            parse_message_build("read", &dropped_column_read(table), &[23])?,
+            bind_message_build("read", &[], &[b"1"], &[])?,
+            execute_message_build()?,
+            sync_message_build()?,
+        ])
+        .await?;
+    ctx.origin
+        .batch_execute(&format!("alter table {table} drop column name"))
+        .await
+        .map_err(Error::other)?;
+    ctx.cdc_apply_settle().await?;
+
+    let before = ctx.metrics().await?;
+    let mut batch = vec![
+        bind_message_build("first", &[], &[b"1"], &[])?,
+        execute_message_build()?,
+        bind_message_build("read", &[], &[b"1"], &[])?,
+        execute_message_build()?,
+    ];
+    batch.extend_from_slice(end);
+    let reply = client.messages_send(&batch).await?;
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    Ok((
+        reply.tags(),
+        reply.error_sqlstate(),
+        delta.protocol_lazy_parse_forwarded,
+    ))
+}
+
+/// Run [`dropped_column_batch_run`] against origin and through the proxy,
+/// each on a table of its own, and require the same replies. The proxy
+/// answers the read's Parse from the cache, so origin first sees the
+/// statement in the batch, after the column is gone. `first` is the batch's
+/// first statement, given the table name.
+async fn dropped_column_batch_compare(
+    first: fn(&str) -> String,
+    end: &[Vec<u8>],
+) -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    let (direct, proxied) = ("dropped_direct", "dropped_proxied");
+    for table in [direct, proxied] {
+        ctx.query(
+            &format!("create table {table} (id integer primary key, v integer, name text)"),
+            &[],
+        )
+        .await?;
+        ctx.query(
+            &format!("insert into {table} values (1, 10, 'a'), (2, 20, 'b')"),
+            &[],
+        )
+        .await?;
+    }
+    ctx.cache_settle().await?;
+    let mut warm = WireClient::connect(ctx.cache_port).await?;
+    for sql in [first(proxied), dropped_column_read(proxied)] {
+        for _ in 0..2 {
+            warm.extended_query_text(&sql, &[(23, "1")]).await?;
+            ctx.cache_settle().await?;
+        }
+    }
+
+    let cache_port = ctx.cache_port;
+    let origin_port = ctx.dbs.origin.db_port();
+    let (proxy_tags, proxy_sqlstate, proxy_parses) =
+        dropped_column_batch_run(&mut ctx, cache_port, proxied, &first(proxied), end).await?;
+    let (origin_tags, origin_sqlstate, _) =
+        dropped_column_batch_run(&mut ctx, origin_port, direct, &first(direct), end).await?;
+
+    assert_eq!(
+        origin_tags,
+        ['2', 'D', 'C', 'E', 'Z'],
+        "origin answers the first statement and refuses the Bind of the read"
+    );
+    assert_eq!(
+        proxy_parses, 1,
+        "the proxy sends origin the read's Parse with the batch"
+    );
+    assert_eq!(proxy_tags, origin_tags);
+    assert_eq!(proxy_sqlstate, origin_sqlstate);
+    Ok(())
+}
+
+/// A statement the proxy answered the Parse of, refused by origin when the
+/// proxy sends it there with a forwarded batch, fails the batch where its
+/// Bind is: the statements ahead of it are answered (PGC-689).
+#[tokio::test]
+async fn test_statement_origin_refuses_fails_at_its_bind_in_a_forwarded_batch() -> Result<(), Error>
+{
+    dropped_column_batch_compare(
+        |_| "select $1::int4 + 1".to_owned(),
+        &[sync_message_build()?],
+    )
+    .await
+}
+
+/// The same when the batch ends with a Flush ahead of its Sync.
+#[tokio::test]
+async fn test_statement_origin_refuses_fails_at_its_bind_in_a_flushed_batch() -> Result<(), Error> {
+    dropped_column_batch_compare(
+        |_| "select $1::int4 + 1".to_owned(),
+        &[flush_message_build()?, sync_message_build()?],
+    )
+    .await
+}
+
+/// The same when the batch's first statement is a cacheable read that
+/// misses, which forwards the batch from the cache's queue.
+#[tokio::test]
+async fn test_statement_origin_refuses_fails_at_its_bind_in_a_batch_the_cache_missed()
+-> Result<(), Error> {
+    dropped_column_batch_compare(
+        |table| format!("select v from {table} where id = $1"),
+        &[sync_message_build()?],
+    )
+    .await
+}
+
+/// A portal the cache ran inside a block, which origin refuses when the
+/// proxy brings it there with a forwarded batch, fails the batch where the
+/// portal is used: the statement ahead of it is answered (PGC-689). Origin
+/// talked to directly would hold the table against the change.
+#[tokio::test]
+async fn test_portal_origin_refuses_fails_at_its_use_in_a_forwarded_batch() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    let table = "dropped_portal";
+    ctx.query(
+        &format!("create table {table} (id integer primary key, v integer, name text)"),
+        &[],
+    )
+    .await?;
+    ctx.query(&format!("insert into {table} values (1, 10, 'a')"), &[])
+        .await?;
+    ctx.cache_settle().await?;
+    let read = dropped_column_read(table);
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    for _ in 0..2 {
+        client.extended_query_text(&read, &[(23, "1")]).await?;
+        ctx.cache_settle().await?;
+    }
+    client
+        .messages_send(&[
+            parse_message_build("first", "select $1::int4 + 1", &[23])?,
+            sync_message_build()?,
+        ])
+        .await?;
+
+    client.query("begin").await?;
+    let before = ctx.metrics().await?;
+    let reply = client
+        .messages_send(&[
+            parse_message_build("read", &read, &[23])?,
+            bind_portal_message_build("held", "read", &[], &[b"1"], &[])?,
+            execute_portal_message_build("held", 0)?,
+            sync_message_build()?,
+        ])
+        .await?;
+    assert_eq!(reply.tags(), ['1', '2', 'D', 'C', 'Z']);
+    assert_cache_hit(&mut ctx, before).await?;
+
+    ctx.origin
+        .batch_execute(&format!("alter table {table} drop column name"))
+        .await
+        .map_err(Error::other)?;
+    ctx.cdc_apply_settle().await?;
+
+    let reply = client
+        .messages_send(&[
+            bind_message_build("first", &[], &[b"1"], &[])?,
+            execute_message_build()?,
+            execute_portal_message_build("held", 0)?,
+            sync_message_build()?,
+        ])
+        .await?;
+    assert_eq!(reply.tags(), ['2', 'D', 'C', 'E', 'Z']);
+    assert_eq!(reply.error_sqlstate().as_deref(), Some("42703"));
     Ok(())
 }

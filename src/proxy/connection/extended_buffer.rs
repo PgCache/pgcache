@@ -249,9 +249,18 @@ pub(super) struct PortalBring {
     pub(super) bind: Bytes,
 }
 
+/// A statement the frames use and do not parse themselves.
+pub(super) struct StatementNeed {
+    pub(super) statement: StatementId,
+    /// Where the first frame that uses it starts among the unit's bytes.
+    pub(super) at: usize,
+}
+
 /// A portal the frames use and do not bind themselves.
 pub(super) struct PortalNeed {
     pub(super) name: EcoString,
+    /// Where the first frame that uses it starts among the unit's bytes.
+    pub(super) at: usize,
     /// What brings the portal onto origin, when the cache ran it and origin
     /// never saw its Bind. Read when the frame that uses the portal is: a
     /// later Bind of the unit may take the name.
@@ -293,17 +302,17 @@ pub(super) struct ExtendedBuffer {
     pub(super) entries: SmallVec<[ExecuteEntry; 1]>,
     /// Messages accumulated since the last Execute (or batch start).
     pub(super) pending: Segment,
-    /// Statements the frames use and do not parse themselves. Origin must
-    /// hold each when the frames reach it.
-    pub(super) needs: SmallVec<[StatementId; 2]>,
+    /// Statements the frames use and do not parse themselves, in the order
+    /// of their first use. Origin must hold each when that frame reaches it.
+    pub(super) needs: SmallVec<[StatementNeed; 2]>,
     /// A frame uses the unnamed statement while the client has none: origin
     /// must have none either when the frames reach it.
     pub(super) unnamed_missing: bool,
     /// A frame only origin can answer: a Close of something it holds, a
     /// Bind of a named portal that may exist.
     pub(super) forward_only: bool,
-    /// Portals the frames use and do not bind themselves. Origin must hold
-    /// each when the frames reach it.
+    /// Portals the frames use and do not bind themselves, in the order of
+    /// their first use. Origin must hold each when that frame reaches it.
     pub(super) portal_needs: SmallVec<[PortalNeed; 1]>,
     /// A portal is described.
     pub(super) portal_described: bool,
@@ -366,23 +375,36 @@ impl ExtendedBuffer {
         self.entries.is_empty() && !self.pending.has_bind && !self.portal_described
     }
 
-    /// Note that the frames use the portal called `name` without binding
-    /// it, if that is so. `bring` is what brings the portal onto origin as
-    /// it stands now.
+    /// The length of the frames buffered so far.
+    fn buffered_len(&self) -> usize {
+        self.segments()
+            .flat_map(|segment| segment.bytes.iter())
+            .map(Bytes::len)
+            .sum()
+    }
+
+    /// Note that the frame about to be buffered uses the portal called
+    /// `name` without the frames binding it, if that is so. `bring` is what
+    /// brings the portal onto origin as it stands now.
     pub(super) fn portal_use(&mut self, name: &EcoString, bring: Option<PortalBring>) {
         let bound_here = self.pending.bind_portal.as_ref() == Some(name);
         if !bound_here && !self.portal_needs.iter().any(|need| need.name == *name) {
             self.portal_needs.push(PortalNeed {
                 name: name.clone(),
+                at: self.buffered_len(),
                 bring,
             });
         }
     }
 
-    /// Note that the frames use `statement` without parsing it.
+    /// Note that the frame about to be buffered uses `statement` without
+    /// the frames parsing it.
     pub(super) fn need_add(&mut self, statement: StatementId) {
-        if !self.needs.contains(&statement) {
-            self.needs.push(statement);
+        if !self.needs.iter().any(|need| need.statement == statement) {
+            self.needs.push(StatementNeed {
+                statement,
+                at: self.buffered_len(),
+            });
         }
     }
 }

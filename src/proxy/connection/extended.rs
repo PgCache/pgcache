@@ -124,20 +124,57 @@ impl ConnectionState {
                 self.forwarded_effects_apply(&entry_effects);
             }
         }
-        if let Some(mut buffer) = self.extended.buffer_take() {
+        if let Some(buffer) = self.extended.buffer_take() {
             if buffer.unnamed_missing {
                 self.origin_unnamed_release();
             }
-            let mut frames = OriginFrames::new(buffer.awaited_take());
-            for statement in std::mem::take(&mut buffer.needs) {
-                self.origin_statement_ensure(&mut frames, statement);
-            }
-            for portal in std::mem::take(&mut buffer.portal_needs) {
-                self.origin_portal_ensure(&mut frames, portal);
-            }
-            frames.client_frames(buffer.bytes_concat().freeze());
+            let frames = self.buffer_frames_build(buffer, &[]);
             self.origin_frames_write(frames, None);
         }
+    }
+
+    /// The unit's frames and `terminator` as one write to origin. What
+    /// origin lacks goes just ahead of the first client frame that uses it:
+    /// if origin refuses it, the frames before that one are still answered.
+    fn buffer_frames_build(
+        &mut self,
+        mut buffer: ExtendedBuffer,
+        terminator: &[u8],
+    ) -> OriginFrames {
+        let mut frames = OriginFrames::new(buffer.awaited_take());
+        let mut bytes = buffer.bytes_concat();
+        bytes.extend_from_slice(terminator);
+        let mut rest = bytes.freeze();
+        let mut written = 0;
+        let mut client_frames_to = |frames: &mut OriginFrames, at: usize| {
+            let cut = at.saturating_sub(written).min(rest.len());
+            if cut > 0 {
+                frames.client_frames(rest.split_to(cut));
+                written += cut;
+            }
+        };
+        let mut portals = std::mem::take(&mut buffer.portal_needs)
+            .into_iter()
+            .filter(|portal| portal.bring.is_some())
+            .peekable();
+        for need in std::mem::take(&mut buffer.needs) {
+            while let Some(portal) = portals.next_if(|portal| portal.at < need.at) {
+                client_frames_to(&mut frames, portal.at);
+                self.origin_portal_ensure(&mut frames, portal);
+            }
+            if self.origin_statement_lacked(need.statement) {
+                client_frames_to(&mut frames, need.at);
+                self.origin_statement_ensure(&mut frames, need.statement);
+            }
+        }
+        for portal in portals {
+            client_frames_to(&mut frames, portal.at);
+            self.origin_portal_ensure(&mut frames, portal);
+        }
+        if !rest.is_empty() {
+            frames.client_frames(rest);
+        }
+        frames
     }
 
     /// Forward a frame the proxy could not read, behind whatever is
@@ -152,7 +189,7 @@ impl ConnectionState {
     /// metrics for any Execute among them.
     pub(super) fn extended_buffer_forward_to_origin(
         &mut self,
-        mut buffer: ExtendedBuffer,
+        buffer: ExtendedBuffer,
         end: ForwardEnd<'_>,
     ) {
         if let Some(first) = buffer.entries.first() {
@@ -165,18 +202,11 @@ impl ConnectionState {
         if buffer.unnamed_missing {
             self.origin_unnamed_release();
         }
-        let mut frames = OriginFrames::new(buffer.awaited_take());
-        for statement in std::mem::take(&mut buffer.needs) {
-            self.origin_statement_ensure(&mut frames, statement);
-        }
-        for portal in std::mem::take(&mut buffer.portal_needs) {
-            self.origin_portal_ensure(&mut frames, portal);
-        }
-        let mut bytes = buffer.bytes_concat();
-        if let ForwardEnd::Client(terminator) = end {
-            bytes.extend_from_slice(terminator);
-        }
-        frames.client_frames(bytes.freeze());
+        let terminator = match end {
+            ForwardEnd::Client(terminator) => terminator,
+            ForwardEnd::ProxySync => &[],
+        };
+        let mut frames = self.buffer_frames_build(buffer, terminator);
         if matches!(end, ForwardEnd::ProxySync) {
             frames.proxy_sync();
         }

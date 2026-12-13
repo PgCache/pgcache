@@ -171,6 +171,13 @@ impl ConnectionState {
         }
     }
 
+    /// Whether `statement` exists and origin does not hold it.
+    pub(super) fn origin_statement_lacked(&self, statement: StatementId) -> bool {
+        self.session
+            .statement(statement)
+            .is_some_and(|stmt| stmt.state() == StatementState::Absent)
+    }
+
     /// Put the Parse of `statement` ahead of client frames that use it, when
     /// the statement exists and origin does not hold it: named and unnamed
     /// alike.
