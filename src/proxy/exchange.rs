@@ -44,6 +44,9 @@ pub(super) enum ProbeKind {
     /// `SELECT pg_current_wal_insert_lsn()`: its LSN bounds the writes recorded
     /// through `stamp_seq` (ADR-048).
     CommitLsn { stamp_seq: u64 },
+    /// `SHOW transaction_isolation` inside a block whose level the proxy
+    /// does not know (ADR-054).
+    BlockIsolation,
     /// An empty query: origin drops an unnamed statement the client no
     /// longer has.
     UnnamedRelease,

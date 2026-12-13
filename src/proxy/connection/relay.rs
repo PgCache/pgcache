@@ -62,7 +62,7 @@ use crate::{
         },
     },
     proxy::egress::EgressQueue,
-    proxy::exchange::{ExchangeQueue, ProbeKind},
+    proxy::exchange::ExchangeQueue,
     settings::SslMode,
     telemetry::pg_version_set,
     timing::QueryTiming,
@@ -196,12 +196,10 @@ async fn handle_connection(
                 // reached the head; until then we drain origin and flush earlier
                 // responses without reading the client (no read-ahead), so the
                 // cache response can't jump ahead of an in-flight origin response.
-                // A settings probe in flight resolves what the read is keyed
-                // under, so the slot waits for its reply.
-                let settings_probed = state
-                    .exchanges
-                    .probe_pending(ProbeKind::SessionSettings { seq: 0 });
-                let dispatched = if settings_probed {
+                // A probe in flight resolves what the read is keyed under or
+                // the level of the block it runs in, so the slot waits for its
+                // reply.
+                let dispatched = if state.read_probe_pending() {
                     None
                 } else {
                     state.egress.cache_dispatch()

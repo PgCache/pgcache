@@ -327,6 +327,23 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "settings probe behind a group that fails its block",
         "Q:begin + P:_:W1 E S | DS:_ S | Q:rollback",
     ),
+    // A setting changed inside a block has the proxy probe there.
+    (
+        "unnamed portal read in parts around a settings change in a block",
+        "Q:begin | P:_:R4:t B:_:I0 E:1 S | P:s1:G1:t B:s1:I0>p1 E>p1 S | E:1 S | E S | Q:commit | CS:s1 S",
+    ),
+    (
+        "unnamed statement described after a settings change and a failure in a block",
+        "Q:begin | P:_:W1 S | P:s1:G1:t B:s1:I0>p1 E>p1 S | P:s2:X1 S | DS:_ S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "named portal read in parts around a settings change in a block",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | Q:G1:0 | E:1>p1 S | E>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "settings change with reads pipelined behind it in a block",
+        "Q:begin + Q:G1:0 + Q:R1:0 + P:_:R2:t B:_:I1 E S | Q:R1:0 | Q:commit",
+    ),
 ];
 
 /// How a shape's flights are replayed.
@@ -433,6 +450,7 @@ impl Builder<'_> {
             (10, Sql::Arithmetic),
             (9, Sql::Touch),
             (8, Sql::Invalid),
+            (4, Sql::Setting),
         ]);
         self.statements.insert(name, sql);
         self.current.messages.push(Message::Parse {
@@ -513,6 +531,7 @@ impl Builder<'_> {
                     (4, Sql::QuantityById),
                     (2, Sql::Touch),
                     (1, Sql::Invalid),
+                    (1, Sql::Setting),
                 ]);
                 SimpleQuery::Statement(sql, self.slot())
             }

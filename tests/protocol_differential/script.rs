@@ -50,12 +50,15 @@ pub(crate) enum Sql {
     Touch,
     /// A statement origin refuses to parse.
     Invalid,
+    /// A setting changed to the value it has, which origin does not report:
+    /// the proxy probes for it.
+    Setting,
     /// The end of a block, for a client that commits through Parse and Bind.
     Commit,
 }
 
 impl Sql {
-    pub(crate) const ALL: [Sql; 8] = [
+    pub(crate) const ALL: [Sql; 9] = [
         Sql::NameById,
         Sql::QuantityById,
         Sql::IdByName,
@@ -63,6 +66,7 @@ impl Sql {
         Sql::Arithmetic,
         Sql::Touch,
         Sql::Invalid,
+        Sql::Setting,
         Sql::Commit,
     ];
 
@@ -75,6 +79,7 @@ impl Sql {
             Sql::Arithmetic => "select $1::int4 + 1",
             Sql::Touch => "update items set quantity = quantity where id = $1",
             Sql::Invalid => "select missing from items where id = $1",
+            Sql::Setting => "select set_config('bytea_output', 'hex', $1 < 0)",
             Sql::Commit => "commit",
         }
     }
@@ -88,6 +93,7 @@ impl Sql {
             Sql::Arithmetic => "U1",
             Sql::Touch => "W1",
             Sql::Invalid => "X1",
+            Sql::Setting => "G1",
             Sql::Commit => "T1",
         }
     }
@@ -102,6 +108,7 @@ impl Sql {
             | Sql::Arithmetic
             | Sql::Touch
             | Sql::Invalid
+            | Sql::Setting
             | Sql::Commit => 23,
         }
     }
@@ -115,6 +122,7 @@ impl Sql {
             | Sql::Arithmetic
             | Sql::Touch
             | Sql::Invalid
+            | Sql::Setting
             | Sql::Commit => 1,
         }
     }

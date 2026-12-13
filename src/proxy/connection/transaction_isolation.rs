@@ -15,13 +15,14 @@
 //! default applies to the *next* block. The proxy mirrors that by snapshotting
 //! its session state into a block-scoped state on the idle→in-block
 //! ReadyForQuery edge (a `BEGIN ... ISOLATION LEVEL` clause, forwarded
-//! earlier, takes precedence), and never probes while a block is open or a
-//! forwarded `BEGIN` is unacknowledged — a probe there would read the default,
-//! not the block (its own ReadyForQuery status is the final check). Explicit
-//! statements only ever tighten the tracked state; only the probe establishes
-//! READ COMMITTED, so a statement that failed at origin can never make the
-//! proxy serve wrongly. Unknown means forward, and unknown is transient: one
-//! round trip.
+//! earlier, takes precedence), and never samples the default while a block is
+//! open or a forwarded `BEGIN` is unacknowledged — a sample there would not
+//! say what the next block starts at. A block that starts with the default
+//! unknown has its own level read with `SHOW transaction_isolation`, which
+//! inside a block is the block's level. Explicit statements only ever tighten
+//! the tracked state; only a probe establishes READ COMMITTED, so a statement
+//! that failed at origin can never make the proxy serve wrongly. Unknown
+//! means forward, and unknown is transient: one round trip.
 //!
 //! Effects are applied when a statement is forwarded, which can run ahead of
 //! the ReadyForQuery that reports the block it lands in (pipelining). Block
@@ -34,6 +35,7 @@
 
 use super::ConnectionState;
 use crate::pg::protocol::backend::TransactionStatus;
+use crate::proxy::exchange::{ProbeKind, ProbeRow};
 use crate::proxy::session_settings::{IsolationState, SessionSettings};
 use crate::query::guc::Guc;
 use crate::query::write::{IsolationEffect, IsolationLevel, StatementEffects, TransactionBoundary};
@@ -127,6 +129,34 @@ impl ConnectionState {
             (true, false) => self.block_exit(),
             (false, false) | (true, true) => {}
         }
+    }
+
+    /// Whether the open block's level is unknown and no probe is reading it.
+    /// A failed block rejects the probe like any statement.
+    pub(super) fn block_isolation_probe_wanted(&self) -> bool {
+        self.transaction_status == TransactionStatus::InTransaction
+            && self.block_isolation == IsolationState::Unknown
+            && !self.exchanges.probe_pending(ProbeKind::BlockIsolation)
+    }
+
+    /// Apply the block-level probe's row. The probe went out with nothing
+    /// unanswered ahead of it, so no block boundary lies between it and its
+    /// reply: the sample is the open block's. A level tightened by a
+    /// statement behind the probe stays; an unreadable sample forwards the
+    /// block's reads rather than probing again.
+    pub(super) fn block_isolation_sample_apply(
+        &mut self,
+        row: Option<ProbeRow>,
+        status: TransactionStatus,
+    ) {
+        if self.block_isolation != IsolationState::Unknown {
+            return;
+        }
+        let level = row
+            .filter(|_| status == TransactionStatus::InTransaction)
+            .and_then(|columns| columns.into_iter().next().flatten())
+            .and_then(|value| IsolationLevel::parse(&value));
+        self.block_isolation = IsolationState::Known(level.unwrap_or(IsolationLevel::Serializable));
     }
 
     fn block_enter(&mut self) {

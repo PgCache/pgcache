@@ -1,26 +1,31 @@
 //! Origin probes: queries the proxy injects on a connection's origin socket
 //! for its own bookkeeping, whose responses are swallowed rather than relayed.
 //!
-//! Two probes exist — the session-settings sample (PGC-287: one
+//! Three probes exist — the session-settings sample (PGC-287: one
 //! `current_setting` column per tracked setting, covering the pre-PG18
-//! search_path discovery of ADR-006 and the isolation default of ADR-054) and
-//! `SELECT pg_current_wal_insert_lsn()` (ADR-048). Each is an exchange of its
-//! own on the origin socket, so its reply is recognised by position however
-//! many client requests are in flight around it (see `proxy::exchange`). A
-//! probe is injected at an origin `ReadyForQuery`, client-visible or a
-//! probe's own, once origin has answered every client request written so
-//! far: one still in flight can change what origin does with a probe behind
-//! it (a `COPY ... FROM STDIN` has origin read the probe as copy data; a
-//! failure inside a block has it refused after it dropped the unnamed
-//! statement). A client request may still arrive behind a probe. A cached
-//! read does not wait long for one: the client is not read past a queued
-//! cache slot, so the last `ReadyForQuery` ahead of it has nothing behind
-//! it. Block entry reads the isolation default as well, so a block begun
-//! while that probe is held forwards its reads. The settings probe runs
-//! inside blocks too — a `SET LOCAL` value is what an in-block read must honour —
-//! and its own `ReadyForQuery` status scopes the sample. The commit-LSN probe
-//! must not run inside a block and is skipped while one is open or a
-//! forwarded `BEGIN` is unacknowledged; its status is the final check.
+//! search_path discovery of ADR-006 and the isolation default of ADR-054),
+//! `SHOW transaction_isolation` for a block whose level is unknown (ADR-054)
+//! and `SELECT pg_current_wal_insert_lsn()` (ADR-048). Each is an exchange of
+//! its own on the origin socket, so its reply is recognised by position
+//! however many client requests are in flight around it (see
+//! `proxy::exchange`). A probe is injected at an origin `ReadyForQuery`,
+//! client-visible or a probe's own, once origin has answered every client
+//! request written so far: one still in flight can change what origin does
+//! with a probe behind it (a `COPY ... FROM STDIN` has origin read the probe
+//! as copy data; a failure inside a block has it refused). A client request
+//! may still arrive behind a probe. A cached read does not wait long for
+//! one: the client is not read past a queued cache slot, so the last
+//! `ReadyForQuery` ahead of it has nothing behind it.
+//!
+//! Outside a block a probe is a simple Query. Inside one it is an
+//! extended-protocol group on a statement and a portal of the proxy's own: a
+//! simple Query there would replace the unnamed portal the client may still
+//! be reading, and drop an unnamed statement that a block failing later
+//! leaves no way to prepare again. The settings probe runs inside blocks too
+//! — a `SET LOCAL` value is what an in-block read must honour — and its own
+//! `ReadyForQuery` status scopes the sample. The commit-LSN probe must not
+//! run inside a block and is skipped while one is open or a forwarded `BEGIN`
+//! is unacknowledged; its status is the final check.
 
 use std::sync::LazyLock;
 
@@ -39,6 +44,9 @@ use crate::proxy::session_settings::SETTINGS_PROBE_SQL;
 
 const SETTINGS_PROBE: ProbeQuery = ProbeQuery::new(SETTINGS_PROBE_SQL);
 const WAL_INSERT_LSN_PROBE: ProbeQuery = ProbeQuery::new("SELECT pg_current_wal_insert_lsn()");
+/// `SHOW`, not `current_setting`: a `SELECT` would take the block's snapshot
+/// and so refuse a `SET TRANSACTION` the client has yet to send.
+const BLOCK_ISOLATION_PROBE: ProbeQuery = ProbeQuery::new("SHOW transaction_isolation");
 
 /// The commit-LSN probe, encoded once: it follows every forwarded write.
 static WAL_INSERT_LSN_PROBE_MESSAGE: LazyLock<Bytes> =
@@ -59,20 +67,19 @@ impl ConnectionState {
             let seq = self.session_settings.probe_seq();
             // The fixed probe unless the connection tracks custom settings,
             // whose columns follow the fixed ones (PGC-113).
-            match self
+            let custom = self
                 .session_settings
                 .probe_sql()
-                .and_then(ProbeQuery::dynamic)
-            {
-                Some(probe) => {
-                    self.probe_send(ProbeKind::SessionSettings { seq }, probe.message_bytes());
-                }
-                None => self.probe_send(
-                    ProbeKind::SessionSettings { seq },
-                    SETTINGS_PROBE.message_bytes(),
-                ),
-            }
+                .and_then(ProbeQuery::dynamic);
+            self.probe_query_send(
+                ProbeKind::SessionSettings { seq },
+                custom.as_ref().unwrap_or(&SETTINGS_PROBE),
+            );
             crate::metrics::handles().conn.settings_probes.increment(1);
+        }
+        if self.block_isolation_probe_wanted() {
+            debug!("block isolation level unknown, probing");
+            self.probe_query_send(ProbeKind::BlockIsolation, &BLOCK_ISOLATION_PROBE);
         }
         self.commit_lsn_probe_inject();
     }
@@ -126,8 +133,29 @@ impl ConnectionState {
         }
     }
 
-    /// Write a query of the proxy's own to origin. Like any simple Query it
-    /// drops origin's unnamed statement.
+    /// Whether a probe in flight decides how a queued cached read is keyed
+    /// or whether it may be served at all: the read waits for its reply.
+    pub(super) fn read_probe_pending(&self) -> bool {
+        self.exchanges
+            .probe_pending(ProbeKind::SessionSettings { seq: 0 })
+            || self.exchanges.probe_pending(ProbeKind::BlockIsolation)
+    }
+
+    /// Write a probe to origin in the form that fits where it lands: a simple
+    /// Query outside a block, the group on the proxy's own statement and
+    /// portal inside one.
+    fn probe_query_send(&mut self, kind: ProbeKind, probe: &ProbeQuery) {
+        if self.forwarding_into_block() {
+            self.exchanges.probe_push(kind);
+            self.origin_write_buf
+                .push_back(probe.extended_message_bytes());
+        } else {
+            self.probe_send(kind, probe.message_bytes());
+        }
+    }
+
+    /// Write a simple Query of the proxy's own to origin. Like any simple
+    /// Query it drops origin's unnamed statement.
     pub(super) fn probe_send(&mut self, kind: ProbeKind, message: Bytes) {
         self.exchanges.probe_push(kind);
         self.session.origin_simple_query();
@@ -179,6 +207,7 @@ impl ConnectionState {
                     self.write_log.stamp(stamp_seq, Lsn::from(lsn));
                 }
             }
+            (ProbeKind::BlockIsolation, row) => self.block_isolation_sample_apply(row, status),
             (ProbeKind::UnnamedRelease, _) => {}
             (kind, None) => debug!(?kind, "probe returned no row"),
         }

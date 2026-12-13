@@ -3,7 +3,7 @@ use tokio_util::bytes::Bytes;
 
 use phf::phf_map;
 use tokio_util::{
-    bytes::{Buf, BytesMut},
+    bytes::{Buf, BufMut, BytesMut},
     codec::Decoder,
 };
 
@@ -130,6 +130,59 @@ impl ProbeQuery {
     pub(crate) fn message_bytes(&self) -> Bytes {
         self.message().freeze()
     }
+
+    /// The probe as an extended-protocol group on a statement and a portal
+    /// of the proxy's own, ended by a Sync. Unlike a simple Query it leaves
+    /// the session's unnamed statement and unnamed portal alone.
+    pub(crate) fn extended_message_bytes(&self) -> Bytes {
+        let name = PROBE_NAME.as_bytes();
+        let sql = self.sql.as_bytes();
+        let mut buf = BytesMut::with_capacity(sql.len() + 7 * name.len() + 72);
+        // A probe that failed after its Parse left the statement behind.
+        named_close_put(&mut buf, b'S', name);
+        frame_header_put(&mut buf, b'P', name.len() + sql.len() + 4);
+        buf.put_slice(name);
+        buf.put_u8(0);
+        buf.put_slice(sql);
+        buf.put_u8(0);
+        buf.put_u16(0);
+        frame_header_put(&mut buf, b'B', 2 * name.len() + 8);
+        buf.put_slice(name);
+        buf.put_u8(0);
+        buf.put_slice(name);
+        buf.put_u8(0);
+        buf.put_u16(0);
+        buf.put_u16(0);
+        buf.put_u16(0);
+        frame_header_put(&mut buf, b'E', name.len() + 5);
+        buf.put_slice(name);
+        buf.put_u8(0);
+        buf.put_u32(0);
+        // A named portal lasts to the end of the block: the next probe binds
+        // the same name.
+        named_close_put(&mut buf, b'P', name);
+        named_close_put(&mut buf, b'S', name);
+        frame_header_put(&mut buf, b'S', 0);
+        buf.freeze()
+    }
+}
+
+/// The statement and the portal a probe sent through the extended protocol
+/// runs on.
+const PROBE_NAME: &str = "_pgcache_probe";
+
+/// A frame's tag and length, for a body of `body_len` bytes.
+fn frame_header_put(buf: &mut BytesMut, tag: u8, body_len: usize) {
+    buf.put_u8(tag);
+    buf.put_u32(u32::try_from(body_len + 4).unwrap_or(u32::MAX));
+}
+
+/// A Close of the statement (`S`) or portal (`P`) called `name`.
+fn named_close_put(buf: &mut BytesMut, kind: u8, name: &[u8]) {
+    frame_header_put(buf, b'C', name.len() + 2);
+    buf.put_u8(kind);
+    buf.put_slice(name);
+    buf.put_u8(0);
 }
 
 /// Build a simple query message for sending to the backend.
@@ -264,6 +317,27 @@ mod tests {
             PROBE.message(),
             simple_query_message_build("SHOW search_path;").expect("build simple query")
         );
+    }
+
+    #[test]
+    fn test_probe_extended_message_is_one_group_on_the_probes_own_names() {
+        const PROBE: ProbeQuery = ProbeQuery::new("SHOW x");
+        let frames: [(u8, &[u8]); 7] = [
+            (b'C', b"S_pgcache_probe\0"),
+            (b'P', b"_pgcache_probe\0SHOW x\0\0\0"),
+            (b'B', b"_pgcache_probe\0_pgcache_probe\0\0\0\0\0\0\0"),
+            (b'E', b"_pgcache_probe\0\0\0\0\0"),
+            (b'C', b"P_pgcache_probe\0"),
+            (b'C', b"S_pgcache_probe\0"),
+            (b'S', b""),
+        ];
+        let mut expected = BytesMut::new();
+        for (tag, body) in frames {
+            expected.put_u8(tag);
+            expected.put_u32(u32::try_from(body.len() + 4).expect("frame length"));
+            expected.put_slice(body);
+        }
+        assert_eq!(PROBE.extended_message_bytes(), expected.freeze());
     }
 
     #[test]

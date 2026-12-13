@@ -18,8 +18,9 @@
 use std::io::Error;
 
 use crate::util::{
-    TestContext, WireClient, assert_cache_hit, assert_cache_miss, flush_message_build,
-    metrics_delta, parse_message_build, query_message_build,
+    TestContext, WireClient, assert_cache_hit, assert_cache_miss, bind_portal_message_build,
+    close_message_build, describe_message_build, execute_portal_message_build, flush_message_build,
+    metrics_delta, parse_message_build, query_message_build, sync_message_build,
 };
 
 mod util;
@@ -225,5 +226,97 @@ async fn test_probe_held_behind_the_proxys_own_sync_is_sent_at_its_ready_for_que
     let read = client.query(READ_ONE).await?;
     assert_eq!(read.first_value().as_deref(), Some("10"));
     assert_cache_hit(&mut ctx, m).await?;
+    Ok(())
+}
+
+/// Run `sql` on a named statement and a named portal: it reaches origin
+/// without touching the unnamed statement or the unnamed portal.
+async fn named_run(client: &mut WireClient, sql: &str) -> Result<util::WireResponse, Error> {
+    client
+        .messages_send(&[
+            parse_message_build("named", sql, &[])?,
+            bind_portal_message_build("named_portal", "named", &[], &[], &[])?,
+            execute_portal_message_build("named_portal", 0)?,
+            close_message_build(b'P', "named_portal")?,
+            close_message_build(b'S', "named")?,
+            sync_message_build()?,
+        ])
+        .await
+}
+
+/// A settings probe inside a block runs on a portal of the proxy's own
+/// (PGC-684): the unnamed portal the client is part-way through reading is
+/// still there for its next Execute. A simple Query would have replaced it.
+#[tokio::test]
+async fn test_settings_probe_inside_a_block_leaves_the_clients_unnamed_portal() -> Result<(), Error>
+{
+    let mut ctx = TestContext::setup().await?;
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    assert_eq!(client.query("BEGIN").await?.ready_status(), b'T');
+
+    let first = client
+        .messages_send(&[
+            parse_message_build("", "SELECT generate_series(1, 5)", &[])?,
+            bind_portal_message_build("", "", &[], &[], &[])?,
+            execute_portal_message_build("", 1)?,
+            sync_message_build()?,
+        ])
+        .await?;
+    assert_eq!(first.tags(), ['1', '2', 'D', 's', 'Z']);
+
+    // Origin reports no new value for `bytea_output`: the proxy probes for
+    // it at this group's ReadyForQuery, inside the block.
+    let before = ctx.metrics().await?;
+    let reset = named_run(&mut client, "RESET bytea_output").await?;
+    assert_eq!(reset.command_tags(), ["RESET"]);
+
+    let rest = client
+        .messages_send(&[execute_portal_message_build("", 0)?, sync_message_build()?])
+        .await?;
+    assert_eq!(rest.error_sqlstate(), None);
+    assert_eq!(
+        rest.first_column_values(),
+        ["2", "3", "4", "5"].map(|v| Some(v.to_owned()))
+    );
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert!(delta.conn_settings_probes >= 1, "the RESET is probed for");
+    assert_eq!(client.query("COMMIT").await?.ready_status(), b'I');
+    Ok(())
+}
+
+/// A settings probe inside a block leaves the client's unnamed statement on
+/// origin (PGC-684). Had it dropped the statement, the block failing
+/// afterwards would leave no way to prepare it again, and a Describe that
+/// origin answers in a failed block would be refused.
+#[tokio::test]
+async fn test_settings_probe_inside_a_block_leaves_the_clients_unnamed_statement()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.query(TABLE_SQL, &[]).await?;
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    assert_eq!(client.query("BEGIN").await?.ready_status(), b'T');
+
+    let parsed = client
+        .messages_send(&[
+            parse_message_build("", "UPDATE startup_items SET v = v WHERE id = $1", &[])?,
+            sync_message_build()?,
+        ])
+        .await?;
+    assert_eq!(parsed.tags(), ['1', 'Z']);
+
+    let before = ctx.metrics().await?;
+    let reset = named_run(&mut client, "RESET bytea_output").await?;
+    assert_eq!(reset.command_tags(), ["RESET"]);
+    let failed = named_run(&mut client, "SELECT 1/0").await?;
+    assert_eq!(failed.error_sqlstate().as_deref(), Some("22012"));
+    assert_eq!(failed.ready_status(), b'E');
+
+    let described = client
+        .messages_send(&[describe_message_build(b'S', "")?, sync_message_build()?])
+        .await?;
+    assert_eq!(described.tags(), ['t', 'n', 'Z']);
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert!(delta.conn_settings_probes >= 1, "the RESET is probed for");
+    assert_eq!(client.query("ROLLBACK").await?.ready_status(), b'I');
     Ok(())
 }

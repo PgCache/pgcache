@@ -8,6 +8,7 @@ use std::io::Error;
 
 use crate::util::{
     TestContext, WireClient, assert_cache_hit, assert_cache_miss, assert_row_at, metrics_delta,
+    query_message_build,
 };
 
 mod util;
@@ -511,5 +512,136 @@ async fn test_serve_failure_inside_block_closes_connection_and_rolls_back() -> R
         20,
         "the block must have rolled back"
     );
+    Ok(())
+}
+
+/// A block that starts while the session's isolation default is unknown has
+/// its own level read from origin (PGC-683). A read written behind the
+/// `BEGIN` is queued before that probe goes out, and waits for its answer
+/// rather than being forwarded.
+#[tokio::test]
+async fn test_read_queued_behind_a_block_of_unknown_level_waits_for_the_level() -> Result<(), Error>
+{
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("SELECT 1").await?;
+    let before = ctx.metrics().await?;
+    wire.messages_write(&[
+        query_message_build("SET default_transaction_isolation = 'read committed'")?,
+        query_message_build("BEGIN")?,
+        query_message_build(READ_ONE)?,
+        query_message_build("COMMIT")?,
+    ])
+    .await?;
+
+    assert_eq!(wire.response_read().await?.command_tags(), ["SET"]);
+    assert_eq!(wire.response_read().await?.ready_status(), b'T');
+    let read = wire.response_read().await?;
+    assert_eq!(read.first_value().as_deref(), Some("10"));
+    assert_eq!(read.ready_status(), b'T');
+    assert_eq!(wire.response_read().await?.ready_status(), b'I');
+
+    let delta = metrics_delta(&before, &ctx.metrics_after_outcomes(&before, 1).await?);
+    assert_eq!(delta.txn_forward_isolation_unknown, 0);
+    assert_eq!(delta.txn_served, 1);
+    Ok(())
+}
+
+/// A `SET` of the isolation default and the `BEGIN` behind it in one write:
+/// the block starts before the default can be re-read, and its own level is
+/// read instead (PGC-683).
+#[tokio::test]
+async fn test_block_begun_in_the_same_write_as_a_default_change_serves_its_reads()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("SELECT 1").await?;
+    let before = ctx.metrics().await?;
+    wire.messages_write(&[
+        query_message_build("SET default_transaction_isolation = 'read committed'")?,
+        query_message_build("BEGIN")?,
+    ])
+    .await?;
+    assert_eq!(wire.response_read().await?.command_tags(), ["SET"]);
+    assert_eq!(wire.response_read().await?.ready_status(), b'T');
+
+    let read = wire.query(READ_ONE).await?;
+    assert_eq!(read.first_value().as_deref(), Some("10"));
+    let delta = metrics_delta(&before, &ctx.metrics_after_outcomes(&before, 1).await?);
+    assert_eq!(delta.txn_forward_isolation_unknown, 0);
+    assert_eq!(delta.txn_served, 1);
+    assert_eq!(wire.query("COMMIT").await?.ready_status(), b'I');
+    Ok(())
+}
+
+/// The level read for a block of unknown level is the block's own: one that
+/// started at REPEATABLE READ forwards its reads. `set_config` leaves the
+/// proxy without the default it set.
+#[tokio::test]
+async fn test_block_of_unknown_level_read_as_repeatable_read_forwards() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("SELECT 1").await?;
+    let before = ctx.metrics().await?;
+    wire.messages_write(&[
+        query_message_build(
+            "SELECT set_config('default_transaction_isolation', 'repeatable read', false)",
+        )?,
+        query_message_build("BEGIN")?,
+    ])
+    .await?;
+    assert_eq!(wire.response_read().await?.command_tags(), ["SELECT 1"]);
+    assert_eq!(wire.response_read().await?.ready_status(), b'T');
+
+    let read = wire.query(READ_ONE).await?;
+    assert_eq!(read.first_value().as_deref(), Some("10"));
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(delta.queries_cache_hit, 0);
+    assert_eq!(delta.txn_forward_isolation_unknown, 0);
+    assert_eq!(delta.txn_forward_isolation_strict, 1);
+    assert_eq!(wire.query("COMMIT").await?.ready_status(), b'I');
+    Ok(())
+}
+
+/// Reading a block's level takes no snapshot, so a `SET TRANSACTION` the
+/// client sends afterwards still succeeds on origin, and it tightens the
+/// level the probe established.
+#[tokio::test]
+async fn test_set_transaction_after_the_block_level_probe_succeeds_and_tightens()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("SELECT 1").await?;
+    wire.messages_write(&[
+        query_message_build("SET default_transaction_isolation = 'read committed'")?,
+        query_message_build("BEGIN")?,
+    ])
+    .await?;
+    assert_eq!(wire.response_read().await?.command_tags(), ["SET"]);
+    assert_eq!(wire.response_read().await?.ready_status(), b'T');
+
+    let before = ctx.metrics().await?;
+    let set = wire
+        .query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .await?;
+    assert_eq!(set.error_sqlstate(), None);
+    assert_eq!(set.command_tags(), ["SET"]);
+    let level = wire.query("SHOW transaction_isolation").await?;
+    assert_eq!(level.first_value().as_deref(), Some("serializable"));
+
+    let read = wire.query(READ_ONE).await?;
+    assert_eq!(read.first_value().as_deref(), Some("10"));
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(delta.queries_cache_hit, 0);
+    assert_eq!(delta.txn_forward_isolation_strict, 1);
+    assert_eq!(wire.query("COMMIT").await?.ready_status(), b'I');
     Ok(())
 }

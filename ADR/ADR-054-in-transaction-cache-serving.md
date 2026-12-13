@@ -66,6 +66,13 @@ read-after-write gate.
   default is now one column of the session-settings probe, whose in-block
   sample is ignored for it; a session-scoped `SET` inside a block marks the
   default unknown at forward time, so the block end itself re-probes nothing.)*
+- **A block of unknown level is read where it stands.** A block that starts
+  while the default is unknown (a `BEGIN` written behind the statement that
+  changed it) has its own level read by an injected `SHOW
+  transaction_isolation`, which inside a block reports the block's level. The
+  sample applies only while the level is still unknown, so a `SET TRANSACTION`
+  written behind the probe stands; a queued cached read waits for it. `SHOW`
+  takes no snapshot, so origin still accepts a `SET TRANSACTION` afterwards.
 - **A block's level is fixed when it starts.** As PostgreSQL reads the default
   at `BEGIN`, the proxy snapshots its session state into a block-scoped state
   on the idle→in-block ReadyForQuery edge (a forwarded `BEGIN` clause takes
@@ -76,7 +83,7 @@ read-after-write gate.
   lagging status.
 - **Statements only tighten.** An explicit READ COMMITTED (on `BEGIN`, `SET
   TRANSACTION`, or the default) is never trusted directly: a block-level one is
-  ignored, a session-level one marks unknown so the probe confirms it. Only the
+  ignored, a session-level one marks unknown so the probe confirms it. Only a
   probe establishes READ COMMITTED. A statement that failed at origin (e.g.
   `SET TRANSACTION` after the first query) can therefore never make the proxy
   serve wrongly.
@@ -110,7 +117,8 @@ read-after-write gate.
   CHARACTERISTICS`, `default_transaction_isolation`, the `BEGIN` clause); only
   server-side configuration is invisible, and one probe at connect covers it.
   A `SHOW transaction_isolation` after every `BEGIN` would cost an origin
-  round trip per block, including write-only ones.
+  round trip per block, including write-only ones. It is sent only for a
+  block whose level the tracked default does not give.
 - **Unknown forwards rather than assumes READ COMMITTED.** The probe makes the
   unknown window one statement long, so the conservative rule costs nothing
   measurable while protecting the DBA-configured stricter default — the case
@@ -131,7 +139,8 @@ read-after-write gate.
 ### Negative
 
 - One probe round trip per connection at connect (the session-settings probe,
-  ADR-056), and one after each isolation mutation.
+  ADR-056), one after each isolation mutation, and one for a block that
+  begins before the default is known again.
 - A block that explicitly asks for READ COMMITTED under a stricter session
   default is forwarded wholesale (the clause is not trusted).
 - A mid-response serve failure inside a block drops the client connection
