@@ -386,10 +386,9 @@ unsafe fn transaction_classify(s: *const pg::TransactionStmt) -> NonSelectClass 
                     custom_settings: CustomSettingEffects::new(),
                 }
             }
-            // AND CHAIN immediately re-enters a transaction.
             pg::TransactionStmtKind_TRANS_STMT_COMMIT
             | pg::TransactionStmtKind_TRANS_STMT_ROLLBACK => read_only(Some(if (*s).chain {
-                TransactionBoundary::Begin
+                TransactionBoundary::Chain
             } else {
                 TransactionBoundary::End
             })),

@@ -251,7 +251,7 @@ impl<S, F> Exchange<S, F> {
 }
 
 /// What is on one connection's origin socket, oldest first.
-pub(super) struct ExchangeQueue<S, F> {
+pub(super) struct ExchangeQueue<S, F, B> {
     exchanges: VecDeque<Exchange<S, F>>,
     /// Origin met an error in a group whose Sync is not yet on the wire: it
     /// answers nothing more until that Sync.
@@ -265,13 +265,19 @@ pub(super) struct ExchangeQueue<S, F> {
     copy_end_last: bool,
     /// Effects of frames origin skipped, until [`Self::skipped_take`].
     skipped: Skipped<F>,
+    /// Block-opening statements no `ReadyForQuery` has answered yet, in wire
+    /// order.
+    begins: VecDeque<B>,
     /// Block-opening statements written so far.
     begins_marked: u64,
     /// How many of them a `ReadyForQuery` has answered.
     begins_answered: u64,
+    /// Those the last `ReadyForQuery` answered, until
+    /// [`Self::begins_answered_take`].
+    begun: SmallVec<[B; 1]>,
 }
 
-impl<S: Copy, F> ExchangeQueue<S, F> {
+impl<S: Copy, F, B> ExchangeQueue<S, F, B> {
     pub(super) fn new() -> Self {
         Self {
             exchanges: VecDeque::new(),
@@ -280,8 +286,10 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
             copy_in: false,
             copy_end_last: false,
             skipped: SmallVec::new(),
+            begins: VecDeque::new(),
             begins_marked: 0,
             begins_answered: 0,
+            begun: SmallVec::new(),
         }
     }
 
@@ -338,14 +346,38 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
     /// Whether a block-opening statement awaits the `ReadyForQuery` that
     /// answers it: until then the status the proxy knows predates it.
     pub(super) fn begin_pending(&self) -> bool {
-        self.begins_marked > self.begins_answered
+        !self.begins.is_empty()
     }
 
     /// A statement that opens a transaction block is about to be written.
     /// The `ReadyForQuery` of the request it is part of answers it, whether
     /// or not a block is open by then.
-    pub(super) fn begin_mark(&mut self) {
+    pub(super) fn begin_mark(&mut self, opening: B) {
+        self.begins.push_back(opening);
         self.begins_marked += 1;
+    }
+
+    /// The last block-opening statement written, while it is unanswered: a
+    /// statement written now lands behind it.
+    pub(super) fn begin_last_mut(&mut self) -> Option<&mut B> {
+        self.begins.back_mut()
+    }
+
+    /// The block-opening statements the last `ReadyForQuery` answered, in
+    /// wire order. Ask at every `ReadyForQuery` routed.
+    pub(super) fn begins_answered_take(&mut self) -> SmallVec<[B; 1]> {
+        std::mem::take(&mut self.begun)
+    }
+
+    /// A `ReadyForQuery` answered every block-opening statement written up
+    /// to the `through`th.
+    fn begins_answer(&mut self, through: u64) {
+        let answered = through.saturating_sub(self.begins_answered);
+        let answered = usize::try_from(answered)
+            .unwrap_or(usize::MAX)
+            .min(self.begins.len());
+        self.begun.extend(self.begins.drain(..answered));
+        self.begins_answered = through;
     }
 
     // --- Writes ------------------------------------------------------------
@@ -707,7 +739,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     self.exchanges.pop_front();
                     finished.push(slot);
                     if end != FramesEnd::Open {
-                        self.begins_answered = begins;
+                        self.begins_answer(begins);
                     }
                     match end {
                         FramesEnd::Sync => break Destination::Client(slot),
@@ -716,8 +748,8 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     }
                 }
                 Some(Exchange::Stream { slot, begins, .. }) => {
-                    let slot = *slot;
-                    self.begins_answered = *begins;
+                    let (slot, begins) = (*slot, *begins);
+                    self.begins_answer(begins);
                     self.exchanges.pop_front();
                     finished.push(slot);
                     break Destination::Client(slot);
@@ -739,7 +771,7 @@ mod tests {
 
     use super::*;
 
-    type TestQueue = ExchangeQueue<u8, &'static str>;
+    type TestQueue = ExchangeQueue<u8, &'static str, &'static str>;
 
     fn expected(reply: Reply) -> Expected<&'static str> {
         Expected {
@@ -1427,7 +1459,7 @@ mod tests {
     fn test_begin_is_pending_until_the_ready_for_query_of_its_request() {
         let mut q = TestQueue::new();
         assert!(!q.begin_pending());
-        q.begin_mark();
+        q.begin_mark("begin");
         assert!(q.stream_push(1));
         assert!(q.begin_pending());
         q.reply_route(OriginMessage::ExecuteEnd);
@@ -1440,7 +1472,7 @@ mod tests {
     fn test_begin_behind_another_request_outlasts_its_ready_for_query() {
         let mut q = TestQueue::new();
         assert!(q.stream_push(1));
-        q.begin_mark();
+        q.begin_mark("begin");
         assert!(q.frames_push(
             smallvec![expected(Reply::ExecuteResult)],
             FramesEnd::Sync,
@@ -1458,7 +1490,7 @@ mod tests {
     #[test]
     fn test_begin_in_an_open_run_is_pending_until_the_groups_sync_is_answered() {
         let mut q = TestQueue::new();
-        q.begin_mark();
+        q.begin_mark("begin");
         assert!(q.frames_push(
             smallvec![expected(Reply::ExecuteResult)],
             FramesEnd::Open,
@@ -1474,11 +1506,38 @@ mod tests {
     }
 
     #[test]
+    fn test_ready_for_query_hands_back_the_begins_of_its_own_request_in_order() {
+        let mut q = TestQueue::new();
+        q.begin_mark("first");
+        assert!(q.stream_push(1));
+        q.begin_mark("second");
+        *q.begin_last_mut().expect("begin unanswered") = "second, tightened";
+        q.begin_mark("third");
+        assert!(q.frames_push(
+            smallvec![expected(Reply::ExecuteResult)],
+            FramesEnd::Sync,
+            2
+        ));
+
+        q.reply_route(OriginMessage::ReadyForQuery);
+        assert_eq!(q.begins_answered_take().as_slice(), &["first"]);
+        q.reply_route(OriginMessage::ExecuteEnd);
+        assert!(q.begins_answered_take().is_empty());
+        q.reply_route(OriginMessage::ReadyForQuery);
+        assert_eq!(
+            q.begins_answered_take().as_slice(),
+            &["second, tightened", "third"]
+        );
+        assert!(!q.begin_pending());
+        assert!(q.begin_last_mut().is_none());
+    }
+
+    #[test]
     fn test_begin_a_skipping_origin_discards_is_answered_by_the_sync() {
         let mut q = TestQueue::new();
         assert!(q.frames_push(smallvec![expected(Reply::BindComplete)], FramesEnd::Open, 1));
         q.reply_route(OriginMessage::Error);
-        q.begin_mark();
+        q.begin_mark("begin");
         assert!(!q.frames_push(
             smallvec![expected(Reply::ExecuteResult)],
             FramesEnd::Open,

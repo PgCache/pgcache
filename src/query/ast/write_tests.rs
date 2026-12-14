@@ -272,11 +272,11 @@ fn test_transaction_boundaries_classified() {
     assert_eq!(transaction_of("ABORT"), Some(TransactionBoundary::End));
     assert_eq!(
         transaction_of("COMMIT AND CHAIN"),
-        Some(TransactionBoundary::Begin)
+        Some(TransactionBoundary::Chain)
     );
     assert_eq!(
         transaction_of("ROLLBACK AND CHAIN"),
-        Some(TransactionBoundary::Begin)
+        Some(TransactionBoundary::Chain)
     );
     // Savepoint operations leave the transaction state unchanged.
     assert_eq!(transaction_of("SAVEPOINT s"), None);

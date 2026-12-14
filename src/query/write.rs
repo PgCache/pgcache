@@ -21,14 +21,15 @@ use crate::query::guc::{Guc, GucSet};
 pub const INSERT_MAX_ROWS: usize = 64;
 
 /// Effect of a transaction-control statement on the session's
-/// explicit-transaction state. `Begin` also covers `COMMIT AND CHAIN` /
-/// `ROLLBACK AND CHAIN` (the session re-enters a transaction); savepoint
-/// operations (SAVEPOINT, RELEASE, ROLLBACK TO) leave the state unchanged
-/// and carry no boundary.
+/// explicit-transaction state. Savepoint operations (SAVEPOINT, RELEASE,
+/// ROLLBACK TO) leave the state unchanged and carry no boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionBoundary {
     Begin,
     End,
+    /// `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`: the block ends and the
+    /// next one opens with the same characteristics.
+    Chain,
 }
 
 /// Transaction isolation levels as they matter to in-transaction cache

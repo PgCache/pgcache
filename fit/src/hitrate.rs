@@ -122,7 +122,7 @@ pub fn hitrate_replay(items: &[AnalyzedStatement], config: ReplayConfig) -> Hitr
                 stats.utility_calls += calls;
                 if let Some(boundary) = boundary {
                     in_transaction
-                        .insert(item.trace.session, *boundary == TransactionBoundary::Begin);
+                        .insert(item.trace.session, *boundary != TransactionBoundary::End);
                 }
                 continue;
             }

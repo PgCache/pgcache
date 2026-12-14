@@ -753,3 +753,163 @@ async fn test_begin_skipped_behind_a_failed_frame_does_not_leave_a_block_expecte
     assert_eq!(write_probe_count(&mut ctx, &mut wire).await?, 1);
     Ok(())
 }
+
+// --- A block's level comes from the reply to its own BEGIN (PGC-690) ---
+
+/// Read `READ_ONE` on `wire` inside the open block and require that it was
+/// forwarded because the block is stricter than READ COMMITTED.
+async fn assert_block_read_forwards_strict(
+    ctx: &mut TestContext,
+    wire: &mut WireClient,
+) -> Result<(), Error> {
+    let level = wire.query("SHOW transaction_isolation").await?;
+    assert_eq!(level.first_value().as_deref(), Some("repeatable read"));
+    let before = ctx.metrics().await?;
+    let read = wire.query(READ_ONE).await?;
+    assert_eq!(read.ready_status(), b'T');
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(delta.queries_cache_hit, 0, "REPEATABLE READ must forward");
+    assert_eq!(delta.txn_forward_isolation_strict, 1);
+    Ok(())
+}
+
+/// Read `READ_ONE` on `wire` inside the open READ COMMITTED block and
+/// require that the cache served it.
+async fn assert_block_read_served(
+    ctx: &mut TestContext,
+    wire: &mut WireClient,
+) -> Result<(), Error> {
+    let before = ctx.metrics().await?;
+    let read = wire.query(READ_ONE).await?;
+    assert_eq!(read.ready_status(), b'T');
+    let delta = metrics_delta(&before, &ctx.metrics_after_outcomes(&before, 1).await?);
+    assert_eq!(delta.txn_served, 1);
+    Ok(())
+}
+
+/// A `SET TRANSACTION` sent in the same write as its `BEGIN` is forwarded
+/// before the block is reported open: the level is still the block's.
+#[tokio::test]
+async fn test_set_transaction_pipelined_behind_its_begin_tightens_the_block() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query_send("BEGIN").await?;
+    wire.query_send("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await?;
+    assert_eq!(wire.response_read().await?.ready_status(), b'T');
+    assert_eq!(wire.response_read().await?.ready_status(), b'T');
+    assert_block_read_forwards_strict(&mut ctx, &mut wire).await?;
+    wire.query("ROLLBACK").await?;
+    Ok(())
+}
+
+/// With two blocks opened in one write, each `BEGIN`'s level goes to the
+/// block that `BEGIN` opens, not to the first block reported.
+#[tokio::test]
+async fn test_level_of_a_second_pipelined_begin_goes_to_the_second_block() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query_send("BEGIN").await?;
+    wire.query_send("COMMIT").await?;
+    wire.query_send("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await?;
+    assert_eq!(wire.response_read().await?.ready_status(), b'T');
+    assert_eq!(wire.response_read().await?.ready_status(), b'I');
+    assert_eq!(wire.response_read().await?.ready_status(), b'T');
+    assert_block_read_forwards_strict(&mut ctx, &mut wire).await?;
+    wire.query("ROLLBACK").await?;
+    Ok(())
+}
+
+/// A block ended and the next begun inside one Sync-ended group: the status
+/// is in-block before and after, and the new block's level still applies.
+#[tokio::test]
+async fn test_level_of_a_block_begun_in_the_group_that_ends_the_last_applies() -> Result<(), Error>
+{
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("BEGIN").await?;
+    let mut frames = statement_run_frames("COMMIT")?;
+    frames.extend(statement_run_frames(
+        "BEGIN ISOLATION LEVEL REPEATABLE READ",
+    )?);
+    frames.push(sync_message_build()?);
+    assert_eq!(wire.messages_send(&frames).await?.ready_status(), b'T');
+    assert_block_read_forwards_strict(&mut ctx, &mut wire).await?;
+    wire.query("ROLLBACK").await?;
+    Ok(())
+}
+
+/// A `BEGIN` with a level inside a block that has run no query: origin
+/// warns and applies the level.
+#[tokio::test]
+async fn test_level_of_a_begin_inside_a_block_applies() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("BEGIN").await?;
+    let nested = wire.query("BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
+    assert_eq!(nested.ready_status(), b'T');
+    assert_block_read_forwards_strict(&mut ctx, &mut wire).await?;
+    wire.query("ROLLBACK").await?;
+    Ok(())
+}
+
+/// The level of a `BEGIN` origin refused opens no block and does not reach
+/// the next one.
+#[tokio::test]
+async fn test_level_of_a_refused_begin_does_not_reach_the_next_block() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("BEGIN").await?;
+    wire.query("SELECT 1/0").await?;
+    let refused = wire.query("BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+    assert_eq!(refused.ready_status(), b'E');
+    wire.query("ROLLBACK").await?;
+    wire.query("BEGIN").await?;
+    assert_block_read_served(&mut ctx, &mut wire).await?;
+    wire.query("ROLLBACK").await?;
+    Ok(())
+}
+
+/// `COMMIT AND CHAIN` opens the next block at the level of the one it ends,
+/// strict or not.
+#[tokio::test]
+async fn test_chained_block_keeps_the_level_of_the_block_it_follows() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("BEGIN").await?;
+    assert_eq!(wire.query("COMMIT AND CHAIN").await?.ready_status(), b'T');
+    assert_block_read_served(&mut ctx, &mut wire).await?;
+    wire.query("COMMIT").await?;
+
+    wire.query("BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
+    assert_eq!(wire.query("COMMIT AND CHAIN").await?.ready_status(), b'T');
+    assert_block_read_forwards_strict(&mut ctx, &mut wire).await?;
+    wire.query("ROLLBACK").await?;
+    Ok(())
+}
+
+/// A plain `BEGIN` answered inside a block does not say what the open block
+/// runs at (it may be a new block after a `COMMIT` in the same group): the
+/// proxy asks origin, and serves once it knows.
+#[tokio::test]
+async fn test_block_whose_begin_does_not_settle_its_level_is_read_and_served() -> Result<(), Error>
+{
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
+    let mut frames = statement_run_frames("COMMIT")?;
+    frames.extend(statement_run_frames("BEGIN")?);
+    frames.push(sync_message_build()?);
+    assert_eq!(wire.messages_send(&frames).await?.ready_status(), b'T');
+    assert_block_read_served(&mut ctx, &mut wire).await?;
+    wire.query("ROLLBACK").await?;
+    Ok(())
+}

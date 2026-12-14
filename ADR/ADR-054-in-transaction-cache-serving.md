@@ -68,19 +68,25 @@ read-after-write gate.
   default unknown at forward time, so the block end itself re-probes nothing.)*
 - **A block of unknown level is read where it stands.** A block that starts
   while the default is unknown (a `BEGIN` written behind the statement that
-  changed it) has its own level read by an injected `SHOW
+  changed it), or whose `BEGIN`'s reply does not settle it, has its own level
+  read by an injected `SHOW
   transaction_isolation`, which inside a block reports the block's level. The
   sample applies only while the level is still unknown, so a `SET TRANSACTION`
   written behind the probe stands; a queued cached read waits for it. `SHOW`
   takes no snapshot, so origin still accepts a `SET TRANSACTION` afterwards.
-- **A block's level is fixed when it starts.** As PostgreSQL reads the default
-  at `BEGIN`, the proxy snapshots its session state into a block-scoped state
-  on the idle→in-block ReadyForQuery edge (a forwarded `BEGIN` clause takes
-  precedence), so a mid-block change to the default cannot loosen the open
-  block. Effects are applied at forward time, which can run ahead of the
-  ReadyForQuery that reports the block (pipelining), so block membership counts
-  forwarded `BEGIN`s not yet acknowledged by that edge rather than trusting the
-  lagging status.
+- **A block's level is fixed when it starts, and settled at its own `BEGIN`'s
+  reply.** As PostgreSQL reads the default at `BEGIN`, the proxy snapshots its
+  session state into a block-scoped state, so a mid-block change to the
+  default cannot loosen the open block. Effects are applied at forward time,
+  which can run ahead of the ReadyForQuery that reports the block
+  (pipelining). Each forwarded block-opening statement is therefore held, with
+  the level it declares, until the ReadyForQuery of its own request: block
+  membership is the status or one still unanswered, a `SET TRANSACTION`
+  forwarded behind an unanswered `BEGIN` tightens that `BEGIN`'s block, and a
+  `BEGIN` that opens no block is dropped with its level. When that reply
+  leaves a block open without saying which statement opened it or at what
+  level (a `BEGIN` answered inside a block, several in one request), the level
+  is unknown and is read where it stands. `AND CHAIN` keeps the level.
 - **Statements only tighten.** An explicit READ COMMITTED (on `BEGIN`, `SET
   TRANSACTION`, or the default) is never trusted directly: a block-level one is
   ignored, a session-level one marks unknown so the probe confirms it. Only a
@@ -140,7 +146,8 @@ read-after-write gate.
 
 - One probe round trip per connection at connect (the session-settings probe,
   ADR-056), one after each isolation mutation, and one for a block that
-  begins before the default is known again.
+  begins before the default is known again or whose `BEGIN`'s reply does not
+  settle its level.
 - A block that explicitly asks for READ COMMITTED under a stricter session
   default is forwarded wholesale (the clause is not trusted).
 - A mid-response serve failure inside a block drops the client connection

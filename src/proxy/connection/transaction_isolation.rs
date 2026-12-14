@@ -12,14 +12,15 @@
 //!
 //! A block's level is fixed when the block starts: PostgreSQL reads
 //! `default_transaction_isolation` at `BEGIN`, and a later change to the
-//! default applies to the *next* block. The proxy mirrors that by snapshotting
-//! its session state into a block-scoped state on the idle→in-block
-//! ReadyForQuery edge (a `BEGIN ... ISOLATION LEVEL` clause, forwarded
-//! earlier, takes precedence), and never samples the default while a block is
-//! open or a forwarded `BEGIN` is unacknowledged — a sample there would not
-//! say what the next block starts at. A block that starts with the default
-//! unknown has its own level read with `SHOW transaction_isolation`, which
-//! inside a block is the block's level. Explicit statements only ever tighten
+//! default applies to the *next* block. The proxy mirrors that at the
+//! ReadyForQuery that answers the `BEGIN`: a level the `BEGIN` declared, or
+//! a `SET TRANSACTION` forwarded behind it, is the block's, else the session
+//! default as known then. It never samples the default while a block is open
+//! or a forwarded `BEGIN` is unanswered — a sample there would not say what
+//! the next block starts at. A block whose level that leaves open (the
+//! default unknown, a `BEGIN` answered inside a block, several in one
+//! request) has it read with `SHOW transaction_isolation`, which inside a
+//! block is the block's level. Explicit statements only ever tighten
 //! the tracked state; only a probe establishes READ COMMITTED, so a statement
 //! that failed at origin can never make the proxy serve wrongly. Unknown
 //! means forward, and unknown is transient: one round trip.
@@ -40,6 +41,18 @@ use crate::proxy::exchange::{ProbeKind, ProbeRow};
 use crate::proxy::session_settings::{IsolationState, SessionSettings};
 use crate::query::guc::Guc;
 use crate::query::write::{IsolationEffect, IsolationLevel, StatementEffects, TransactionBoundary};
+
+/// A forwarded statement that opens a transaction block, until the
+/// ReadyForQuery of its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BlockOpening {
+    /// `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`: the block it opens keeps
+    /// the level of the one it ends.
+    chained: bool,
+    /// A level stricter than READ COMMITTED declared for the block: by the
+    /// statement's own clause, or by a `SET TRANSACTION` forwarded behind it.
+    level: Option<IsolationLevel>,
+}
 
 /// Why an in-transaction cacheable read was forwarded instead of served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,41 +78,50 @@ impl ConnectionState {
     /// is confirmed by re-probing rather than trusted (it may have failed at
     /// origin, e.g. `SET TRANSACTION` after the first query).
     pub(super) fn isolation_effects_apply(&mut self, effects: &StatementEffects) {
-        let begins = effects.transaction == Some(TransactionBoundary::Begin);
-        match effects.isolation {
-            IsolationEffect::None => {}
-            IsolationEffect::Transaction(level) => self.transaction_isolation_apply(level, begins),
+        let chained = match effects.transaction {
+            Some(TransactionBoundary::Begin) => Some(false),
+            Some(TransactionBoundary::Chain) => Some(true),
+            Some(TransactionBoundary::End) | None => None,
+        };
+        let declared = match effects.isolation {
+            IsolationEffect::None => None,
+            // READ COMMITTED never tightens anything, so it is ignored.
+            IsolationEffect::Transaction(level) => {
+                (level != IsolationLevel::ReadCommitted).then_some(level)
+            }
             IsolationEffect::SessionDefault(IsolationLevel::ReadCommitted)
-            | IsolationEffect::SessionUnknown => self.session_settings_update(|settings| {
-                settings.session_unknown_mark(Guc::DefaultTransactionIsolation);
-            }),
+            | IsolationEffect::SessionUnknown => {
+                self.session_settings_update(|settings| {
+                    settings.session_unknown_mark(Guc::DefaultTransactionIsolation);
+                });
+                None
+            }
             // Inside a block the new default may yet roll back: leave it
             // unknown (the settings effect already did) for the probe after
             // the block to confirm.
             IsolationEffect::SessionDefault(level) if !self.forwarding_into_block() => {
-                self.session_settings_update(|settings| settings.isolation_known_set(level))
+                self.session_settings_update(|settings| settings.isolation_known_set(level));
+                None
             }
-            IsolationEffect::SessionDefault(_) => {}
-        }
-        if begins {
-            self.exchanges.begin_mark();
+            IsolationEffect::SessionDefault(_) => None,
+        };
+        match (chained, declared) {
+            (Some(chained), level) => self.exchanges.begin_mark(BlockOpening { chained, level }),
+            (None, Some(level)) => self.transaction_level_tighten(level),
+            (None, None) => {}
         }
     }
 
-    /// A transaction-scoped level (`BEGIN ... ISOLATION LEVEL`, `SET
-    /// TRANSACTION`). READ COMMITTED never tightens anything, so it is ignored.
-    fn transaction_isolation_apply(&mut self, level: IsolationLevel, begins: bool) {
-        if level == IsolationLevel::ReadCommitted {
-            return;
-        }
-        if begins {
-            // `BEGIN ... ISOLATION LEVEL`: takes effect on the idle→in-block
-            // edge this statement produces.
-            self.pending_block_isolation = Some(level);
-        } else if self.forwarding_into_block() {
-            // `SET TRANSACTION` inside a block tightens it; outside one
-            // PostgreSQL ignores it with a warning.
+    /// `SET TRANSACTION` to a level stricter than READ COMMITTED. It lands
+    /// in the open block, or in the one a `BEGIN` still unanswered opens:
+    /// which is not known yet, so both are tightened. Outside a block
+    /// PostgreSQL ignores it with a warning.
+    fn transaction_level_tighten(&mut self, level: IsolationLevel) {
+        if self.in_transaction() {
             self.block_isolation = IsolationState::Known(level);
+        }
+        if let Some(opening) = self.exchanges.begin_last_mut() {
+            opening.level = Some(level);
         }
     }
 
@@ -118,17 +140,18 @@ impl ConnectionState {
         }
     }
 
-    /// Track block boundaries from a ReadyForQuery's status. Idle→in-block
-    /// fixes the new block's level (a forwarded `BEGIN` clause, else the
-    /// session default as known now); in-block→idle drops it and, if the
-    /// session default was touched inside the block, re-probes it — a `SET`
-    /// inside a rolled-back block reverts, and `SET LOCAL` reverts regardless.
+    /// Track block boundaries from a ReadyForQuery's status and the
+    /// block-opening statements it answers. A block open afterwards has its
+    /// level settled from them; in-block→idle drops it and, if the session
+    /// default was touched inside the block, re-probes it — a `SET` inside a
+    /// rolled-back block reverts, and `SET LOCAL` reverts regardless.
     pub(super) fn isolation_block_transition(&mut self, previous: TransactionStatus) {
+        let openings = self.exchanges.begins_answered_take();
         let was_in_block = previous != TransactionStatus::Idle;
         match (was_in_block, self.in_transaction()) {
-            (false, true) => self.block_enter(),
+            (was_in_block, true) => self.block_level_settle(&openings, !was_in_block),
             (true, false) => self.block_exit(),
-            (false, false) | (true, true) => {}
+            (false, false) => {}
         }
     }
 
@@ -160,10 +183,19 @@ impl ConnectionState {
         self.block_isolation = IsolationState::Known(level.unwrap_or(IsolationLevel::Serializable));
     }
 
-    fn block_enter(&mut self) {
-        self.block_isolation = match self.pending_block_isolation.take() {
-            Some(level) => IsolationState::Known(level),
-            None => self.session_settings.isolation(),
+    /// Settle the level of the block open after a ReadyForQuery that
+    /// answered `openings`; `entered` when it found the connection idle.
+    /// Where they do not say which statement opened the block, or at which
+    /// level, the level is unknown and a probe reads it.
+    fn block_level_settle(&mut self, openings: &[BlockOpening], entered: bool) {
+        let declared = openings.last().and_then(|opening| opening.level);
+        self.block_isolation = match (declared, openings) {
+            (Some(level), _) => IsolationState::Known(level),
+            // Opened by this `BEGIN`, or by a statement the proxy did not
+            // read as one.
+            (None, [] | [_]) if entered => self.session_settings.isolation(),
+            (None, _) if !entered && openings.iter().all(|opening| opening.chained) => return,
+            (None, _) => IsolationState::Unknown,
         };
     }
 

@@ -7,7 +7,6 @@ use tokio_util::bytes::Bytes;
 use super::cacheability_memo::CacheabilityCache;
 use super::{ProxyMode, ProxyStatus};
 use crate::catalog::SharedFunctionCatalog;
-use crate::query::write::IsolationLevel;
 use crate::{
     cache::CacheDispatchHandle,
     pg::protocol::backend::TransactionStatus,
@@ -39,7 +38,7 @@ use extended_buffer::{ExtendedPending, ReplyEffect};
 pub use relay::connection_task;
 use session::Session;
 use telemetry::QueryTelemetry;
-use transaction_isolation::TransactionForwardReason;
+use transaction_isolation::{BlockOpening, TransactionForwardReason};
 use write_log::{RawDecision, RawForwardCause, RawForwardReason, WriteLog, forward_cause};
 
 /// Manages state for a single client connection.
@@ -56,7 +55,7 @@ pub(super) struct ConnectionState {
     /// What is on the origin socket, in wire order, and who each reply is
     /// for; see [`ExchangeQueue`]. Everything written to `origin_write_buf`
     /// that origin answers has an exchange here.
-    exchanges: ExchangeQueue<SlotId, ReplyEffect>,
+    exchanges: ExchangeQueue<SlotId, ReplyEffect, BlockOpening>,
 
     /// Per-connection cacheability memo: bounded handles into the shared
     /// interning store.
@@ -67,14 +66,10 @@ pub(super) struct ConnectionState {
     /// `Failed`) may be cache-served inside a block (PGC-387).
     transaction_status: TransactionStatus,
 
-    /// The open block's isolation level, fixed on the idle→in-block edge from
-    /// `pending_block_isolation` or the session default; tightened by `SET
+    /// The open block's isolation level, settled at the ReadyForQuery that
+    /// answers the statement which opened it; tightened by `SET
     /// TRANSACTION`. Meaningless outside a block.
     block_isolation: IsolationState,
-
-    /// A `BEGIN ... ISOLATION LEVEL` clause forwarded but not yet acknowledged
-    /// by the block's ReadyForQuery.
-    pending_block_isolation: Option<IsolationLevel>,
 
     /// A cache serve was abandoned mid-response inside a block: the connection
     /// closes once the serve returns so origin rolls the block back.
