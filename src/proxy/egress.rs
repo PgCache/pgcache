@@ -229,6 +229,15 @@ impl<C> EgressQueue<C> {
         }
     }
 
+    /// Whether the head slot is a cache read not yet dispatched: every
+    /// response ahead of it has been written out.
+    pub(super) fn cache_dispatch_ready(&self) -> bool {
+        matches!(
+            self.slots.front(),
+            Some(EgressSlot::Cache { serving: false, .. })
+        )
+    }
+
     /// Transition the head `Cache` slot into the serving state and take its
     /// message for dispatch to the worker. Returns `None` if the head is not a
     /// pending cache slot.

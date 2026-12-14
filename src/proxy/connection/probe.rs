@@ -84,11 +84,31 @@ impl ConnectionState {
         self.commit_lsn_probe_inject();
     }
 
+    /// A cached read of the client's is next in line inside a block that has
+    /// no snapshot. On origin that read would take it, so a settings probe
+    /// held for one goes out now. Returns whether the read waits for a probe.
+    pub(super) fn held_probe_release(&mut self) -> bool {
+        if self.block_snapshot.taken()
+            || !self.in_transaction()
+            || !self.egress.cache_dispatch_ready()
+        {
+            return false;
+        }
+        self.block_snapshot.client_read_apply();
+        self.probes_inject();
+        self.read_probe_pending()
+    }
+
     /// Whether a settings probe would learn something now and none is in
     /// flight. A failed block rejects the probe like any statement, and its
-    /// sample would be discarded: wait for the block to end.
+    /// sample would be discarded: wait for the block to end. In a block that
+    /// has no snapshot yet the probe's `SELECT` would take it, ahead of the
+    /// client's first query: wait for that query.
     fn settings_probe_wanted(&self) -> bool {
         if self.transaction_status == TransactionStatus::Failed {
+            return false;
+        }
+        if self.forwarding_into_block() && !self.block_snapshot.taken() {
             return false;
         }
         if !self

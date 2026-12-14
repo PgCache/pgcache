@@ -913,3 +913,226 @@ async fn test_block_whose_begin_does_not_settle_its_level_is_read_and_served() -
     wire.query("ROLLBACK").await?;
     Ok(())
 }
+
+/// Open a block on a fresh connection to the proxy that has already read
+/// `READ_ONE` from the cache.
+async fn block_open(ctx: &mut TestContext, begin: &str) -> Result<WireClient, Error> {
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query(READ_ONE).await?;
+    let begun = wire.query(begin).await?;
+    assert_eq!(begun.ready_status(), b'T');
+    Ok(wire)
+}
+
+/// Leave a tracked setting unknown inside the open block, and return once
+/// origin has answered a statement behind any probe that followed it.
+async fn block_setting_reset(wire: &mut WireClient) -> Result<(), Error> {
+    wire.query("RESET bytea_output").await?;
+    let shown = wire.query("SHOW bytea_output").await?;
+    assert_eq!(shown.first_value().as_deref(), Some("hex"));
+    Ok(())
+}
+
+/// (PGC-686) A setting left unknown in a block that has run no query is not
+/// probed for there: the probe's `SELECT` would take the block's snapshot,
+/// and origin then refuses the `SET TRANSACTION` the client sends next.
+#[tokio::test]
+async fn test_set_transaction_follows_a_settings_change_in_a_block_with_no_query()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = block_open(&mut ctx, "BEGIN").await?;
+
+    let before = ctx.metrics().await?;
+    block_setting_reset(&mut wire).await?;
+    let set = wire
+        .query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await?;
+    assert_eq!(set.error_sqlstate(), None);
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(delta.conn_settings_probes, 0, "no probe ahead of a query");
+
+    let level = wire.query("SHOW transaction_isolation").await?;
+    assert_eq!(level.first_value().as_deref(), Some("repeatable read"));
+    let before = ctx.metrics().await?;
+    let read = wire.query(READ_ONE).await?;
+    assert_eq!(read.first_value().as_deref(), Some("10"));
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(delta.queries_cache_hit, 0, "REPEATABLE READ must forward");
+    wire.query("COMMIT").await?;
+    Ok(())
+}
+
+/// (PGC-686) The same when the change and the `BEGIN` arrive in one write:
+/// the change is answered outside the block, the probe is due inside it.
+#[tokio::test]
+async fn test_set_transaction_follows_a_settings_change_pipelined_with_its_begin()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query(READ_ONE).await?;
+
+    wire.query_send("RESET bytea_output").await?;
+    wire.query_send("BEGIN").await?;
+    wire.response_read().await?;
+    let begun = wire.response_read().await?;
+    assert_eq!(begun.ready_status(), b'T');
+    wire.query("SHOW bytea_output").await?;
+    let set = wire
+        .query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .await?;
+    assert_eq!(set.error_sqlstate(), None);
+    wire.query("COMMIT").await?;
+    Ok(())
+}
+
+/// (PGC-686) A REPEATABLE READ block takes its snapshot at the client's
+/// first query, not at a probe ahead of it: a row committed in between is
+/// visible to the block.
+#[tokio::test]
+async fn test_repeatable_read_block_sees_a_row_committed_before_its_first_query()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = block_open(&mut ctx, "BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
+
+    block_setting_reset(&mut wire).await?;
+    ctx.origin
+        .batch_execute("INSERT INTO txn_items VALUES (4, 40)")
+        .await
+        .map_err(Error::other)?;
+    let count = wire.query("SELECT count(*) FROM txn_items").await?;
+    assert_eq!(count.first_value().as_deref(), Some("4"));
+    wire.query("COMMIT").await?;
+    Ok(())
+}
+
+/// (PGC-686) A cached read is the client's own first query: the held probe
+/// goes out ahead of it and the read is served, as when nothing was held.
+#[tokio::test]
+async fn test_settings_probe_goes_out_with_the_first_cached_read_of_its_block() -> Result<(), Error>
+{
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = block_open(&mut ctx, "BEGIN").await?;
+
+    let before = ctx.metrics().await?;
+    block_setting_reset(&mut wire).await?;
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(delta.conn_settings_probes, 0, "no probe ahead of a query");
+
+    assert_block_read_served(&mut ctx, &mut wire).await?;
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(delta.conn_settings_probes, 1);
+    wire.query("COMMIT").await?;
+    Ok(())
+}
+
+/// (PGC-686) A query the proxy forwards releases the held probe when origin
+/// completes it; the read behind it is served.
+#[tokio::test]
+async fn test_settings_probe_follows_the_first_forwarded_query_of_its_block() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = block_open(&mut ctx, "BEGIN").await?;
+
+    let before = ctx.metrics().await?;
+    block_setting_reset(&mut wire).await?;
+    wire.query("SELECT 1").await?;
+    wire.query("SHOW bytea_output").await?;
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(delta.conn_settings_probes, 1);
+    assert_block_read_served(&mut ctx, &mut wire).await?;
+    wire.query("COMMIT").await?;
+    Ok(())
+}
+
+/// (PGC-686) A block that has already run a query is probed at once, as
+/// before: its next read is served.
+#[tokio::test]
+async fn test_settings_probe_is_sent_at_once_in_a_block_that_has_run_a_query() -> Result<(), Error>
+{
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = block_open(&mut ctx, "BEGIN").await?;
+    wire.query("SELECT 1").await?;
+
+    let before = ctx.metrics().await?;
+    block_setting_reset(&mut wire).await?;
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(delta.conn_settings_probes, 1);
+    assert_block_read_served(&mut ctx, &mut wire).await?;
+    wire.query("COMMIT").await?;
+    Ok(())
+}
+
+/// (PGC-686) A transaction that follows another without the connection
+/// going idle starts with no snapshot, whether the proxy can read the
+/// statement that began it (`AND CHAIN`) or not (a multi-statement Query).
+#[tokio::test]
+async fn test_block_that_follows_another_starts_with_no_snapshot() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    for boundary in ["COMMIT AND CHAIN", "COMMIT; BEGIN"] {
+        let mut wire = block_open(&mut ctx, "BEGIN").await?;
+        wire.query("SELECT 1").await?;
+        let next = wire.query(boundary).await?;
+        assert_eq!(next.ready_status(), b'T', "{boundary}");
+        block_setting_reset(&mut wire).await?;
+        let set = wire
+            .query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .await?;
+        assert_eq!(set.error_sqlstate(), None, "{boundary}");
+        wire.query("COMMIT").await?;
+    }
+    Ok(())
+}
+
+/// (PGC-686) The list the proxy holds the probe on, against origin itself:
+/// a statement whose completion tag is read as proof of a snapshot does take
+/// one (origin refuses `SET TRANSACTION` after it), and the statements a
+/// client may run ahead of `SET TRANSACTION` complete under other tags.
+#[tokio::test]
+async fn test_completion_tags_read_as_a_snapshot_match_origin() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    ctx.query(TABLE_SQL, &[]).await?;
+    let origin_port = ctx.dbs.origin.db_port();
+    let cases = [
+        ("SELECT 1", "SELECT", true),
+        ("VALUES (1)", "SELECT", true),
+        ("CREATE TABLE txn_copy AS SELECT 1 AS a", "SELECT", true),
+        ("INSERT INTO txn_items VALUES (9, 90)", "INSERT", true),
+        ("UPDATE txn_items SET v = v", "UPDATE", true),
+        ("DELETE FROM txn_items WHERE id = 99", "DELETE", true),
+        (
+            "MERGE INTO txn_items t USING (SELECT 1 AS id) s ON t.id = s.id \
+             WHEN MATCHED THEN DO NOTHING",
+            "MERGE",
+            true,
+        ),
+        ("COPY txn_items TO STDOUT", "COPY", true),
+        ("SET bytea_output = 'hex'", "SET", false),
+        ("SET LOCAL bytea_output = 'hex'", "SET", false),
+        ("RESET bytea_output", "RESET", false),
+        ("SHOW bytea_output", "SHOW", false),
+        ("LOCK TABLE txn_items", "LOCK", false),
+    ];
+    for (sql, verb, takes_snapshot) in cases {
+        let mut origin = WireClient::connect(origin_port).await?;
+        origin.query("BEGIN").await?;
+        let ran = origin.query(sql).await?;
+        let tags = ran.command_tags();
+        assert_eq!(
+            tags.first().and_then(|tag| tag.split(' ').next()),
+            Some(verb),
+            "{sql}"
+        );
+        let set = origin
+            .query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            .await?;
+        let refused = set.error_sqlstate().as_deref() == Some("25001");
+        assert_eq!(refused, takes_snapshot, "{sql}");
+    }
+    Ok(())
+}

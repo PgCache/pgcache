@@ -238,6 +238,9 @@ impl ConnectionState {
         if msg.message_type == PgBackendMessageType::ParameterDescription {
             self.parameter_description_received(&msg.data);
         }
+        if msg.message_type == PgBackendMessageType::CommandComplete {
+            self.block_snapshot.command_complete_apply(&msg.data);
+        }
         let routed = self
             .exchanges
             .reply_route(origin_message_kind(msg.message_type));

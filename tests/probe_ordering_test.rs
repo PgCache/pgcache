@@ -295,6 +295,8 @@ async fn test_settings_probe_inside_a_block_leaves_the_clients_unnamed_statement
     ctx.query(TABLE_SQL, &[]).await?;
     let mut client = WireClient::connect(ctx.cache_port).await?;
     assert_eq!(client.query("BEGIN").await?.ready_status(), b'T');
+    // A block that has run no query is not probed (PGC-686).
+    named_run(&mut client, "SELECT 1").await?;
 
     let parsed = client
         .messages_send(&[

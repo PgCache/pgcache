@@ -14,6 +14,7 @@ use crate::{
     proxy::exchange::ExchangeQueue,
 };
 
+mod block_snapshot;
 mod cache_batch;
 mod describe_cache;
 mod describe_synth;
@@ -32,6 +33,7 @@ mod write_log;
 
 use super::origin_stream::{OriginReadHalf, OriginWriteHalf, origin_connect};
 use crate::proxy::session_settings::{IsolationState, SessionSettings};
+use block_snapshot::BlockSnapshot;
 use cache_batch::CacheSlot;
 use describe_cache::{DESCRIBE_CACHE_CAPACITY, DescribeCacheEntry, DescribeKey};
 use extended_buffer::{ExtendedPending, ReplyEffect};
@@ -70,6 +72,11 @@ pub(super) struct ConnectionState {
     /// answers the statement which opened it; tightened by `SET
     /// TRANSACTION`. Meaningless outside a block.
     block_isolation: IsolationState,
+
+    /// Whether the client has run a query in the open transaction, which
+    /// takes its snapshot. An injected `SELECT` waits for one rather than
+    /// take the snapshot itself.
+    block_snapshot: BlockSnapshot,
 
     /// A cache serve was abandoned mid-response inside a block: the connection
     /// closes once the serve returns so origin rolls the block back.

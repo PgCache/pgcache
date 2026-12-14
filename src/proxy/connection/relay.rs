@@ -21,6 +21,7 @@ use tokio_util::{
 };
 use tracing::{debug, error, instrument, trace, warn};
 
+use super::block_snapshot::BlockSnapshot;
 use super::cache_batch::{CacheSlot, ExtendedServing, ServingSlot};
 use super::session::Session;
 use super::unit::UnitEnd;
@@ -199,7 +200,7 @@ async fn handle_connection(
                 // A probe in flight resolves what the read is keyed under or
                 // the level of the block it runs in, so the slot waits for its
                 // reply.
-                let dispatched = if state.read_probe_pending() {
+                let dispatched = if state.read_probe_pending() || state.held_probe_release() {
                     None
                 } else {
                     state.egress.cache_dispatch()
@@ -637,6 +638,7 @@ impl ConnectionState {
             cacheability_cache: CacheabilityCache::new(cacheability_store),
             transaction_status: TransactionStatus::Idle,
             block_isolation: IsolationState::Unknown,
+            block_snapshot: BlockSnapshot::default(),
             close_requested: false,
             proxy_mode: ProxyMode::Read,
             proxy_status: ProxyStatus::Normal,
@@ -921,6 +923,7 @@ impl ConnectionState {
         // A Sync outside a block, or the end of a block, drops every portal.
         if !self.in_transaction() {
             self.session.portals_clear();
+            self.block_snapshot.clear();
         }
 
         self.isolation_block_transition(previous_status);
