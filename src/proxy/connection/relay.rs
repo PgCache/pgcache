@@ -638,7 +638,6 @@ impl ConnectionState {
             transaction_status: TransactionStatus::Idle,
             block_isolation: IsolationState::Unknown,
             pending_block_isolation: None,
-            begins_forwarded: 0,
             close_requested: false,
             proxy_mode: ProxyMode::Read,
             proxy_status: ProxyStatus::Normal,

@@ -76,10 +76,6 @@ pub(super) struct ConnectionState {
     /// by the block's ReadyForQuery.
     pending_block_isolation: Option<IsolationLevel>,
 
-    /// Forwarded `BEGIN`s whose idle→in-block ReadyForQuery has not arrived:
-    /// a following pipelined statement already belongs to that block.
-    begins_forwarded: u32,
-
     /// A cache serve was abandoned mid-response inside a block: the connection
     /// closes once the serve returns so origin rolls the block back.
     close_requested: bool,

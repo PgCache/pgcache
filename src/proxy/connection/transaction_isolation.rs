@@ -26,8 +26,9 @@
 //!
 //! Effects are applied when a statement is forwarded, which can run ahead of
 //! the ReadyForQuery that reports the block it lands in (pipelining). Block
-//! membership is therefore tracked by counting forwarded `BEGIN`s not yet
-//! acknowledged by an idle→in-block edge, not by the lagging status alone.
+//! membership is therefore the status or a forwarded `BEGIN` whose
+//! ReadyForQuery has not arrived (the exchange queue's), not the lagging
+//! status alone.
 //!
 //! Not observable, and documented as limitations: a `postgresql.conf` reload
 //! that changes the default under a live session, and a `SET` executed from
@@ -54,9 +55,9 @@ pub(super) enum TransactionForwardReason {
 
 impl ConnectionState {
     /// Whether the statement being forwarded lands inside a block: the status
-    /// says so, or a forwarded `BEGIN` has not been acknowledged yet.
+    /// says so, or a forwarded `BEGIN` has not been answered yet.
     pub(super) fn forwarding_into_block(&self) -> bool {
-        self.in_transaction() || self.begins_forwarded > 0
+        self.in_transaction() || self.exchanges.begin_pending()
     }
 
     /// Fold a forwarded statement's isolation effect into the tracked state.
@@ -81,7 +82,7 @@ impl ConnectionState {
             IsolationEffect::SessionDefault(_) => {}
         }
         if begins {
-            self.begins_forwarded = self.begins_forwarded.saturating_add(1);
+            self.exchanges.begin_mark();
         }
     }
 
@@ -164,7 +165,6 @@ impl ConnectionState {
             Some(level) => IsolationState::Known(level),
             None => self.session_settings.isolation(),
         };
-        self.begins_forwarded = self.begins_forwarded.saturating_sub(1);
     }
 
     /// The block ended: its level is gone, and so are the block-scoped

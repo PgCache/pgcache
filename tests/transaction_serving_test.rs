@@ -7,8 +7,9 @@
 use std::io::Error;
 
 use crate::util::{
-    TestContext, WireClient, assert_cache_hit, assert_cache_miss, assert_row_at, metrics_delta,
-    query_message_build,
+    TestContext, WireClient, assert_cache_hit, assert_cache_miss, assert_row_at,
+    bind_message_build, execute_message_build, metrics_delta, parse_message_build,
+    query_message_build, sync_message_build,
 };
 
 mod util;
@@ -643,5 +644,112 @@ async fn test_set_transaction_after_the_block_level_probe_succeeds_and_tightens(
     assert_eq!(delta.queries_cache_hit, 0);
     assert_eq!(delta.txn_forward_isolation_strict, 1);
     assert_eq!(wire.query("COMMIT").await?.ready_status(), b'I');
+    Ok(())
+}
+
+// --- A BEGIN is settled by the reply to its own request (PGC-688) ---
+
+/// A Parse, Bind and Execute of `sql` on the unnamed statement and portal.
+fn statement_run_frames(sql: &str) -> Result<Vec<Vec<u8>>, Error> {
+    Ok(vec![
+        parse_message_build("", sql, &[])?,
+        bind_message_build("", &[], &[], &[])?,
+        execute_message_build()?,
+    ])
+}
+
+/// How many commit-LSN probes follow one write on `wire` once it is idle:
+/// one, unless the proxy believes a block is opening.
+async fn write_probe_count(ctx: &mut TestContext, wire: &mut WireClient) -> Result<u64, Error> {
+    let before = ctx.metrics().await?;
+    let write = wire
+        .query("UPDATE txn_items SET v = v WHERE id = 3")
+        .await?;
+    assert_eq!(write.ready_status(), b'I');
+    // The probe goes out at the write's ReadyForQuery; a second request's
+    // reply is behind the probe's on the wire.
+    wire.query("SELECT 1").await?;
+    Ok(metrics_delta(&before, &ctx.metrics().await?).raw_probes)
+}
+
+/// A `BEGIN` that opens no block (origin warns: one is open already) is
+/// settled by its own ReadyForQuery, so writes after the block ends are
+/// still stamped.
+#[tokio::test]
+async fn test_begin_inside_a_block_does_not_leave_a_block_expected() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("BEGIN").await?;
+    assert_eq!(wire.query("BEGIN").await?.ready_status(), b'T');
+    wire.query("COMMIT").await?;
+    assert_eq!(write_probe_count(&mut ctx, &mut wire).await?, 1);
+    Ok(())
+}
+
+/// The same for a `BEGIN` origin refuses in a failed block.
+#[tokio::test]
+async fn test_begin_refused_in_a_failed_block_does_not_leave_a_block_expected() -> Result<(), Error>
+{
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("BEGIN").await?;
+    wire.query("SELECT 1/0").await?;
+    assert_eq!(wire.query("BEGIN").await?.ready_status(), b'E');
+    wire.query("ROLLBACK").await?;
+    assert_eq!(write_probe_count(&mut ctx, &mut wire).await?, 1);
+    Ok(())
+}
+
+/// The same for a block opened and closed inside one Sync-ended group: its
+/// ReadyForQuery reports idle before and after.
+#[tokio::test]
+async fn test_block_begun_and_ended_in_one_group_does_not_leave_a_block_expected()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    let mut frames = statement_run_frames("BEGIN")?;
+    frames.extend(statement_run_frames("SELECT 1")?);
+    frames.extend(statement_run_frames("COMMIT")?);
+    frames.push(sync_message_build()?);
+    assert_eq!(wire.messages_send(&frames).await?.ready_status(), b'I');
+    assert_eq!(write_probe_count(&mut ctx, &mut wire).await?, 1);
+    Ok(())
+}
+
+/// The same for `COMMIT AND CHAIN`, which opens the next block from inside
+/// one.
+#[tokio::test]
+async fn test_commit_and_chain_does_not_leave_a_block_expected() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query("BEGIN").await?;
+    assert_eq!(wire.query("COMMIT AND CHAIN").await?.ready_status(), b'T');
+    wire.query("COMMIT").await?;
+    assert_eq!(write_probe_count(&mut ctx, &mut wire).await?, 1);
+    Ok(())
+}
+
+/// The same for a `BEGIN` origin skips behind a frame of its group that
+/// failed.
+#[tokio::test]
+async fn test_begin_skipped_behind_a_failed_frame_does_not_leave_a_block_expected()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
+    seed_and_register(&mut ctx, READ_ONE).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    let mut frames = vec![
+        bind_message_build("missing", &[], &[], &[])?,
+        execute_message_build()?,
+    ];
+    frames.extend(statement_run_frames("BEGIN")?);
+    frames.push(sync_message_build()?);
+    let reply = wire.messages_send(&frames).await?;
+    assert_eq!(reply.tags(), ['E', 'Z']);
+    assert_eq!(reply.ready_status(), b'I');
+    assert_eq!(write_probe_count(&mut ctx, &mut wire).await?, 1);
     Ok(())
 }

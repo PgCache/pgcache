@@ -222,10 +222,14 @@ enum Exchange<S, F> {
         end: FramesEnd,
         slot: S,
         after_copy_end: bool,
+        /// How many block-opening statements were written up to its end.
+        begins: u64,
     },
     Stream {
         slot: S,
         after_copy_end: bool,
+        /// How many block-opening statements were written up to its end.
+        begins: u64,
     },
     Probe {
         kind: ProbeKind,
@@ -261,6 +265,10 @@ pub(super) struct ExchangeQueue<S, F> {
     copy_end_last: bool,
     /// Effects of frames origin skipped, until [`Self::skipped_take`].
     skipped: Skipped<F>,
+    /// Block-opening statements written so far.
+    begins_marked: u64,
+    /// How many of them a `ReadyForQuery` has answered.
+    begins_answered: u64,
 }
 
 impl<S: Copy, F> ExchangeQueue<S, F> {
@@ -272,6 +280,8 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
             copy_in: false,
             copy_end_last: false,
             skipped: SmallVec::new(),
+            begins_marked: 0,
+            begins_answered: 0,
         }
     }
 
@@ -325,6 +335,19 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
         self.exchanges.is_empty()
     }
 
+    /// Whether a block-opening statement awaits the `ReadyForQuery` that
+    /// answers it: until then the status the proxy knows predates it.
+    pub(super) fn begin_pending(&self) -> bool {
+        self.begins_marked > self.begins_answered
+    }
+
+    /// A statement that opens a transaction block is about to be written.
+    /// The `ReadyForQuery` of the request it is part of answers it, whether
+    /// or not a block is open by then.
+    pub(super) fn begin_mark(&mut self) {
+        self.begins_marked += 1;
+    }
+
     // --- Writes ------------------------------------------------------------
 
     /// Extended-protocol frames were written to origin. Returns `false` when
@@ -354,6 +377,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     end,
                     slot,
                     after_copy_end,
+                    begins: self.begins_marked,
                 });
             }
             FramesEnd::Sync | FramesEnd::ProxySync => {
@@ -373,6 +397,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     end,
                     slot,
                     after_copy_end,
+                    begins: self.begins_marked,
                 });
             }
         }
@@ -392,6 +417,7 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
         self.exchanges.push_back(Exchange::Stream {
             slot,
             after_copy_end,
+            begins: self.begins_marked,
         });
         true
     }
@@ -672,21 +698,26 @@ impl<S: Copy, F> ExchangeQueue<S, F> {
                     answered,
                     end,
                     slot,
+                    begins,
                     ..
                 }) => {
                     // Whatever is still unanswered here, origin skipped.
                     effects_skip(&mut self.skipped, expected, *answered);
-                    let (slot, end) = (*slot, *end);
+                    let (slot, end, begins) = (*slot, *end, *begins);
                     self.exchanges.pop_front();
                     finished.push(slot);
+                    if end != FramesEnd::Open {
+                        self.begins_answered = begins;
+                    }
                     match end {
                         FramesEnd::Sync => break Destination::Client(slot),
                         FramesEnd::ProxySync => break Destination::Proxy,
                         FramesEnd::Open => {}
                     }
                 }
-                Some(Exchange::Stream { slot, .. }) => {
+                Some(Exchange::Stream { slot, begins, .. }) => {
                     let slot = *slot;
+                    self.begins_answered = *begins;
                     self.exchanges.pop_front();
                     finished.push(slot);
                     break Destination::Client(slot);
@@ -1390,5 +1421,72 @@ mod tests {
             2
         ));
         assert!(!q.reply_route(OriginMessage::Error).group_failed);
+    }
+
+    #[test]
+    fn test_begin_is_pending_until_the_ready_for_query_of_its_request() {
+        let mut q = TestQueue::new();
+        assert!(!q.begin_pending());
+        q.begin_mark();
+        assert!(q.stream_push(1));
+        assert!(q.begin_pending());
+        q.reply_route(OriginMessage::ExecuteEnd);
+        assert!(q.begin_pending());
+        q.reply_route(OriginMessage::ReadyForQuery);
+        assert!(!q.begin_pending());
+    }
+
+    #[test]
+    fn test_begin_behind_another_request_outlasts_its_ready_for_query() {
+        let mut q = TestQueue::new();
+        assert!(q.stream_push(1));
+        q.begin_mark();
+        assert!(q.frames_push(
+            smallvec![expected(Reply::ExecuteResult)],
+            FramesEnd::Sync,
+            2
+        ));
+        q.reply_route(OriginMessage::ReadyForQuery);
+        assert!(q.begin_pending());
+        q.reply_route(OriginMessage::ExecuteEnd);
+        q.reply_route(OriginMessage::ReadyForQuery);
+        assert!(!q.begin_pending());
+    }
+
+    /// An open run is finished by its last reply, before origin reports the
+    /// block it opened.
+    #[test]
+    fn test_begin_in_an_open_run_is_pending_until_the_groups_sync_is_answered() {
+        let mut q = TestQueue::new();
+        q.begin_mark();
+        assert!(q.frames_push(
+            smallvec![expected(Reply::ExecuteResult)],
+            FramesEnd::Open,
+            1
+        ));
+        q.reply_route(OriginMessage::ExecuteEnd);
+        assert!(q.is_empty());
+        assert!(q.begin_pending());
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 2));
+        assert!(q.begin_pending());
+        q.reply_route(OriginMessage::ReadyForQuery);
+        assert!(!q.begin_pending());
+    }
+
+    #[test]
+    fn test_begin_a_skipping_origin_discards_is_answered_by_the_sync() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(smallvec![expected(Reply::BindComplete)], FramesEnd::Open, 1));
+        q.reply_route(OriginMessage::Error);
+        q.begin_mark();
+        assert!(!q.frames_push(
+            smallvec![expected(Reply::ExecuteResult)],
+            FramesEnd::Open,
+            2
+        ));
+        assert!(q.begin_pending());
+        assert!(q.frames_push(smallvec![], FramesEnd::Sync, 3));
+        q.reply_route(OriginMessage::ReadyForQuery);
+        assert!(!q.begin_pending());
     }
 }
