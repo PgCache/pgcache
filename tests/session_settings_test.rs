@@ -5,8 +5,9 @@
 use std::io::Error;
 
 use crate::util::{
-    TestContext, WireClient, assert_cache_hit, assert_cache_miss, assert_row_at, extract_row,
-    metrics_delta,
+    TestContext, WireClient, assert_cache_hit, assert_cache_miss, assert_row_at,
+    bind_message_build, execute_message_build, extract_row, metrics_delta, parse_message_build,
+    sync_message_build,
 };
 
 mod util;
@@ -526,5 +527,185 @@ async fn test_non_utf8_client_encoding_forwards_until_reset() -> Result<(), Erro
     let _ = ctx.simple_query(READ_ONE).await?;
     let delta = metrics_delta(&before, &ctx.metrics().await?);
     assert_eq!(delta.queries_cache_hit, 1, "served again once reset");
+    Ok(())
+}
+
+const SET_LOCAL_ESCAPE: &str = "SET LOCAL bytea_output = 'escape'";
+
+/// A new connection to the proxy inside a block that has set
+/// `bytea_output` to `escape` with `set` and read [`READ_BYTES`] under it.
+async fn escape_block_open(ctx: &TestContext, set: &str) -> Result<WireClient, Error> {
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query(READ_BYTES).await?;
+    wire.query("BEGIN").await?;
+    wire.query(set).await?;
+    block_bytes_assert(&mut wire, "escape").await?;
+    Ok(wire)
+}
+
+/// Inside the open block, [`READ_BYTES`] renders as origin's `bytea_output`
+/// says, and that is `setting`.
+async fn block_bytes_assert(wire: &mut WireClient, setting: &str) -> Result<(), Error> {
+    let read = wire.query(READ_BYTES).await?;
+    bytes_rendered_assert(wire, read.first_value(), setting).await
+}
+
+async fn bytes_rendered_assert(
+    wire: &mut WireClient,
+    value: Option<String>,
+    setting: &str,
+) -> Result<(), Error> {
+    let expected = if setting == "escape" {
+        BYTES_ESCAPE
+    } else {
+        BYTES_HEX
+    };
+    assert_eq!(value.as_deref(), Some(expected), "rendered as {setting}");
+    let shown = wire.query("SHOW bytea_output").await?;
+    assert_eq!(shown.ready_status(), b'T');
+    assert_eq!(shown.first_value().as_deref(), Some(setting));
+    Ok(())
+}
+
+/// One statement on the unnamed statement and portal, with no Sync.
+fn statement_run_frames(sql: &str) -> Result<Vec<Vec<u8>>, Error> {
+    Ok(vec![
+        parse_message_build("", sql, &[])?,
+        bind_message_build("", &[], &[], &[])?,
+        execute_message_build()?,
+    ])
+}
+
+/// One extended-protocol request running `statements` in order.
+fn group_frames(statements: &[&str]) -> Result<Vec<Vec<u8>>, Error> {
+    let mut frames = Vec::new();
+    for sql in statements {
+        frames.extend(statement_run_frames(sql)?);
+    }
+    frames.push(sync_message_build()?);
+    Ok(frames)
+}
+
+/// (PGC-691) `AND CHAIN` ends the block and begins the next with no idle
+/// ReadyForQuery between them: a `SET LOCAL` of the first is not in force
+/// in the second, and a session-scoped `SET` is only if it was committed.
+#[tokio::test]
+async fn test_block_settings_do_not_outlast_a_chained_block_boundary() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    bytes_items_register(&mut ctx).await?;
+    for (set, chain, setting) in [
+        (SET_LOCAL_ESCAPE, "COMMIT AND CHAIN", "hex"),
+        (SET_LOCAL_ESCAPE, "ROLLBACK AND CHAIN", "hex"),
+        ("SET bytea_output = 'escape'", "ROLLBACK AND CHAIN", "hex"),
+        ("SET bytea_output = 'escape'", "COMMIT AND CHAIN", "escape"),
+    ] {
+        let mut wire = escape_block_open(&ctx, set).await?;
+        assert_eq!(wire.query(chain).await?.ready_status(), b'T');
+        block_bytes_assert(&mut wire, setting).await?;
+        // The chained block's own values are tracked as any block's.
+        wire.query(SET_LOCAL_ESCAPE).await?;
+        block_bytes_assert(&mut wire, "escape").await?;
+        wire.query("ROLLBACK").await?;
+    }
+    Ok(())
+}
+
+/// (PGC-691) A block ended and another begun in one request leave the
+/// connection in a block throughout: the first block's `SET LOCAL` is gone.
+#[tokio::test]
+async fn test_block_settings_do_not_outlast_a_block_ended_and_begun_in_one_request()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    bytes_items_register(&mut ctx).await?;
+    let mut wire = escape_block_open(&ctx, SET_LOCAL_ESCAPE).await?;
+
+    let boundary = wire
+        .messages_send(&group_frames(&["COMMIT", "BEGIN"])?)
+        .await?;
+    assert_eq!(boundary.ready_status(), b'T');
+    block_bytes_assert(&mut wire, "hex").await?;
+    wire.query("ROLLBACK").await?;
+    Ok(())
+}
+
+/// (PGC-691) A `BEGIN` inside a block is refused with a warning and the
+/// block goes on: its `SET LOCAL` is still in force.
+#[tokio::test]
+async fn test_block_settings_outlast_a_begin_inside_the_block() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    bytes_items_register(&mut ctx).await?;
+    let mut wire = escape_block_open(&ctx, SET_LOCAL_ESCAPE).await?;
+
+    assert_eq!(wire.query("BEGIN").await?.ready_status(), b'T');
+    block_bytes_assert(&mut wire, "escape").await?;
+    wire.query("ROLLBACK").await?;
+    Ok(())
+}
+
+/// (PGC-691) A `SET LOCAL` written behind the statement that begins its
+/// block, before the block ahead of it is reported ended, is the new
+/// block's: the end of the old one does not drop it.
+#[tokio::test]
+async fn test_set_local_pipelined_into_the_next_block_is_kept() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    bytes_items_register(&mut ctx).await?;
+    for boundary in [&["COMMIT", "BEGIN"][..], &["COMMIT AND CHAIN"][..]] {
+        let mut wire = WireClient::connect(ctx.cache_port).await?;
+        wire.query(READ_BYTES).await?;
+        wire.query("BEGIN").await?;
+        for sql in boundary.iter().chain(&[SET_LOCAL_ESCAPE, READ_BYTES]) {
+            wire.query_send(sql).await?;
+        }
+        for _ in 0..=boundary.len() {
+            wire.response_read().await?;
+        }
+        let read = wire.response_read().await?;
+        bytes_rendered_assert(&mut wire, read.first_value(), "escape").await?;
+        wire.query("ROLLBACK").await?;
+    }
+    Ok(())
+}
+
+/// (PGC-691) An `AND CHAIN` origin skipped behind a failed statement ended
+/// nothing: once the client rolls back to a savepoint, the block's
+/// `SET LOCAL` is in force again.
+#[tokio::test]
+async fn test_block_settings_outlast_a_chain_origin_skipped() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    bytes_items_register(&mut ctx).await?;
+    let mut wire = escape_block_open(&ctx, SET_LOCAL_ESCAPE).await?;
+    wire.query("SAVEPOINT held").await?;
+
+    let failed = wire
+        .messages_send(&group_frames(&["SELECT 1/0", "COMMIT AND CHAIN"])?)
+        .await?;
+    assert_eq!(failed.ready_status(), b'E');
+    assert_eq!(
+        wire.query("ROLLBACK TO SAVEPOINT held")
+            .await?
+            .ready_status(),
+        b'T'
+    );
+    block_bytes_assert(&mut wire, "escape").await?;
+    wire.query("ROLLBACK").await?;
+    Ok(())
+}
+
+/// (PGC-691) A block begun, set and ended in one request never shows the
+/// connection in a block: its `SET LOCAL` does not reach the next block.
+#[tokio::test]
+async fn test_block_settings_of_a_block_within_one_request_are_dropped() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    bytes_items_register(&mut ctx).await?;
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    wire.query(READ_BYTES).await?;
+
+    let whole = wire
+        .messages_send(&group_frames(&["BEGIN", SET_LOCAL_ESCAPE, "COMMIT"])?)
+        .await?;
+    assert_eq!(whole.ready_status(), b'I');
+    wire.query("BEGIN").await?;
+    block_bytes_assert(&mut wire, "hex").await?;
+    wire.query("ROLLBACK").await?;
     Ok(())
 }

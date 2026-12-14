@@ -357,6 +357,11 @@ impl<S: Copy, F, B> ExchangeQueue<S, F, B> {
         self.begins_marked += 1;
     }
 
+    /// The first block-opening statement written that is still unanswered.
+    pub(super) fn begin_first(&self) -> Option<&B> {
+        self.begins.front()
+    }
+
     /// The last block-opening statement written, while it is unanswered: a
     /// statement written now lands behind it.
     pub(super) fn begin_last_mut(&mut self) -> Option<&mut B> {

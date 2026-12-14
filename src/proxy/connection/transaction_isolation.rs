@@ -38,7 +38,7 @@
 use super::ConnectionState;
 use crate::pg::protocol::backend::TransactionStatus;
 use crate::proxy::exchange::{ProbeKind, ProbeRow};
-use crate::proxy::session_settings::{IsolationState, SessionSettings};
+use crate::proxy::session_settings::IsolationState;
 use crate::query::guc::Guc;
 use crate::query::write::{IsolationEffect, IsolationLevel, StatementEffects, TransactionBoundary};
 
@@ -52,6 +52,9 @@ pub(super) struct BlockOpening {
     /// A level stricter than READ COMMITTED declared for the block: by the
     /// statement's own clause, or by a `SET TRANSACTION` forwarded behind it.
     level: Option<IsolationLevel>,
+    /// The settings mutation the statement was forwarded behind: a block
+    /// value marked later was set in the block this opens, or a later one.
+    settings_seq: u64,
 }
 
 /// Why an in-transaction cacheable read was forwarded instead of served.
@@ -106,7 +109,11 @@ impl ConnectionState {
             IsolationEffect::SessionDefault(_) => None,
         };
         match (chained, declared) {
-            (Some(chained), level) => self.exchanges.begin_mark(BlockOpening { chained, level }),
+            (Some(chained), level) => self.exchanges.begin_mark(BlockOpening {
+                chained,
+                level,
+                settings_seq: self.session_settings.probe_seq(),
+            }),
             (None, Some(level)) => self.transaction_level_tighten(level),
             (None, None) => {}
         }
@@ -142,16 +149,41 @@ impl ConnectionState {
 
     /// Track block boundaries from a ReadyForQuery's status and the
     /// block-opening statements it answers. A block open afterwards has its
-    /// level settled from them; in-block→idle drops it and, if the session
-    /// default was touched inside the block, re-probes it — a `SET` inside a
+    /// level settled from them and the settings of the blocks before it
+    /// dropped; idle drops every block that was open and, if the session
+    /// default was touched inside one, re-probes it — a `SET` inside a
     /// rolled-back block reverts, and `SET LOCAL` reverts regardless.
     pub(super) fn isolation_block_transition(&mut self, previous: TransactionStatus) {
         let openings = self.exchanges.begins_answered_take();
         let was_in_block = previous != TransactionStatus::Idle;
-        match (was_in_block, self.in_transaction()) {
-            (was_in_block, true) => self.block_level_settle(&openings, !was_in_block),
-            (true, false) => self.block_exit(),
-            (false, false) => {}
+        match self.transaction_status {
+            TransactionStatus::Idle if was_in_block || !openings.is_empty() => self.block_exit(),
+            TransactionStatus::Idle => {}
+            TransactionStatus::InTransaction => {
+                self.block_settings_settle(&openings, !was_in_block);
+                self.block_level_settle(&openings, !was_in_block);
+            }
+            // A failed block serves nothing, and what its settings are is
+            // decided by how the client leaves the failure.
+            TransactionStatus::Failed => self.block_level_settle(&openings, !was_in_block),
+        }
+    }
+
+    /// Settle whose block-scoped settings are in force once a ReadyForQuery
+    /// that answers `openings` leaves a healthy block open. Values marked
+    /// ahead of the last opening were set in a block that ended, when the
+    /// opening began one for certain: the connection was idle (`entered`),
+    /// or the statement was an `AND CHAIN`. A plain `BEGIN` answered inside
+    /// a block was either refused, the block going on, or follows a `COMMIT`
+    /// of the same request: those values are read again.
+    fn block_settings_settle(&mut self, openings: &[BlockOpening], entered: bool) {
+        let Some(through) = openings.last().map(|opening| opening.settings_seq) else {
+            return;
+        };
+        if entered || openings.iter().all(|opening| opening.chained) {
+            self.session_settings_update(|settings| settings.block_values_drop(Some(through)));
+        } else {
+            self.session_settings_update(|settings| settings.block_values_unknown_mark(through));
         }
     }
 
@@ -199,11 +231,17 @@ impl ConnectionState {
         };
     }
 
-    /// The block ended: its level is gone, and so are the block-scoped
-    /// settings; a session default changed inside the block was marked
-    /// unknown when its `SET` was forwarded, so the next probe re-reads it.
+    /// Every open block ended: the level is gone, and so are the
+    /// block-scoped settings, except those forwarded behind a block-opening
+    /// statement still unanswered, which are the next block's. A session
+    /// default changed inside a block was marked unknown when its `SET` was
+    /// forwarded, so the next probe re-reads it.
     fn block_exit(&mut self) {
         self.block_isolation = IsolationState::Unknown;
-        self.session_settings_update(SessionSettings::block_exit);
+        let through = self
+            .exchanges
+            .begin_first()
+            .map(|opening| opening.settings_seq);
+        self.session_settings_update(|settings| settings.block_values_drop(through));
     }
 }

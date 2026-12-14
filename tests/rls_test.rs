@@ -14,8 +14,9 @@ use std::time::Duration;
 use tokio_postgres::{Client, SimpleQueryMessage, error::SqlState};
 
 use crate::util::{
-    MetricsSnapshot, TestContext, assert_cache_hit, assert_cache_miss, connect_cache_db,
-    metrics_delta, query_warm, result_rows,
+    MetricsSnapshot, TestContext, WireClient, assert_cache_hit, assert_cache_miss,
+    bind_message_build, connect_cache_db, execute_message_build, metrics_delta,
+    parse_message_build, query_warm, result_rows, sync_message_build,
 };
 
 mod util;
@@ -511,6 +512,105 @@ async fn test_set_local_tenant_in_a_block_is_served_for_the_block() -> Result<()
         "the session's tenant again"
     );
     assert_cache_hit(&mut ctx, m).await?;
+    Ok(())
+}
+
+/// (PGC-691) `COMMIT AND CHAIN` ends the block whose `SET LOCAL` named a
+/// tenant: the chained block reads the session's tenant again.
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn test_set_local_tenant_does_not_outlast_commit_and_chain() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[("PGCACHE_FAULT_READ_YOUR_WRITES_OFF", "0")]).await?;
+    tenant_docs_create(&mut ctx).await?;
+    let (user, origin) = sessions_as(&ctx, "tenant_user", Some("1")).await?;
+    register(&mut ctx, &user, TENANT_READ).await?;
+
+    for sql in ["BEGIN", "SET LOCAL app.tenant_id = '2'"] {
+        user.simple_query(sql).await.map_err(Error::other)?;
+        origin.simple_query(sql).await.map_err(Error::other)?;
+    }
+    let served = register(&mut ctx, &user, TENANT_READ).await?;
+    assert_eq!(served, vec![row("2", "b")], "the block's tenant");
+
+    for client in [&user, &origin] {
+        client
+            .simple_query("COMMIT AND CHAIN")
+            .await
+            .map_err(Error::other)?;
+    }
+    let chained = rows(&user, TENANT_READ).await?;
+    assert_eq!(chained, vec![row("1", "a"), row("3", "c")]);
+    assert_eq!(chained, rows(&origin, TENANT_READ).await?);
+    for client in [&user, &origin] {
+        client.simple_query("COMMIT").await.map_err(Error::other)?;
+    }
+    Ok(())
+}
+
+/// The ids [`TENANT_READ`] returns on `wire` once the cache serves it.
+#[cfg(feature = "fault-injection")]
+async fn tenant_ids_served(
+    ctx: &mut TestContext,
+    wire: &mut WireClient,
+) -> Result<Vec<Option<String>>, Error> {
+    for _ in 0..40 {
+        let before = ctx.metrics().await?;
+        let read = wire.query(TENANT_READ).await?;
+        let after = ctx.metrics_after_outcomes(&before, 1).await?;
+        if metrics_delta(&before, &after).queries_cache_hit == 1 {
+            return Ok(read.first_column_values());
+        }
+        ctx.cache_settle().await?;
+    }
+    Err(Error::other("the tenant read never reached a cache hit"))
+}
+
+/// (PGC-691) A block begun, given a tenant by `SET LOCAL` and ended inside
+/// one request never shows the connection in a block. Its tenant, a literal
+/// the proxy reads without a probe, does not reach the next block.
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn test_set_local_tenant_of_a_block_within_one_request_does_not_reach_the_next()
+-> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&[("PGCACHE_FAULT_READ_YOUR_WRITES_OFF", "0")]).await?;
+    tenant_docs_create(&mut ctx).await?;
+    let ids = |ids: &[&str]| -> Vec<Option<String>> {
+        ids.iter().map(|id| Some((*id).to_owned())).collect()
+    };
+    let set_local = "SET LOCAL app.tenant_id = '2'";
+
+    let mut wire = WireClient::connect(ctx.cache_port).await?;
+    for sql in ["SET ROLE tenant_user", "SET app.tenant_id = '1'"] {
+        wire.query(sql).await?;
+    }
+    assert_eq!(
+        tenant_ids_served(&mut ctx, &mut wire).await?,
+        ids(&["1", "3"])
+    );
+    // Tenant 2's entry exists, so a read keyed on it is a hit.
+    for sql in ["BEGIN", set_local] {
+        wire.query(sql).await?;
+    }
+    assert_eq!(tenant_ids_served(&mut ctx, &mut wire).await?, ids(&["2"]));
+    wire.query("COMMIT").await?;
+
+    let mut group = Vec::new();
+    for sql in ["BEGIN", set_local, "COMMIT"] {
+        group.push(parse_message_build("", sql, &[])?);
+        group.push(bind_message_build("", &[], &[], &[])?);
+        group.push(execute_message_build()?);
+    }
+    group.push(sync_message_build()?);
+    assert_eq!(wire.messages_send(&group).await?.ready_status(), b'I');
+
+    assert_eq!(wire.query("BEGIN").await?.ready_status(), b'T');
+    assert_eq!(
+        tenant_ids_served(&mut ctx, &mut wire).await?,
+        ids(&["1", "3"])
+    );
+    let origin = wire.query("SHOW app.tenant_id").await?;
+    assert_eq!(origin.first_value().as_deref(), Some("1"));
+    wire.query("COMMIT").await?;
     Ok(())
 }
 

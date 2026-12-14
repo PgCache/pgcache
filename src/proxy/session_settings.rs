@@ -221,6 +221,13 @@ impl SettingState {
         }
     }
 
+    /// Whether this setting carries block state marked no later than
+    /// mutation `through` (any, for `None`).
+    fn block_marked_through(&self, through: Option<u64>) -> bool {
+        (self.block.is_some() || self.touched_in_block)
+            && through.is_none_or(|through| self.block_since <= through)
+    }
+
     /// The value in force for a read in the given scope.
     fn effective(&self, in_block: bool) -> &SettingValue {
         match (&self.block, in_block) {
@@ -746,14 +753,38 @@ impl SessionSettings {
         self.views_rederive();
     }
 
-    /// The open block ended: block values are gone, and session values were
-    /// already marked unknown by any session-scoped change made inside it.
-    pub(crate) fn block_exit(&mut self) {
+    /// Blocks ended: their values are gone, and session values were already
+    /// marked unknown by any session-scoped change made inside them. A value
+    /// marked after mutation `through` belongs to a block that was opened
+    /// behind those and stays; `None` drops every one.
+    pub(crate) fn block_values_drop(&mut self, through: Option<u64>) {
+        let mut dropped = false;
         for state in self.states.iter_mut().chain(self.custom.values_mut()) {
-            state.block = None;
-            state.touched_in_block = false;
+            if state.block_marked_through(through) {
+                state.block = None;
+                state.touched_in_block = false;
+                dropped = true;
+            }
         }
-        self.views_rederive();
+        if dropped {
+            self.views_rederive();
+        }
+    }
+
+    /// The block the values marked up to mutation `through` were set in may
+    /// have ended, with another open in its place: what is in force now is
+    /// for an in-block probe to read.
+    pub(crate) fn block_values_unknown_mark(&mut self, through: u64) {
+        let mut marked = false;
+        for state in self.states.iter_mut().chain(self.custom.values_mut()) {
+            if state.block.is_some() && state.block_marked_through(Some(through)) {
+                state.block = Some(SettingValue::Unknown);
+                marked = true;
+            }
+        }
+        if marked {
+            self.views_rederive();
+        }
     }
 
     /// Apply a settings probe's row (one column per [`Guc::ALL`] entry) under
@@ -1020,7 +1051,7 @@ mod tests {
             vec![(tenant.clone(), CustomSettingValue::Known("7".into()))],
             "the session's value outside the block"
         );
-        settings.block_exit();
+        settings.block_values_drop(None);
         assert_eq!(
             settings
                 .session_term_context(std::slice::from_ref(&tenant), true)
@@ -1113,7 +1144,7 @@ mod tests {
         );
         assert_eq!(resolved(&settings), vec!["blockschema"]);
         assert!(settings.serve_search_path(true).is_ok());
-        settings.block_exit();
+        settings.block_values_drop(None);
         assert_eq!(resolved(&settings), vec!["public"]);
         assert!(!settings.probe_needed(false));
     }
@@ -1131,7 +1162,7 @@ mod tests {
         assert!(!settings.probe_needed(true));
         // Commit or rollback: the session value is still unknown until a
         // probe outside the block says.
-        settings.block_exit();
+        settings.block_values_drop(None);
         assert!(settings.probe_needed(false));
         assert_eq!(
             settings.serve_search_path(false),
@@ -1148,7 +1179,7 @@ mod tests {
     #[test]
     fn test_untouched_block_needs_no_probe_at_exit() {
         let mut settings = all_known(TransactionStatus::Idle);
-        settings.block_exit();
+        settings.block_values_drop(None);
         assert!(!settings.probe_needed(false));
         assert!(settings.serve_search_path(false).is_ok());
     }
@@ -1427,7 +1458,7 @@ mod tests {
         row[Guc::Role as usize] = Some("bob".into());
         settings.probe_apply(&row, TransactionStatus::InTransaction, settings.probe_seq());
         assert_eq!(resolved(&settings), vec!["bob", "public"]);
-        settings.block_exit();
+        settings.block_values_drop(None);
         assert_eq!(resolved(&settings), vec!["alice", "public"]);
     }
 
@@ -1467,7 +1498,7 @@ mod tests {
             value_at(&settings, true),
             CustomSettingValue::Known("acme".into())
         );
-        settings.block_exit();
+        settings.block_values_drop(None);
         assert_eq!(value_at(&settings, false), CustomSettingValue::Unknown);
         assert!(settings.probe_needed(false));
         let mut columns = sample("public");
@@ -1499,12 +1530,106 @@ mod tests {
             false,
         );
         settings.custom_effects_apply(std::slice::from_ref(&set_local), true);
-        settings.block_exit();
+        settings.block_values_drop(None);
         assert_eq!(
             value_at(&settings, false),
             CustomSettingValue::Known("7".into()),
             "a known session value stays"
         );
         assert!(!settings.probe_needed(false));
+    }
+    /// (PGC-691) A block value forwarded behind a block-opening statement is
+    /// the next block's: the end of the block before it leaves it alone.
+    #[test]
+    fn test_block_value_marked_behind_an_opening_outlasts_the_block_before_it() {
+        let tenant = EcoString::from("app.tenant");
+        let set_local = |value: &str| CustomSettingEffect {
+            name: tenant.clone(),
+            value: Some(value.into()),
+            parameter: None,
+            local: true,
+        };
+        let in_block = |settings: &SessionSettings| {
+            settings
+                .session_term_context(std::slice::from_ref(&tenant), true)
+                .settings
+        };
+        let mut settings = all_known(TransactionStatus::Idle);
+        settings.custom_effects_apply(
+            &[CustomSettingEffect {
+                local: false,
+                ..set_local("7")
+            }],
+            false,
+        );
+
+        settings.custom_effects_apply(&[set_local("8")], true);
+        let opening = settings.probe_seq();
+        settings.block_values_drop(Some(opening));
+        assert_eq!(
+            in_block(&settings),
+            vec![(tenant.clone(), CustomSettingValue::Known("7".into()))],
+            "the ended block's value is gone"
+        );
+
+        settings.custom_effects_apply(&[set_local("8")], true);
+        let opening = settings.probe_seq();
+        settings.custom_effects_apply(&[set_local("9")], true);
+        settings.block_values_drop(Some(opening));
+        assert_eq!(
+            in_block(&settings),
+            vec![(tenant.clone(), CustomSettingValue::Known("9".into()))],
+            "the next block's value stays"
+        );
+        settings.block_values_drop(None);
+        assert_eq!(
+            in_block(&settings),
+            vec![(tenant.clone(), CustomSettingValue::Known("7".into()))]
+        );
+    }
+
+    /// (PGC-691) Block values of a block that may have ended are read again
+    /// by an in-block probe; one marked behind the opening is left known.
+    #[test]
+    fn test_block_values_of_a_block_that_may_have_ended_are_read_again() {
+        let tenant = EcoString::from("app.tenant");
+        let mut settings = all_known(TransactionStatus::Idle);
+        settings.effect_apply(SettingsEffect::guc(Guc::SearchPath, true), true);
+        settings.probe_apply(
+            &sample("blockschema"),
+            TransactionStatus::InTransaction,
+            settings.probe_seq(),
+        );
+        assert_eq!(resolved(&settings), vec!["blockschema"]);
+
+        let opening = settings.probe_seq();
+        settings.custom_effects_apply(
+            &[CustomSettingEffect {
+                name: tenant.clone(),
+                value: Some("9".into()),
+                parameter: None,
+                local: true,
+            }],
+            true,
+        );
+        settings.block_values_unknown_mark(opening);
+        assert!(settings.probe_needed(true), "the path is read again");
+        assert_eq!(
+            settings
+                .session_term_context(std::slice::from_ref(&tenant), true)
+                .settings,
+            vec![(tenant.clone(), CustomSettingValue::Known("9".into()))]
+        );
+
+        let mut columns = sample("public");
+        columns.push(Some("9".into()));
+        let _ = settings.probe_sql();
+        settings.probe_apply(
+            &columns,
+            TransactionStatus::InTransaction,
+            settings.probe_seq(),
+        );
+        assert!(!settings.probe_needed(true));
+        assert_eq!(resolved(&settings), vec!["public"]);
     }
 }
