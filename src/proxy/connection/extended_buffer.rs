@@ -16,7 +16,7 @@ use crate::cache::messages::{DescribeReply, MessageSlices, PipelineDescribe};
 use crate::cache::query::DigestedQuery;
 use crate::pg::protocol::session::ResultFormats;
 use crate::proxy::exchange::{Audience, Expected, ExpectedReplies, FramesEnd, Reply};
-use crate::query::write::StatementEffects;
+use crate::query::write::{SessionEffect, StatementEffects};
 
 /// Each Execute's effects snapshot, in batch order, for a forwarded buffer.
 /// Captured at Execute time (`execute_effects`), not resolved here: by
@@ -68,6 +68,24 @@ pub(super) enum ReplyEffect {
     Described(AwaitedDescribe),
     /// Origin closed the statement of this name.
     Closed(EcoString),
+    /// Origin closed every named statement.
+    ClosedAll,
+}
+
+/// What origin completing a statement changes in the session, when the
+/// change waits for origin's answer: a statement SQL closes goes as one a
+/// Close closes does.
+pub(super) fn session_reply_effect(effect: &SessionEffect) -> Option<ReplyEffect> {
+    match effect {
+        SessionEffect::StatementClose(name) => Some(ReplyEffect::Closed(name.clone())),
+        SessionEffect::StatementsCloseAll => Some(ReplyEffect::ClosedAll),
+        SessionEffect::None
+        | SessionEffect::StatementPrepare(_)
+        | SessionEffect::StatementUse(_)
+        | SessionEffect::PortalUse(_)
+        | SessionEffect::PortalClose(_)
+        | SessionEffect::PortalsCloseAll => None,
+    }
 }
 
 /// What the Parses and statement Describes of frames about to be forwarded
@@ -80,6 +98,9 @@ pub(super) struct AwaitedReplies {
     /// One per forwarded Describe('S'); the reply's RowDescription or NoData
     /// takes the front.
     pub(super) describes: VecDeque<AwaitedDescribe>,
+    /// One per forwarded Execute of the unit: what the statement it runs
+    /// changes in the session once origin completes it.
+    pub(super) executes: VecDeque<Option<ReplyEffect>>,
 }
 
 /// A Sync.
@@ -168,7 +189,10 @@ impl OriginFrames {
                         .map(ReplyEffect::Described),
                 ),
                 b'D' => (Reply::PortalDescription, None),
-                b'E' => (Reply::ExecuteResult, None),
+                b'E' => (
+                    Reply::ExecuteResult,
+                    self.awaited.executes.pop_front().flatten(),
+                ),
                 b'C' => (Reply::CloseComplete, close_effect(body)),
                 b'S' => {
                     self.end = FramesEnd::Sync;
@@ -355,6 +379,11 @@ impl ExtendedBuffer {
             awaited.parses.extend(segment.parses.drain(..));
             awaited.describes.extend(segment.describes.drain(..));
         }
+        awaited.executes.extend(
+            self.entries
+                .iter()
+                .map(|entry| session_reply_effect(&entry.effects.session)),
+        );
         awaited
     }
 

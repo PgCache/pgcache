@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use tokio::time::{sleep, timeout};
 
-use crate::script::{Message, Name, Parameter, Portal, SLOTS, Script, SimpleQuery, Sql};
+use crate::script::{
+    Message, Name, Parameter, Portal, SLOTS, Script, SessionSql, SimpleQuery, Sql,
+};
 use crate::util::{
     TestContext, WireClient, WireMessage, bind_portal_message_build, close_message_build,
     describe_message_build, execute_portal_message_build, flush_message_build, parse_message_build,
@@ -92,6 +94,18 @@ impl Values {
             Message::Query(SimpleQuery::Begin) => query_message_build("begin"),
             Message::Query(SimpleQuery::Commit) => query_message_build("commit"),
             Message::Query(SimpleQuery::Rollback) => query_message_build("rollback"),
+            Message::Query(SimpleQuery::Session(sql)) => query_message_build(&match sql {
+                SessionSql::Prepare(name) => format!("prepare {} as select 1", name.as_str()),
+                SessionSql::Execute(name, slot) => {
+                    format!("execute {}({})", name.as_str(), self.id(*slot))
+                }
+                SessionSql::Deallocate(name) => format!("deallocate {}", name.as_str()),
+                SessionSql::DeallocateAll => "deallocate all".to_owned(),
+                SessionSql::DiscardAll => "discard all".to_owned(),
+                SessionSql::Fetch => "fetch 1 from p1".to_owned(),
+                SessionSql::ClosePortal => "close p1".to_owned(),
+                SessionSql::CloseAll => "close all".to_owned(),
+            }),
             Message::Query(SimpleQuery::Statement(sql, slot)) => {
                 let literal = match sql {
                     Sql::IdByName => format!("'{}'", self.name(*slot)),

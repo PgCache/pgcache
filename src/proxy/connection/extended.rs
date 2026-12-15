@@ -27,7 +27,7 @@ use crate::query::transform::{
     update_statement_parameterize,
 };
 use crate::query::write::{
-    CustomSettingEffect, CustomSettingEffects, StatementEffects, WriteClass,
+    CustomSettingEffect, CustomSettingEffects, SessionEffect, StatementEffects, WriteClass,
 };
 
 /// What Parse-time analysis decided about a statement.
@@ -253,6 +253,9 @@ impl ConnectionState {
             .then(|| self.session.statement_bound(&parsed.statement_name))
             .flatten();
         debug!("parsed statement received {}", parsed.statement_name);
+        if analysis.effects.session != SessionEffect::None {
+            self.session_effect_needs_add(&analysis.effects.session);
+        }
         let statement = self.session.parse_receive(Statement::new(
             parsed.statement_name,
             parsed.sql,
@@ -334,6 +337,14 @@ impl ConnectionState {
                 self.portal_bind(parsed, statement, data.clone());
             }
             let needed = statement.and_then(|statement| self.statement_needed(statement));
+            let session = statement
+                .and_then(|statement| self.session.statement(statement))
+                .map(|stmt| &stmt.effects.session)
+                .filter(|session| **session != SessionEffect::None)
+                .cloned();
+            if let Some(session) = session {
+                self.session_effect_needs_add(&session);
+            }
 
             let buffer = self.extended.buffer_get_or_create();
             buffer.unnamed_missing |= unnamed && statement.is_none();
@@ -384,7 +395,7 @@ impl ConnectionState {
     }
 
     /// `statement`, unless its Parse is among the frames being gathered.
-    fn statement_needed(&self, statement: StatementId) -> Option<StatementId> {
+    pub(super) fn statement_needed(&self, statement: StatementId) -> Option<StatementId> {
         let received = self
             .session
             .statement(statement)
@@ -422,11 +433,19 @@ impl ConnectionState {
             .portal_name
             .as_deref()
             .and_then(|portal_name| self.portal_bring(portal_name));
+        let session = (snapshot.effects.session != SessionEffect::None)
+            .then(|| snapshot.effects.session.clone());
+        if let Some(session) = &session {
+            self.session_effect_needs_add(session);
+        }
         let buffer = self.extended.buffer_get_or_create();
         if let Some(portal_name) = &snapshot.portal_name {
             buffer.portal_use(portal_name, bring);
         }
         buffer.pending_seal(data, snapshot);
+        if let Some(session) = &session {
+            self.session_effect_apply(session);
+        }
         trace!("net: Execute buffered");
     }
 
@@ -451,6 +470,7 @@ impl ConnectionState {
             transaction: stmt.effects.transaction,
             settings: stmt.effects.settings,
             custom_settings: custom_settings_bind(&stmt.effects.custom_settings, portal, stmt),
+            session: stmt.effects.session.clone(),
         }
     }
 

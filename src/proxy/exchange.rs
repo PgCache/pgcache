@@ -9,7 +9,8 @@
 //!   frame saying whether the client or the proxy asked for it and what it
 //!   changes once it arrives;
 //! * **stream** — a request whose whole reply runs to its `ReadyForQuery` (a
-//!   simple `Query`, a function call, the startup handshake);
+//!   simple `Query`, a function call, the startup handshake), with what its
+//!   one statement changes once origin has run it;
 //! * **probe** — a query of the proxy's own, swallowed whole.
 //!
 //! A reply is matched by position, never by timing: an `ErrorResponse` is
@@ -230,6 +231,8 @@ enum Exchange<S, F> {
         after_copy_end: bool,
         /// How many block-opening statements were written up to its end.
         begins: u64,
+        /// What the request's statement changes once origin completes it.
+        effect: Option<F>,
     },
     Probe {
         kind: ProbeKind,
@@ -442,11 +445,13 @@ impl<S: Copy, F, B> ExchangeQueue<S, F, B> {
     }
 
     /// A request answered by everything up to its `ReadyForQuery` was
-    /// written. Returns `false` when origin, skipping to a Sync, discards it
-    /// unanswered.
+    /// written, with the `effect` of its statement completing. Returns
+    /// `false` when origin, skipping to a Sync, discards it unanswered: the
+    /// effect is then among the skipped ones.
     #[must_use]
-    pub(super) fn stream_push(&mut self, slot: S) -> bool {
+    pub(super) fn stream_push(&mut self, slot: S, effect: Option<F>) -> bool {
         if self.skipping {
+            self.skipped.extend(effect);
             return false;
         }
         self.group_open = false;
@@ -455,6 +460,7 @@ impl<S: Copy, F, B> ExchangeQueue<S, F, B> {
             slot,
             after_copy_end,
             begins: self.begins_marked,
+            effect,
         });
         true
     }
@@ -590,8 +596,17 @@ impl<S: Copy, F, B> ExchangeQueue<S, F, B> {
                 let done = *end == FramesEnd::Open && *answered == expected.len();
                 (routed, done.then_some(slot))
             }
-            // Inside a stream these are part of the one reply.
-            Some(Exchange::Stream { slot, .. }) => return Routed::to(Destination::Client(*slot)),
+            // Inside a stream these are part of the one reply; the end of
+            // its statement completes what the statement changes.
+            Some(Exchange::Stream { slot, effect, .. }) => {
+                let effect = (message == OriginMessage::ExecuteEnd)
+                    .then(|| effect.take())
+                    .flatten();
+                return Routed {
+                    effect,
+                    ..Routed::to(Destination::Client(*slot))
+                };
+            }
             Some(Exchange::Probe { .. }) => return Routed::to(Destination::Probe),
             None => return Routed::to(Destination::Unowned),
         };
@@ -646,10 +661,12 @@ impl<S: Copy, F, B> ExchangeQueue<S, F, B> {
     }
 
     /// An `ErrorResponse`: the client's, whoever asked for the failed frame,
-    /// and the end of every reply origin owed up to the next Sync.
+    /// and the end of every reply origin owed up to the next Sync. One for a
+    /// run that is the proxy's alone, its Sync included, is the proxy's: no
+    /// frame of the client's failed.
     fn error_route(&mut self) -> Routed<S, F> {
         self.copy_in = false;
-        let (slot, end, refused) = match self.exchanges.front_mut() {
+        let (slot, end, refused, proxy_only) = match self.exchanges.front_mut() {
             Some(Exchange::Frames {
                 expected,
                 answered,
@@ -657,14 +674,22 @@ impl<S: Copy, F, B> ExchangeQueue<S, F, B> {
                 slot,
                 ..
             }) => {
+                let proxy_only = expected
+                    .iter()
+                    .all(|reply| reply.audience == Audience::Proxy);
                 let refused = expected
                     .get_mut(*answered)
                     .and_then(|reply| reply.effect.take());
                 effects_skip(&mut self.skipped, expected, *answered);
                 *answered = expected.len();
-                (*slot, *end, refused)
+                (*slot, *end, refused, proxy_only)
             }
-            Some(Exchange::Stream { slot, .. }) => return Routed::to(Destination::Client(*slot)),
+            Some(Exchange::Stream { slot, effect, .. }) => {
+                return Routed {
+                    refused: effect.take(),
+                    ..Routed::to(Destination::Client(*slot))
+                };
+            }
             Some(Exchange::Probe { .. }) => return Routed::to(Destination::Probe),
             None => return Routed::to(Destination::Unowned),
         };
@@ -677,6 +702,7 @@ impl<S: Copy, F, B> ExchangeQueue<S, F, B> {
                 self.skipped_void(&mut routed.finished);
                 routed.group_failed = self.skipping;
             }
+            FramesEnd::ProxySync if proxy_only => routed.to = Destination::Proxy,
             FramesEnd::ProxySync => routed.group_failed = true,
             FramesEnd::Sync => {}
         }
@@ -708,7 +734,8 @@ impl<S: Copy, F, B> ExchangeQueue<S, F, B> {
                     finished.push(*slot);
                     self.exchanges.pop_front();
                 }
-                Some(Exchange::Stream { slot, .. }) => {
+                Some(Exchange::Stream { slot, effect, .. }) => {
+                    self.skipped.extend(effect.take());
                     finished.push(*slot);
                     self.exchanges.pop_front();
                 }
@@ -752,7 +779,14 @@ impl<S: Copy, F, B> ExchangeQueue<S, F, B> {
                         FramesEnd::Open => {}
                     }
                 }
-                Some(Exchange::Stream { slot, begins, .. }) => {
+                Some(Exchange::Stream {
+                    slot,
+                    begins,
+                    effect,
+                    ..
+                }) => {
+                    // A statement that never completed changed nothing.
+                    self.skipped.extend(effect.take());
                     let (slot, begins) = (*slot, *begins);
                     self.begins_answer(begins);
                     self.exchanges.pop_front();
@@ -953,7 +987,7 @@ mod tests {
             FramesEnd::Open,
             2,
         ));
-        assert!(q.stream_push(3));
+        assert!(q.stream_push(3, None));
         assert!(q.frames_push(
             smallvec![effect(Reply::ParseComplete, Audience::Client, "prepared")],
             FramesEnd::Sync,
@@ -994,7 +1028,7 @@ mod tests {
             FramesEnd::Open,
             2,
         ));
-        assert!(!q.stream_push(3));
+        assert!(!q.stream_push(3, None));
         assert!(!q.at_rest());
         assert!(q.frames_push(smallvec![expected(Reply::BindComplete)], FramesEnd::Sync, 4,));
         assert!(q.at_rest());
@@ -1003,7 +1037,7 @@ mod tests {
         assert!(q.is_empty());
 
         // The group is over: origin answers again.
-        assert!(q.stream_push(5));
+        assert!(q.stream_push(5, None));
     }
 
     /// An error in a run its own Sync ends leaves the rest of the queue
@@ -1192,7 +1226,7 @@ mod tests {
     #[test]
     fn test_simple_copy_end_written_ahead_of_copy_in_ends_the_copy() {
         let mut q = TestQueue::new();
-        assert!(q.stream_push(1));
+        assert!(q.stream_push(1, None));
         q.copy_end();
         assert_eq!(client(&q.reply_route(OriginMessage::CopyIn)), Some(1));
         assert_eq!(client(&q.reply_route(OriginMessage::ExecuteEnd)), Some(1));
@@ -1295,7 +1329,7 @@ mod tests {
     #[test]
     fn test_stream_takes_everything_up_to_its_ready_for_query() {
         let mut q = TestQueue::new();
-        assert!(q.stream_push(1));
+        assert!(q.stream_push(1, None));
         for message in [
             OriginMessage::Description,
             OriginMessage::Part,
@@ -1320,7 +1354,7 @@ mod tests {
     #[test]
     fn test_probe_is_answered_at_its_place_in_wire_order() {
         let mut q = TestQueue::new();
-        assert!(q.stream_push(1));
+        assert!(q.stream_push(1, None));
         q.probe_push(ProbeKind::SessionSettings { seq: 0 });
         assert!(q.probe_pending(ProbeKind::SessionSettings { seq: 9 }));
         assert!(!q.probe_pending(ProbeKind::CommitLsn { stamp_seq: 0 }));
@@ -1396,7 +1430,7 @@ mod tests {
         assert!(q.status_may_move());
 
         let mut q = TestQueue::new();
-        assert!(q.stream_push(1));
+        assert!(q.stream_push(1, None));
         assert!(q.status_may_move());
     }
 
@@ -1419,6 +1453,88 @@ mod tests {
         assert_eq!(ready.finished.as_slice(), &[1]);
         assert!(!q.proxy_sync_pending());
         assert!(q.is_empty());
+    }
+
+    /// A run the proxy sent whole, ahead of a simple Query: origin refusing
+    /// it fails nothing of the client's, and the query behind it is still
+    /// answered.
+    #[test]
+    fn test_error_in_a_run_of_the_proxys_own_is_the_proxys() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(
+            smallvec![effect(Reply::ParseComplete, Audience::Proxy, "prepared")],
+            FramesEnd::ProxySync,
+            1,
+        ));
+        assert!(q.stream_push(2, Some("closed")));
+
+        let error = q.reply_route(OriginMessage::Error);
+        assert_eq!(error.to, Destination::Proxy);
+        assert_eq!(error.refused, Some("prepared"));
+        assert!(!error.group_failed);
+        assert_eq!(
+            q.reply_route(OriginMessage::ReadyForQuery).to,
+            Destination::Proxy
+        );
+
+        let complete = q.reply_route(OriginMessage::ExecuteEnd);
+        assert_eq!(client(&complete), Some(2));
+        assert_eq!(complete.effect, Some("closed"));
+        assert_eq!(
+            client(&q.reply_route(OriginMessage::ReadyForQuery)),
+            Some(2)
+        );
+        assert!(q.is_empty());
+        assert!(q.skipped_take().is_empty());
+    }
+
+    /// What a simple Query's statement changes is known when origin
+    /// completes it, and not before.
+    #[test]
+    fn test_stream_effect_completes_with_its_statement() {
+        let mut q = TestQueue::new();
+        assert!(q.stream_push(1, Some("closed")));
+        let description = q.reply_route(OriginMessage::Description);
+        assert_eq!(client(&description), Some(1));
+        assert_eq!(description.effect, None);
+        assert_eq!(q.reply_route(OriginMessage::Part).effect, None);
+        assert_eq!(
+            q.reply_route(OriginMessage::ExecuteEnd).effect,
+            Some("closed")
+        );
+        let ready = q.reply_route(OriginMessage::ReadyForQuery);
+        assert_eq!(ready.finished.as_slice(), &[1]);
+        assert!(q.skipped_take().is_empty());
+    }
+
+    #[test]
+    fn test_stream_effect_is_refused_with_its_statement() {
+        let mut q = TestQueue::new();
+        assert!(q.stream_push(1, Some("closed")));
+        let error = q.reply_route(OriginMessage::Error);
+        assert_eq!(client(&error), Some(1));
+        assert_eq!(error.refused, Some("closed"));
+        assert!(!error.group_failed);
+        assert_eq!(
+            client(&q.reply_route(OriginMessage::ReadyForQuery)),
+            Some(1)
+        );
+        assert!(q.skipped_take().is_empty());
+    }
+
+    /// A simple Query origin discards while it skips to a Sync changes
+    /// nothing, whether it was written before the error was read or after.
+    #[test]
+    fn test_stream_effect_is_skipped_with_a_query_origin_discards() {
+        let mut q = TestQueue::new();
+        assert!(q.frames_push(smallvec![expected(Reply::BindComplete)], FramesEnd::Open, 1));
+        assert!(q.stream_push(2, Some("written before")));
+        let error = q.reply_route(OriginMessage::Error);
+        assert_eq!(error.finished.as_slice(), &[1, 2]);
+        assert_eq!(q.skipped_take().as_slice(), &["written before"]);
+
+        assert!(!q.stream_push(3, Some("written after")));
+        assert_eq!(q.skipped_take().as_slice(), &["written after"]);
     }
 
     #[test]
@@ -1465,7 +1581,7 @@ mod tests {
         let mut q = TestQueue::new();
         assert!(!q.begin_pending());
         q.begin_mark("begin");
-        assert!(q.stream_push(1));
+        assert!(q.stream_push(1, None));
         assert!(q.begin_pending());
         q.reply_route(OriginMessage::ExecuteEnd);
         assert!(q.begin_pending());
@@ -1476,7 +1592,7 @@ mod tests {
     #[test]
     fn test_begin_behind_another_request_outlasts_its_ready_for_query() {
         let mut q = TestQueue::new();
-        assert!(q.stream_push(1));
+        assert!(q.stream_push(1, None));
         q.begin_mark("begin");
         assert!(q.frames_push(
             smallvec![expected(Reply::ExecuteResult)],
@@ -1514,7 +1630,7 @@ mod tests {
     fn test_ready_for_query_hands_back_the_begins_of_its_own_request_in_order() {
         let mut q = TestQueue::new();
         q.begin_mark("first");
-        assert!(q.stream_push(1));
+        assert!(q.stream_push(1, None));
         q.begin_mark("second");
         *q.begin_last_mut().expect("begin unanswered") = "second, tightened";
         q.begin_mark("third");

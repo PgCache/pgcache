@@ -2514,7 +2514,7 @@ dependencies = [
 [[package]]
 name = "pg_query"
 version = "6.1.1"
-source = "git+https://github.com/PgCache/pg_query.rs?branch=pgcache#55a7f7a775a709778bc198a1b16bc89456f2d2ce"
+source = "git+https://github.com/PgCache/pg_query.rs?branch=pgcache#ecc920b938ec0ad3b66ce03530f148a339b4bef8"
 dependencies = [
  "bindgen",
  "cc",

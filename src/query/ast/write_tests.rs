@@ -6,6 +6,7 @@ use ecow::EcoString;
 
 use crate::query::ast::{
     AstError, BinaryOp, LiteralValue, ParameterNumber, RawStatement, statement_convert_raw,
+    statement_session_effect_raw,
 };
 use crate::query::constraints::{ColumnConstraintKind, ConstraintValue, TableConstraint};
 use crate::query::guc::Guc;
@@ -13,7 +14,8 @@ use crate::query::write::IsolationEffect::{SessionDefault, SessionUnknown, Trans
 use crate::query::write::IsolationLevel::{ReadCommitted, RepeatableRead, Serializable};
 use crate::query::write::{
     CustomSettingEffect, DeleteStatement, INSERT_MAX_ROWS, InsertStatement, IsolationEffect,
-    RelationRef, SettingsEffect, TransactionBoundary, UpdateStatement, WriteClass, WriteValue,
+    RelationRef, SessionEffect, SettingsEffect, TransactionBoundary, UpdateStatement, WriteClass,
+    WriteValue,
 };
 
 fn known(value: LiteralValue) -> WriteValue {
@@ -777,5 +779,54 @@ fn test_custom_setting_effects_of_set_and_reset() {
     ];
     for (sql, expected) in cases {
         assert_eq!(custom_settings_of(sql), expected, "{sql}");
+    }
+}
+
+/// PGC-473: the prepared statement or cursor a statement names, with the
+/// name as origin reads it.
+#[test]
+fn test_session_effect_of_statements_that_name_statements_and_portals() {
+    use SessionEffect::{
+        None, PortalClose, PortalUse, PortalsCloseAll, StatementClose, StatementPrepare,
+        StatementUse, StatementsCloseAll,
+    };
+    #[rustfmt::skip]
+    let cases = [
+        ("PREPARE s1 AS SELECT 1", StatementPrepare("s1".into())),
+        ("PREPARE s1 (int) AS SELECT $1", StatementPrepare("s1".into())),
+        ("EXECUTE s1", StatementUse("s1".into())),
+        ("EXECUTE s1(1, 'a')", StatementUse("s1".into())),
+        ("EXPLAIN EXECUTE s1(1)", StatementUse("s1".into())),
+        ("EXPLAIN (ANALYZE) EXECUTE s1(1)", StatementUse("s1".into())),
+        ("CREATE TABLE t AS EXECUTE s1(1)", StatementUse("s1".into())),
+        ("CREATE TEMP TABLE t AS EXECUTE s1(1) WITH NO DATA", StatementUse("s1".into())),
+        ("DEALLOCATE s1", StatementClose("s1".into())),
+        ("DEALLOCATE PREPARE s1", StatementClose("s1".into())),
+        ("DEALLOCATE ALL", StatementsCloseAll),
+        ("DEALLOCATE PREPARE ALL", StatementsCloseAll),
+        ("DISCARD ALL", StatementsCloseAll),
+        ("FETCH 1 FROM c1", PortalUse("c1".into())),
+        ("FETCH BACKWARD ALL IN c1", PortalUse("c1".into())),
+        ("MOVE NEXT FROM c1", PortalUse("c1".into())),
+        ("CLOSE c1", PortalClose("c1".into())),
+        ("CLOSE ALL", PortalsCloseAll),
+        // The name as origin reads it: folded unless quoted.
+        ("DEALLOCATE S1", StatementClose("s1".into())),
+        ("DEALLOCATE \"S1\"", StatementClose("S1".into())),
+        ("DEALLOCATE \"all\"", StatementClose("all".into())),
+        ("CLOSE \"C 1\"", PortalClose("C 1".into())),
+        ("DISCARD PLANS", None),
+        ("DISCARD TEMP", None),
+        ("EXPLAIN SELECT 1", None),
+        ("CREATE TABLE t AS SELECT 1", None),
+        ("SELECT 1", None),
+        ("DECLARE c1 CURSOR FOR SELECT 1", None),
+        ("DEALLOCATE s1; DEALLOCATE s2", None),
+    ];
+    for (sql, expected) in cases {
+        let effect =
+            pg_query::parse_raw_scoped(sql, |tree| unsafe { statement_session_effect_raw(tree) })
+                .expect("parse sql");
+        assert_eq!(effect, expected, "{sql}");
     }
 }

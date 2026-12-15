@@ -13,7 +13,9 @@ use crate::{
     },
     catalog::{FunctionCatalog, schema_is_builtin},
     query::ast::rope::{Function, NodeKind, QueryTree, View},
-    query::ast::{AstError, LiteralValue, RawStatement, statement_convert_raw},
+    query::ast::{
+        AstError, LiteralValue, RawStatement, statement_convert_raw, statement_session_effect_raw,
+    },
     query::guc::Guc,
     query::write::{
         CustomSettingEffect, CustomSettingEffects, IsolationEffect, SettingsEffect,
@@ -198,8 +200,11 @@ pub(super) fn analyze(
     // serialize/decode round-trip (PGC-192). This is the only parse/convert; the
     // explain interception, cacheability classification, and write
     // classification (PGC-124) all read this one pass.
-    let convert_result = pg_query::parse_raw_scoped(sql, |tree| unsafe {
-        statement_convert_raw(tree, sql.len())
+    let (convert_result, session) = pg_query::parse_raw_scoped(sql, |tree| unsafe {
+        (
+            statement_convert_raw(tree, sql.len()),
+            statement_session_effect_raw(tree),
+        )
     })?;
 
     // `set_config('default_transaction_isolation', ...)` can hide in any
@@ -342,6 +347,7 @@ pub(super) fn analyze(
         }
         effects.settings = effects.settings.union(settings);
         effects.custom_settings.extend(custom_settings);
+        effects.session = session;
     }
 
     // Don't memoize writes: DML text is almost always unique (fresh literals

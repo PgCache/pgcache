@@ -26,6 +26,7 @@ mod probe;
 mod relay;
 mod rls;
 mod session;
+mod session_sql;
 mod telemetry;
 mod transaction_isolation;
 mod unit;

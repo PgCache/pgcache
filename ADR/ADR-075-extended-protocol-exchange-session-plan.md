@@ -23,11 +23,14 @@ The proxy ends a group with its own ReadyForQuery only when no reply still on it
 
 A portal the cache ran is unknown to origin. When a later frame uses it, the proxy first binds and runs it at origin under a private statement name and discards the replies.
 
+SQL names the same statements and portals as the protocol, so a statement's classification carries what it names. `DEALLOCATE` and `DISCARD ALL` are a Close that a CommandComplete answers: the name is unsettled while one is on the wire and goes when origin has run it. `CLOSE` drops a portal when it is read, as the protocol's Close does. A statement or portal SQL names that origin lacks is brought there first; ahead of a simple Query this takes a group of the proxy's own, whose failure is not the client's. A name `PREPARE` may have taken is origin's to answer for until origin shows it free.
+
 ## Rationale
 - **Position, not timing.** Origin answers in the order it was written to. Recording each write's place and audience makes reply routing exact under any pipelining depth, and lets the proxy put frames of its own on the wire without the client seeing their replies.
 - **The session can only claim what has been answered.** Deferring a name's rebinding to the answer removes the window in which the proxy and origin disagree about what a name means. Where the answer is still on its way, the plan waits for it instead of guessing.
 - **Flush points are the only places origin commits to anything.** Planning at them, with the whole unit in hand, replaces per-frame decisions that had to be revised when a later frame arrived.
 - **Ending origin's group at a Flush keeps the cache reachable.** With origin at rest after a prepare, the Bind and Execute that follow are a unit of their own and can be served.
+- **SQL closes as the protocol closes.** Reading `DEALLOCATE` as a Close by another route reuses the wait a unit already makes behind an unanswered Close, and leaves the session exact when origin refuses the statement.
 - **Origin's behaviour is the specification.** The harness compares every reply byte for byte against origin for fixed client shapes and generated scripts, so a rule is kept only if origin agrees with it.
 
 ## Consequences
@@ -43,9 +46,10 @@ A portal the cache ran is unknown to origin. When a later frame uses it, the pro
 - While a unit waits on an unanswered Parse or Close, or a Sync the proxy added is unanswered, the connection stops reading the client until origin answers.
 - Reusing a portal the cache served costs one extra execution at origin.
 - A value the cache accepts in a Bind and origin would refuse is still served; the harness's invalid-value shapes bound this gap but do not close it.
-- Statements and cursors dropped through SQL (`DEALLOCATE`, `DISCARD ALL`, `CLOSE`) are not reflected in the session.
+- Bringing a statement to origin for a `DEALLOCATE` costs a Parse there, and if origin can no longer prepare it the `DEALLOCATE` is refused.
+- A cursor `DECLARE` opens, and a statement or portal closed inside a function, a `DO` block or a multi-statement Query, are not reflected in the session.
 
 ## Implementation Notes
-`proxy/exchange.rs` is the exchange queue; `proxy/connection/session.rs` the session; `proxy/connection/unit.rs` and `plan.rs` the unit and its rules; `proxy/connection/origin.rs` every origin write and reply. The harness is `tests/protocol_differential/`; set `PGCACHE_DIFFERENTIAL_COUNT` to widen the generated run. Worked example: [docs/walkthroughs/extended-protocol-unit.md](../docs/walkthroughs/extended-protocol-unit.md).
+`proxy/exchange.rs` is the exchange queue; `proxy/connection/session.rs` the session; `proxy/connection/unit.rs` and `plan.rs` the unit and its rules; `proxy/connection/origin.rs` every origin write and reply; `proxy/connection/session_sql.rs` what SQL names. The harness is `tests/protocol_differential/`; set `PGCACHE_DIFFERENTIAL_COUNT` to widen the generated run. Worked example: [docs/walkthroughs/extended-protocol-unit.md](../docs/walkthroughs/extended-protocol-unit.md).
 
 A Bind sent ahead of a Flush with its Execute after it is forwarded whole. Captures of pgjdbc and node-postgres, and the send paths of eleven other drivers, show only cursor and stream APIs sending that shape, always with a row limit the cache does not serve.

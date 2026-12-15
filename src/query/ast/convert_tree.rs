@@ -27,7 +27,8 @@ use super::raw::{
 use super::rope::{QueryTree, TreeBuilder};
 use super::{AstError, CteMaterialization, NullOrder, OrderDirection, SubLinkType};
 use crate::query::write::{
-    CustomSettingEffects, IsolationEffect, SettingsEffect, TransactionBoundary, WriteClass,
+    CustomSettingEffects, IsolationEffect, SessionEffect, SettingsEffect, TransactionBoundary,
+    WriteClass,
 };
 
 mod from;
@@ -159,6 +160,20 @@ pub unsafe fn statement_convert_raw(
                 },
             },
         })
+    }
+}
+
+/// The prepared statement or cursor the root statement of a raw parse tree
+/// names (PGC-473); none when the tree is not one statement.
+///
+/// # Safety
+/// As [`statement_convert_raw`].
+pub unsafe fn statement_session_effect_raw(tree_root: *const c_void) -> SessionEffect {
+    unsafe {
+        match root_statement(tree_root) {
+            Ok(stmt) => write::session_effect_classify(stmt),
+            Err(_) => SessionEffect::None,
+        }
     }
 }
 

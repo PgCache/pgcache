@@ -23,6 +23,7 @@ use tracing::{debug, error, instrument, trace, warn};
 
 use super::block_snapshot::BlockSnapshot;
 use super::cache_batch::{CacheSlot, ExtendedServing, ServingSlot};
+use super::extended_buffer::session_reply_effect;
 use super::session::Session;
 use super::unit::UnitEnd;
 use super::{
@@ -44,7 +45,7 @@ use crate::proxy::{ConnectionError, ConnectionResult, ProxyMode, ProxyStatus};
 use crate::query::ast::SessionDigest;
 use crate::query::guc::Guc;
 use crate::query::transform::SessionTermError;
-use crate::query::write::StatementEffects;
+use crate::query::write::{SessionEffect, StatementEffects};
 use crate::result::ReportExt;
 use crate::{
     cache::{
@@ -694,8 +695,9 @@ impl ConnectionState {
     /// Analyze a statement forwarded without a cache decision (failed block,
     /// cache-disabled connection) and apply its effects. A cacheable read here
     /// is being forwarded so origin reports the aborted-block error; it is
-    /// never dispatched, so its forward is counted here.
-    async fn forwarded_statement_effects_apply(&mut self, data: &BytesMut) {
+    /// never dispatched, so its forward is counted here. Returns the
+    /// statements and portals the statement names.
+    async fn forwarded_statement_effects_apply(&mut self, data: &BytesMut) -> SessionEffect {
         match handle_query(
             data,
             &mut self.cacheability_cache,
@@ -703,7 +705,10 @@ impl ConnectionState {
         )
         .await
         {
-            Ok(Action::Forward(_, effects)) => self.forwarded_effects_apply(&effects),
+            Ok(Action::Forward(_, effects)) => {
+                self.forwarded_effects_apply(&effects);
+                return effects.session;
+            }
             Ok(Action::CacheCheck(_)) => {
                 if self.transaction_status == TransactionStatus::Failed {
                     crate::metrics::handles().txn.forward_failed.increment(1);
@@ -712,12 +717,17 @@ impl ConnectionState {
             Ok(Action::Explain(_)) => {}
             Err(_) => self.forwarded_effects_apply(&StatementEffects::unknown()),
         }
+        SessionEffect::None
     }
 
-    /// Forward a simple `Query` to origin.
-    fn simple_query_forward(&mut self, query: BytesMut) {
+    /// Forward a simple `Query` to origin, behind whatever its statement
+    /// names that origin lacks.
+    fn simple_query_forward(&mut self, query: BytesMut, session: &SessionEffect) {
         self.telemetry.origin_forward(None);
-        if self.origin_stream_write(query.freeze()) {
+        self.session_effect_bring(session);
+        self.session_effect_apply(session);
+        let slot = self.egress.origin_open();
+        if self.origin_stream_write_into(slot, query.freeze(), session_reply_effect(session)) {
             self.session.simple_query(true);
         }
     }
@@ -807,8 +817,8 @@ impl ConnectionState {
             // land in the log so later reads on this connection aren't
             // served stale, and a SET must still be tracked. Analyze
             // here (memoized) purely to classify.
-            self.forwarded_statement_effects_apply(&msg.data).await;
-            self.simple_query_forward(msg.data);
+            let session = self.forwarded_statement_effects_apply(&msg.data).await;
+            self.simple_query_forward(msg.data, &session);
         }
     }
 
@@ -823,7 +833,7 @@ impl ConnectionState {
             Ok(Action::Forward(reason, effects)) => {
                 forward_reason_metric(reason);
                 self.forwarded_effects_apply(&effects);
-                self.simple_query_forward(msg.data);
+                self.simple_query_forward(msg.data, &effects.session);
                 ProxyMode::Read
             }
             Ok(Action::CacheCheck(ast)) => {
@@ -853,7 +863,7 @@ impl ConnectionState {
                 // Unparseable: can't rule out a write — record
                 // connection-scoped so no read is served stale.
                 self.forwarded_effects_apply(&StatementEffects::unknown());
-                self.simple_query_forward(msg.data);
+                self.simple_query_forward(msg.data, &SessionEffect::None);
                 ProxyMode::Read
             }
         }
@@ -1029,7 +1039,7 @@ impl ConnectionState {
             // A simple `Query` is its own request: origin answers it up to
             // its ReadyForQuery, and nothing is batched behind it.
             ServingSlot::Simple => {
-                if self.origin_stream_write_into(slot, current_bytes.freeze()) {
+                if self.origin_stream_write_into(slot, current_bytes.freeze(), None) {
                     self.session.simple_query(true);
                 }
             }

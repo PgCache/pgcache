@@ -184,6 +184,29 @@ pub struct CustomSettingEffect {
 /// The custom settings one statement changes; almost always none or one.
 pub type CustomSettingEffects = SmallVec<[CustomSettingEffect; 1]>;
 
+/// What a statement does to the session's prepared statements and portals.
+/// SQL names them from the namespace the protocol's Parse and Bind fill, so
+/// the proxy's account of the session has to follow both.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SessionEffect {
+    #[default]
+    None,
+    /// `PREPARE name`: origin may hold a statement of that name afterwards.
+    StatementPrepare(EcoString),
+    /// `EXECUTE name`, also under `EXPLAIN` and `CREATE TABLE AS`.
+    StatementUse(EcoString),
+    /// `DEALLOCATE name`.
+    StatementClose(EcoString),
+    /// `DEALLOCATE ALL`, `DISCARD ALL`.
+    StatementsCloseAll,
+    /// `FETCH` or `MOVE` on the cursor of that name.
+    PortalUse(EcoString),
+    /// `CLOSE name`.
+    PortalClose(EcoString),
+    /// `CLOSE ALL`.
+    PortalsCloseAll,
+}
+
 /// Everything a forwarded statement does to the proxy's per-connection state,
 /// bundled so every forward path (simple query, extended Sync, extended Flush,
 /// forward-without-cache-decision) applies it the same way.
@@ -200,6 +223,8 @@ pub struct StatementEffects {
     pub settings: SettingsEffect,
     /// Custom settings the statement changes (PGC-113).
     pub custom_settings: CustomSettingEffects,
+    /// Prepared statements and portals the statement names (PGC-473).
+    pub session: SessionEffect,
 }
 
 impl StatementEffects {
@@ -210,6 +235,7 @@ impl StatementEffects {
             transaction,
             settings: SettingsEffect::NONE,
             custom_settings: SmallVec::new(),
+            session: SessionEffect::None,
         }
     }
 
@@ -220,6 +246,7 @@ impl StatementEffects {
             transaction: None,
             settings: SettingsEffect::NONE,
             custom_settings: SmallVec::new(),
+            session: SessionEffect::None,
         }
     }
 
@@ -233,6 +260,11 @@ impl StatementEffects {
         self
     }
 
+    pub fn with_session(mut self, session: SessionEffect) -> Self {
+        self.session = session;
+        self
+    }
+
     /// A statement the proxy could not classify (parse failure, unresolvable
     /// extended-protocol portal): assume a connection-scoped write and a
     /// changed isolation default. Every fallback widens, never misses.
@@ -243,6 +275,7 @@ impl StatementEffects {
             transaction: None,
             settings: SettingsEffect::all(),
             custom_settings: SmallVec::new(),
+            session: SessionEffect::None,
         }
     }
 }

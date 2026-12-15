@@ -106,17 +106,49 @@ impl ConnectionState {
     /// arrives while it skips to a Sync.
     pub(super) fn origin_stream_write(&mut self, bytes: Bytes) -> bool {
         let slot = self.egress.origin_open();
-        self.origin_stream_write_into(slot, bytes)
+        self.origin_stream_write_into(slot, bytes, None)
     }
 
-    /// [`Self::origin_stream_write`] with the reply bound for `slot`.
-    pub(super) fn origin_stream_write_into(&mut self, slot: SlotId, bytes: Bytes) -> bool {
-        let read = self.exchanges.stream_push(slot);
+    /// [`Self::origin_stream_write`] with the reply bound for `slot`, and
+    /// `effect` what the request's statement changes once origin completes
+    /// it.
+    pub(super) fn origin_stream_write_into(
+        &mut self,
+        slot: SlotId,
+        bytes: Bytes,
+        effect: Option<ReplyEffect>,
+    ) -> bool {
+        if let Some(effect) = &effect {
+            self.reply_effect_sent(effect);
+        }
+        let read = self.exchanges.stream_push(slot, effect);
         if !read {
             self.egress.origin_seal(slot);
+            self.skipped_effects_apply();
         }
         self.origin_write_buf.push_back(bytes);
         read
+    }
+
+    /// A request whose reply carries `effect` was written to origin.
+    fn reply_effect_sent(&mut self, effect: &ReplyEffect) {
+        match effect {
+            ReplyEffect::Prepared(statement) => self.session.parse_sent(*statement),
+            ReplyEffect::Closed(name) => self.session.close_sent(name),
+            ReplyEffect::ClosedAll => self.session.close_all_sent(),
+            ReplyEffect::Described(_) => {}
+        }
+    }
+
+    /// Origin skipped or refused the request this effect waited on.
+    fn reply_effect_void(&mut self, effect: ReplyEffect, refused: bool) {
+        match effect {
+            ReplyEffect::Prepared(statement) if refused => self.session.parse_refused(statement),
+            ReplyEffect::Prepared(statement) => self.session.parse_skipped(statement),
+            ReplyEffect::Closed(name) => self.session.close_skipped(&name),
+            ReplyEffect::ClosedAll => self.session.close_all_skipped(),
+            ReplyEffect::Described(_) => {}
+        }
     }
 
     /// Write extended-protocol frames, their replies bound for `slot` or
@@ -128,12 +160,8 @@ impl ConnectionState {
             end,
             ..
         } = frames;
-        for reply in &expected {
-            match &reply.effect {
-                Some(ReplyEffect::Prepared(statement)) => self.session.parse_sent(*statement),
-                Some(ReplyEffect::Closed(name)) => self.session.close_sent(name),
-                Some(ReplyEffect::Described(_)) | None => {}
-            }
+        for effect in expected.iter().filter_map(|reply| reply.effect.as_ref()) {
+            self.reply_effect_sent(effect);
         }
         let unanswered = expected.is_empty() && end == FramesEnd::Open;
         if slot.is_some() || !unanswered {
@@ -163,11 +191,7 @@ impl ConnectionState {
     /// for happened.
     fn skipped_effects_apply(&mut self) {
         for effect in self.exchanges.skipped_take() {
-            match effect {
-                ReplyEffect::Prepared(statement) => self.session.parse_skipped(statement),
-                ReplyEffect::Closed(name) => self.session.close_skipped(&name),
-                ReplyEffect::Described(_) => {}
-            }
+            self.reply_effect_void(effect, false);
         }
     }
 
@@ -249,6 +273,7 @@ impl ConnectionState {
                 self.session.parse_answered(statement);
             }
             Some(ReplyEffect::Closed(name)) => self.session.statement_close(&name, true),
+            Some(ReplyEffect::ClosedAll) => self.session.statements_close_all(),
             Some(ReplyEffect::Described(describe)) => {
                 let row_description = (msg.message_type == PgBackendMessageType::RowDescription)
                     .then_some(msg.data.as_ref());
@@ -256,10 +281,8 @@ impl ConnectionState {
             }
             None => {}
         }
-        match routed.refused {
-            Some(ReplyEffect::Prepared(statement)) => self.session.parse_refused(statement),
-            Some(ReplyEffect::Closed(name)) => self.session.close_skipped(&name),
-            Some(ReplyEffect::Described(_)) | None => {}
+        if let Some(refused) = routed.refused {
+            self.reply_effect_void(refused, true);
         }
         self.skipped_effects_apply();
         if routed.group_failed {

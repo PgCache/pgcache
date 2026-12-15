@@ -7,6 +7,10 @@
 //! Parse origin refuses or skips leaves the name as it was. Every change to
 //! the session goes through the methods here, each one a row of what
 //! PostgreSQL does on that event.
+//!
+//! SQL reaches the same statements and portals: `DEALLOCATE` is a Close by
+//! another route, answered by a CommandComplete, and `PREPARE` gives origin
+//! a statement no Parse proposed.
 
 use std::collections::HashMap;
 
@@ -149,8 +153,15 @@ pub(super) struct Session {
     /// The statement origin's unnamed slot holds. It may be one the client
     /// no longer has.
     origin_unnamed: Option<StatementId>,
-    /// Names whose Close is on the wire to origin, unanswered.
+    /// Names whose Close or `DEALLOCATE` is on the wire to origin,
+    /// unanswered.
     closing: SmallVec<[EcoString; 1]>,
+    /// How many `DEALLOCATE ALL` or `DISCARD ALL` are on the wire to origin,
+    /// unanswered: each closes every named statement.
+    closing_all: u32,
+    /// Names a `PREPARE` may have given a statement on origin that the
+    /// session does not hold. Origin alone can answer a Parse of one.
+    foreign: SmallVec<[EcoString; 1]>,
 }
 
 impl Session {
@@ -164,6 +175,8 @@ impl Session {
             portals: HashMap::new(),
             origin_unnamed: None,
             closing: SmallVec::new(),
+            closing_all: 0,
+            foreign: SmallVec::new(),
         }
     }
 
@@ -223,13 +236,17 @@ impl Session {
     /// Whether origin has yet to answer a Parse or a statement Close: what
     /// some name means, or whether origin holds it, is not settled.
     pub(super) fn names_in_flight(&self) -> bool {
-        !self.unanswered.is_empty() || !self.resent.is_empty() || !self.closing.is_empty()
+        !self.unanswered.is_empty()
+            || !self.resent.is_empty()
+            || !self.closing.is_empty()
+            || self.closing_all > 0
     }
 
     /// Whether origin has yet to answer a Parse or a Close of `name`, the
     /// client's or one the proxy sent for a statement origin lacked.
     pub(super) fn name_in_flight(&self, name: &str) -> bool {
-        self.closing.iter().any(|closing| closing == name)
+        (self.closing_all > 0 && !name.is_empty())
+            || self.closing.iter().any(|closing| closing == name)
             || self
                 .unanswered
                 .iter()
@@ -272,7 +289,7 @@ impl Session {
 
     /// Whether origin is certain to accept the Parse of `id` as far as its
     /// name goes: the unnamed statement always, a named one when neither a
-    /// statement nor another unanswered Parse has the name.
+    /// statement, another unanswered Parse nor a `PREPARE` has the name.
     pub(super) fn parse_certain(&self, id: StatementId) -> bool {
         let Some(statement) = self.statement(id) else {
             return false;
@@ -281,6 +298,7 @@ impl Session {
             return true;
         }
         !self.names.contains_key(&statement.name)
+            && !self.foreign.contains(&statement.name)
             && !self.unanswered.iter().any(|other| {
                 *other != id
                     && self
@@ -332,6 +350,10 @@ impl Session {
         let name = statement.name.clone();
         if origin && name.is_empty() {
             self.origin_unnamed = origin_holds.then_some(id);
+        }
+        if origin {
+            // Origin had no statement of the name, whatever a PREPARE did.
+            self.foreign.retain(|foreign| *foreign != name);
         }
         if !unanswered {
             return;
@@ -403,14 +425,50 @@ impl Session {
 
     // --- Close, portals ----------------------------------------------------
 
-    /// A Close of the statement called `name` was written to origin.
+    /// A Close or a `DEALLOCATE` of the statement called `name` was written
+    /// to origin.
     pub(super) fn close_sent(&mut self, name: &EcoString) {
         self.closing.push(name.clone());
     }
 
-    /// Origin skipped a Close of `name` on its way to a Sync.
+    /// Origin skipped or refused a Close or a `DEALLOCATE` of `name`.
     pub(super) fn close_skipped(&mut self, name: &str) {
         self.closing_remove(name);
+    }
+
+    /// A `DEALLOCATE ALL` or `DISCARD ALL` was written to origin.
+    pub(super) fn close_all_sent(&mut self) {
+        self.closing_all += 1;
+    }
+
+    /// Origin skipped or refused a `DEALLOCATE ALL` or `DISCARD ALL`.
+    pub(super) fn close_all_skipped(&mut self) {
+        self.closing_all = self.closing_all.saturating_sub(1);
+    }
+
+    /// Origin ran a `DEALLOCATE ALL` or `DISCARD ALL`: every named statement
+    /// is gone, origin's and the ones only the proxy held. A portal keeps
+    /// the statement it runs.
+    pub(super) fn statements_close_all(&mut self) {
+        self.closing_all = self.closing_all.saturating_sub(1);
+        self.foreign.clear();
+        let named: SmallVec<[EcoString; 8]> = self
+            .names
+            .keys()
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .collect();
+        for name in named {
+            self.statement_close(&name, false);
+        }
+    }
+
+    /// A `PREPARE name` was written to origin: origin may hold a statement
+    /// of that name from now on.
+    pub(super) fn prepare_sent(&mut self, name: &EcoString) {
+        if !self.foreign.contains(name) {
+            self.foreign.push(name.clone());
+        }
     }
 
     fn closing_remove(&mut self, name: &str) {
@@ -425,6 +483,7 @@ impl Session {
     pub(super) fn statement_close(&mut self, name: &str, origin: bool) {
         if origin {
             self.closing_remove(name);
+            self.foreign.retain(|foreign| foreign != name);
             if name.is_empty() {
                 self.origin_unnamed = None;
             }
@@ -730,6 +789,89 @@ mod tests {
         session.close_skipped("s2");
         assert!(!session.names_in_flight());
         assert_eq!(session.statement_bound("s2"), Some(id));
+    }
+
+    /// `DEALLOCATE ALL` and `DISCARD ALL` close every named statement, the
+    /// ones only the proxy holds included, once origin has run them.
+    #[test]
+    fn test_close_of_every_statement_waits_for_origin() {
+        let mut session = Session::new();
+        let present = prepared(&mut session, "s1", "select 1");
+        let local = session.parse_receive(statement("s2", "select 2"));
+        session.parse_accepted_locally(local);
+        let unnamed = prepared(&mut session, "", "select 3");
+
+        session.close_all_sent();
+        assert!(session.names_in_flight());
+        assert!(session.name_in_flight("s1"));
+        assert!(session.name_in_flight("never parsed"));
+        assert!(!session.name_in_flight(""));
+        assert_eq!(session.statement_bound("s1"), Some(present));
+
+        session.statements_close_all();
+        assert!(!session.names_in_flight());
+        assert_eq!(session.statement_bound("s1"), None);
+        assert_eq!(session.statement_bound("s2"), None);
+        assert_eq!(session.statement_bound(""), Some(unnamed));
+        assert_eq!(session.named_count(), 0);
+        assert!(session.statement(present).is_none());
+    }
+
+    #[test]
+    fn test_close_of_every_statement_origin_refuses_leaves_them() {
+        let mut session = Session::new();
+        let id = prepared(&mut session, "s1", "select 1");
+        session.close_all_sent();
+        session.close_all_skipped();
+        assert!(!session.names_in_flight());
+        assert_eq!(session.statement_bound("s1"), Some(id));
+    }
+
+    #[test]
+    fn test_portal_keeps_a_statement_closed_with_every_other() {
+        let mut session = Session::new();
+        let id = prepared(&mut session, "s1", "select 1");
+        session.portal_bind("p1".into(), portal(id));
+        session.close_all_sent();
+        session.statements_close_all();
+        assert_eq!(session.statement_bound("s1"), None);
+        assert!(session.portal_statement("p1").is_some());
+        session.portal_close("p1");
+        assert!(session.statement(id).is_none());
+    }
+
+    /// A name `PREPARE` may have taken is origin's to answer for, until
+    /// origin shows it free: by accepting a Parse of it, or by closing it.
+    #[test]
+    fn test_name_prepare_took_is_not_certain_until_origin_frees_it() {
+        let mut session = Session::new();
+        session.prepare_sent(&"s1".into());
+        session.prepare_sent(&"s2".into());
+        session.prepare_sent(&"s3".into());
+
+        let accepted = session.parse_receive(statement("s1", "select 1"));
+        assert!(!session.parse_certain(accepted));
+        session.parse_sent(accepted);
+        session.parse_answered(accepted);
+        session.statement_close("s1", true);
+        let again = session.parse_receive(statement("s1", "select 1"));
+        assert!(session.parse_certain(again));
+
+        let refused = session.parse_receive(statement("s2", "select 2"));
+        session.parse_sent(refused);
+        session.parse_refused(refused);
+        let again = session.parse_receive(statement("s2", "select 2"));
+        assert!(!session.parse_certain(again));
+        session.parse_skipped(again);
+        session.close_sent(&"s2".into());
+        session.statement_close("s2", true);
+        let again = session.parse_receive(statement("s2", "select 2"));
+        assert!(session.parse_certain(again));
+
+        session.close_all_sent();
+        session.statements_close_all();
+        let freed = session.parse_receive(statement("s3", "select 3"));
+        assert!(session.parse_certain(freed));
     }
 
     #[test]

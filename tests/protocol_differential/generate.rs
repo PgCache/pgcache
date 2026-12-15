@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use crate::script::{Flight, Message, Name, Parameter, Portal, SLOTS, Script, SimpleQuery, Sql};
+use crate::script::{
+    Flight, Message, Name, Parameter, Portal, SLOTS, Script, SessionSql, SimpleQuery, Sql,
+};
 
 /// The batch shapes of the clients the proxy is known to meet, and the
 /// sequences that have diverged before. Flights only: each is replayed cold,
@@ -81,6 +83,38 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
     (
         "statement origin refuses, then one it accepts",
         "P:_:X1 B:_:i0 E S | P:_:R1:t B:_:I0 E S",
+    ),
+    (
+        "statement only the proxy holds, deallocated and its name parsed again",
+        "P:s1:R1:t DS:s1 S | CS:s1 S | P:s1:R1:t S | Q:dealloc:s1 | P:s1:R1:t S | B:s1:I0 E S | CS:s1 S",
+    ),
+    (
+        "Bind of a statement SQL deallocated",
+        "P:s1:R1:t S | B:s1:I0 E S | Q:dealloc:s1 | B:s1:I0 E S",
+    ),
+    (
+        "Bind pipelined behind DEALLOCATE ALL",
+        "P:s1:R1:t S | B:s1:I0 E S | Q:dealloc:all + B:s1:I0 E S",
+    ),
+    (
+        "DISCARD ALL between two uses of a name",
+        "P:s1:R1:t S | B:s1:I0 E S | Q:discard | B:s1:I0 E S | P:s1:R1:t S | B:s1:I0 E S | CS:s1 S",
+    ),
+    (
+        "SQL EXECUTE of a statement only the proxy holds",
+        "P:s1:R1:t DS:s1 S | CS:s1 S | P:s1:R1:t S | Q:exec:s1:0 | CS:s1 S",
+    ),
+    (
+        "Parse of a name SQL PREPARE took",
+        "P:s1:R1:t DS:s1 S | CS:s1 S | Q:prepare:s1 | P:s1:R1:t S | B:s1:I0 E S | CS:s1 S",
+    ),
+    (
+        "portal the cache ran, closed by SQL",
+        "Q:begin | P:s1:R1:t S | B:s1:I0>p1 E>p1 S | Q:close:p1 | E>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "portal the cache ran, fetched from by SQL",
+        "Q:begin | P:s1:R1:t S | B:s1:I0>p1 E>p1 S | Q:fetch:p1 | Q:close:all | Q:rollback | CS:s1 S",
     ),
     (
         "Bind with no parameter value",
@@ -567,6 +601,42 @@ impl Builder<'_> {
         self.flight_end();
     }
 
+    /// A named statement the client has parsed, most of the time.
+    fn name_named(&mut self) -> Name {
+        match self.name_known() {
+            Name::Unnamed => self.rng.weighted(&[(60, Name::S1), (40, Name::S2)]),
+            name @ (Name::S1 | Name::S2 | Name::S3) => name,
+        }
+    }
+
+    /// SQL that names a statement or a portal, where a message would.
+    fn session_sql_push(&mut self) {
+        let sql = match self.rng.below(100) {
+            0..25 => {
+                let name = self.name_named();
+                self.statements.remove(&name);
+                SessionSql::Deallocate(name)
+            }
+            25..35 => {
+                self.statements.retain(|name, _| *name == Name::Unnamed);
+                SessionSql::DeallocateAll
+            }
+            35..43 => {
+                self.statements.retain(|name, _| *name == Name::Unnamed);
+                SessionSql::DiscardAll
+            }
+            43..63 => SessionSql::Execute(self.name_named(), self.slot()),
+            63..73 => SessionSql::Prepare(self.name_named()),
+            73..83 => SessionSql::Fetch,
+            83..93 => SessionSql::ClosePortal,
+            _ => SessionSql::CloseAll,
+        };
+        self.current
+            .messages
+            .push(Message::Query(SimpleQuery::Session(sql)));
+        self.flight_end();
+    }
+
     /// One group of messages up to its Sync, perhaps flushed or split across
     /// writes on the way; or one simple Query.
     fn group_push(&mut self) {
@@ -592,6 +662,10 @@ impl Builder<'_> {
         }
         if self.rng.chance(10) {
             self.query_push();
+            return;
+        }
+        if self.rng.chance(7) {
+            self.session_sql_push();
             return;
         }
         for _ in 0..1 + self.rng.below(4) {

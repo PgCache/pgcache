@@ -4,6 +4,7 @@
 //! does not recognize classifies as a connection-scoped write — the failure
 //! direction is always "assume it wrote", never "assume it didn't".
 
+use std::ffi::c_char;
 use std::sync::Arc;
 
 use ecow::EcoString;
@@ -19,8 +20,8 @@ use crate::query::constraints::{ColumnConstraintKind, ConstraintValue, TableCons
 use crate::query::guc::Guc;
 use crate::query::write::{
     CustomSettingEffect, CustomSettingEffects, DeleteStatement, INSERT_MAX_ROWS, InsertRow,
-    InsertStatement, IsolationEffect, IsolationLevel, RelationRef, SetAssignments, SettingsEffect,
-    TransactionBoundary, UpdateStatement, WriteClass, WriteComparisons, WriteValue,
+    InsertStatement, IsolationEffect, IsolationLevel, RelationRef, SessionEffect, SetAssignments,
+    SettingsEffect, TransactionBoundary, UpdateStatement, WriteClass, WriteComparisons, WriteValue,
 };
 
 /// Classification of a non-SELECT root statement.
@@ -303,6 +304,77 @@ pub(super) unsafe fn non_select_classify(stmt: NodePtr) -> NonSelectClass {
             // ExecuteStmt runs a SQL-level prepared statement whose body may be
             // DML. Everything else (DDL, CALL, DO, unknown) is a potential write.
             _ => Write(WriteClass::Connection),
+        }
+    }
+}
+
+/// The prepared statement or cursor a root statement names. The parser has
+/// already folded the name's case and cut it to an identifier's length, so
+/// it compares with a protocol name byte for byte.
+pub(super) unsafe fn session_effect_classify(stmt: NodePtr) -> SessionEffect {
+    unsafe {
+        let named = |name: *const c_char, one: fn(EcoString) -> SessionEffect| {
+            if name.is_null() {
+                SessionEffect::None
+            } else {
+                one(cstr(name).into())
+            }
+        };
+        match node_tag(stmt) {
+            pg::NodeTag_T_PrepareStmt => named(
+                (*cast::<pg::PrepareStmt>(stmt)).name,
+                SessionEffect::StatementPrepare,
+            ),
+            pg::NodeTag_T_ExecuteStmt => named(
+                (*cast::<pg::ExecuteStmt>(stmt)).name,
+                SessionEffect::StatementUse,
+            ),
+            pg::NodeTag_T_DeallocateStmt => {
+                let name = (*cast::<pg::DeallocateStmt>(stmt)).name;
+                if name.is_null() {
+                    SessionEffect::StatementsCloseAll
+                } else {
+                    SessionEffect::StatementClose(cstr(name).into())
+                }
+            }
+            pg::NodeTag_T_DiscardStmt
+                if (*cast::<pg::DiscardStmt>(stmt)).target == pg::DiscardMode_DISCARD_ALL =>
+            {
+                SessionEffect::StatementsCloseAll
+            }
+            pg::NodeTag_T_FetchStmt => named(
+                (*cast::<pg::FetchStmt>(stmt)).portalname,
+                SessionEffect::PortalUse,
+            ),
+            pg::NodeTag_T_ClosePortalStmt => {
+                let name = (*cast::<pg::ClosePortalStmt>(stmt)).portalname;
+                if name.is_null() {
+                    SessionEffect::PortalsCloseAll
+                } else {
+                    SessionEffect::PortalClose(cstr(name).into())
+                }
+            }
+            // `EXPLAIN EXECUTE name`, `CREATE TABLE … AS EXECUTE name`.
+            pg::NodeTag_T_ExplainStmt => {
+                nested_execute_effect((*cast::<pg::ExplainStmt>(stmt)).query as NodePtr)
+            }
+            pg::NodeTag_T_CreateTableAsStmt => {
+                nested_execute_effect((*cast::<pg::CreateTableAsStmt>(stmt)).query as NodePtr)
+            }
+            _ => SessionEffect::None,
+        }
+    }
+}
+
+/// The statement an `EXECUTE` wrapped in another statement runs.
+unsafe fn nested_execute_effect(query: NodePtr) -> SessionEffect {
+    unsafe {
+        if query.is_null() {
+            return SessionEffect::None;
+        }
+        match node_tag(query) {
+            pg::NodeTag_T_ExecuteStmt | pg::NodeTag_T_ExplainStmt => session_effect_classify(query),
+            _ => SessionEffect::None,
         }
     }
 }

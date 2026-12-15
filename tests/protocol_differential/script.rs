@@ -22,6 +22,9 @@
 //! | `S`, `H` | Sync, Flush |
 //! | `Q:1`, `Q:<sql>:<slot>` | simple Query |
 //! | `Q:begin`, `Q:commit`, `Q:rollback` | simple Query on the transaction block |
+//! | `Q:prepare:<name>`, `Q:exec:<name>:<slot>` | `PREPARE`, `EXECUTE` of a named statement |
+//! | `Q:dealloc:<name>`, `Q:dealloc:all`, `Q:discard` | `DEALLOCATE`, `DISCARD ALL` |
+//! | `Q:fetch:p1`, `Q:close:p1`, `Q:close:all` | `FETCH`, `CLOSE` on the portal `p1`, `CLOSE ALL` |
 //!
 //! A name is `_` (unnamed), `s1`, `s2` or `s3`. `DP`, `B`, `E` and `CP` act
 //! on the unnamed portal, or on `p1` with `>p1` appended (`E:1>p1`). A
@@ -196,6 +199,24 @@ pub(crate) enum Parameter {
     Invalid,
 }
 
+/// SQL that names a prepared statement or a portal, as the protocol's own
+/// messages do. A statement here is a named one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionSql {
+    /// `prepare <name> as select 1`.
+    Prepare(Name),
+    /// `execute <name>(<the id of a slot>)`.
+    Execute(Name, u8),
+    Deallocate(Name),
+    DeallocateAll,
+    DiscardAll,
+    /// `fetch 1 from p1`.
+    Fetch,
+    /// `close p1`.
+    ClosePortal,
+    CloseAll,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SimpleQuery {
     One,
@@ -203,6 +224,7 @@ pub(crate) enum SimpleQuery {
     Begin,
     Commit,
     Rollback,
+    Session(SessionSql),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,7 +311,10 @@ impl Script {
                     Message::Parse {
                         sql: Sql::Touch,
                         ..
-                    } | Message::Query(SimpleQuery::Statement(Sql::Touch, _))
+                    } | Message::Query(
+                        SimpleQuery::Statement(Sql::Touch, _)
+                            | SimpleQuery::Session(SessionSql::Execute(..))
+                    )
                 )
             })
     }
@@ -347,6 +372,16 @@ impl fmt::Display for Message {
             Message::Query(SimpleQuery::Begin) => f.write_str("Q:begin"),
             Message::Query(SimpleQuery::Commit) => f.write_str("Q:commit"),
             Message::Query(SimpleQuery::Rollback) => f.write_str("Q:rollback"),
+            Message::Query(SimpleQuery::Session(sql)) => match sql {
+                SessionSql::Prepare(name) => write!(f, "Q:prepare:{}", name.code()),
+                SessionSql::Execute(name, slot) => write!(f, "Q:exec:{}:{slot}", name.code()),
+                SessionSql::Deallocate(name) => write!(f, "Q:dealloc:{}", name.code()),
+                SessionSql::DeallocateAll => f.write_str("Q:dealloc:all"),
+                SessionSql::DiscardAll => f.write_str("Q:discard"),
+                SessionSql::Fetch => f.write_str("Q:fetch:p1"),
+                SessionSql::ClosePortal => f.write_str("Q:close:p1"),
+                SessionSql::CloseAll => f.write_str("Q:close:all"),
+            },
         }
     }
 }
@@ -401,6 +436,18 @@ fn parameter_parse(text: &str) -> Result<Parameter, String> {
         "I" => Ok(Parameter::IntBinary(slot)),
         "n" => Ok(Parameter::Name(slot)),
         _ => Err(format!("unknown parameter {text:?}")),
+    }
+}
+
+fn session_query(sql: SessionSql) -> Message {
+    Message::Query(SimpleQuery::Session(sql))
+}
+
+/// A name SQL can spell: not the unnamed statement's.
+fn named_parse(text: &str) -> Result<Name, String> {
+    match name_parse(text)? {
+        Name::Unnamed => Err(format!("{text:?} names no statement in SQL")),
+        name @ (Name::S1 | Name::S2 | Name::S3) => Ok(name),
     }
 }
 
@@ -475,6 +522,16 @@ impl FromStr for Message {
             ["Q", "begin"] => Message::Query(SimpleQuery::Begin),
             ["Q", "commit"] => Message::Query(SimpleQuery::Commit),
             ["Q", "rollback"] => Message::Query(SimpleQuery::Rollback),
+            ["Q", "discard"] => session_query(SessionSql::DiscardAll),
+            ["Q", "dealloc", "all"] => session_query(SessionSql::DeallocateAll),
+            ["Q", "dealloc", name] => session_query(SessionSql::Deallocate(named_parse(name)?)),
+            ["Q", "prepare", name] => session_query(SessionSql::Prepare(named_parse(name)?)),
+            ["Q", "exec", name, slot] => {
+                session_query(SessionSql::Execute(named_parse(name)?, slot_parse(slot)?))
+            }
+            ["Q", "fetch", "p1"] => session_query(SessionSql::Fetch),
+            ["Q", "close", "p1"] => session_query(SessionSql::ClosePortal),
+            ["Q", "close", "all"] => session_query(SessionSql::CloseAll),
             ["Q", sql, slot] => {
                 Message::Query(SimpleQuery::Statement(sql_parse(sql)?, slot_parse(slot)?))
             }
@@ -532,10 +589,11 @@ impl FromStr for Script {
 fn test_script_text_round_trips() {
     let text = "warm x3: P:_:R1:t DS:_ B:_:I0:bt E S | B:s2:n1 DP E H + CS:s2 CP S | Q:1 + Q:R2:1 \
                 | B:_:- E S | Q:begin | P:s1:R4 B:s1:x>p1 DP>p1 E:2>p1 S | E>p1 CP>p1 S \
-                | Q:W1:0 + Q:commit | Q:rollback";
+                | Q:W1:0 + Q:commit | Q:rollback | Q:prepare:s3 | Q:exec:s3:1 + Q:dealloc:s3 \
+                | Q:dealloc:all | Q:discard | Q:fetch:p1 | Q:close:p1 + Q:close:all";
     let script: Script = text.parse().expect("parse the script");
     assert_eq!(script.to_string(), text);
-    assert_eq!(script.flights.len(), 12);
+    assert_eq!(script.flights.len(), 20);
     assert!(script.flights[1].messages.contains(&Message::Flush));
 }
 
@@ -546,5 +604,7 @@ fn test_script_text_rejects_an_unknown_token() {
     assert!("cold x1: E:0 S".parse::<Script>().is_err());
     assert!("cold x1: S>p1".parse::<Script>().is_err());
     assert!("cold x1: E>p2 S".parse::<Script>().is_err());
+    assert!("cold x1: Q:dealloc:_".parse::<Script>().is_err());
+    assert!("cold x1: Q:close:p2".parse::<Script>().is_err());
     assert!("P:_:R1 S".parse::<Script>().is_err());
 }
