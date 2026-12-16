@@ -10,7 +10,10 @@
 //! each in [`Guc::ALL`] order) whenever something is unknown; the probe's own
 //! `ReadyForQuery` status says whether the sample is the session's value or
 //! the open block's. In between, the analyzer's [`SettingsEffect`] of each
-//! forwarded statement marks what it may have changed, in which scope.
+//! forwarded statement marks what it may have changed, in which scope. A
+//! custom setting's value is also read off the statement that sets it, when
+//! the statement carries one: taken on the statement's word, and given back
+//! to the probe if origin answers with an error (PGC-695).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,15 +35,20 @@ use crate::query::write::{CustomSettingEffect, IsolationLevel, SettingsEffect};
 pub(crate) enum SettingValue {
     Unknown,
     Known(EcoString),
+    /// A session value read off a statement as it was forwarded (PGC-695).
+    /// It holds unless origin rolls that statement back, so an error from
+    /// origin sends it back to a probe; `Known` is what origin itself said.
+    Stated(EcoString),
     /// A custom setting the session never set (PGC-113): origin errors on
     /// its name, or reads NULL with `missing_ok`. Never a fixed setting's.
     Unset,
 }
 
 impl SettingValue {
+    /// The value, whether origin gave it or a statement did.
     fn known(&self) -> Option<&str> {
         match self {
-            Self::Known(value) => Some(value),
+            Self::Known(value) | Self::Stated(value) => Some(value),
             Self::Unknown | Self::Unset => None,
         }
     }
@@ -109,7 +117,9 @@ impl SettingState {
     /// A statement set this setting to a value the proxy read off it. A
     /// block-scoped value is the block's; a session-scoped one made inside
     /// a block is also the block's, while the session value is left to a
-    /// probe after the block, since a rollback would undo it.
+    /// probe after the block, since a rollback would undo it. A block value
+    /// is not doubted: an error fails the block, which then serves nothing
+    /// until its end drops the value.
     fn value_set(&mut self, value: EcoString, local: bool, in_block: bool, seq: u64) {
         if local {
             self.placeholder_define(seq);
@@ -126,7 +136,7 @@ impl SettingState {
             if in_block {
                 self.session_unknown_mark(seq);
             } else {
-                self.session = SettingValue::Known(value);
+                self.session = SettingValue::Stated(value);
             }
         }
     }
@@ -140,7 +150,7 @@ impl SettingState {
     /// value for: origin reads it as the empty string from then on, after the
     /// block too, not as absent. The probe samples it rather than assume so.
     fn placeholder_define(&mut self, seq: u64) {
-        if !matches!(self.session, SettingValue::Known(_)) {
+        if self.session.known().is_none() {
             self.session_unknown_mark(seq);
         }
     }
@@ -638,7 +648,9 @@ impl SessionSettings {
         in_block: bool,
     ) -> SessionTermContext {
         let custom = |name: &EcoString| match self.custom.get(name).map(|s| s.effective(in_block)) {
-            Some(SettingValue::Known(value)) => CustomSettingValue::Known(value.clone()),
+            Some(SettingValue::Known(value) | SettingValue::Stated(value)) => {
+                CustomSettingValue::Known(value.clone())
+            }
             Some(SettingValue::Unset) => CustomSettingValue::Unset,
             Some(SettingValue::Unknown) | None => CustomSettingValue::Unknown,
         };
@@ -664,8 +676,8 @@ impl SessionSettings {
     }
 
     /// Forwarded statements changed custom settings (`SET app.x`,
-    /// `set_config('app.x', …)`, `RESET app.x`). A literal value is known at
-    /// once; anything else is unknown until probed. A block-scoped change
+    /// `set_config('app.x', …)`, `RESET app.x`). A value the statement carries
+    /// is taken at once; anything else is unknown until probed. A block-scoped change
     /// outside a block changes no value, but defines the setting all the same.
     pub(crate) fn custom_effects_apply(&mut self, effects: &[CustomSettingEffect], in_block: bool) {
         self.mutation_seq += 1;
@@ -749,7 +761,25 @@ impl SessionSettings {
     /// The session isolation default as a parsed `SET` established it.
     pub(crate) fn isolation_known_set(&mut self, level: IsolationLevel) {
         self.state_mut(Guc::DefaultTransactionIsolation).session =
-            SettingValue::Known(isolation_setting_text(level).into());
+            SettingValue::Stated(isolation_setting_text(level).into());
+        self.views_rederive();
+    }
+
+    /// Origin answered a request with an error. Outside a block that rolls
+    /// back every statement of the request, a `SET` among them included, so
+    /// each session value a statement stated is read again by a probe.
+    pub(crate) fn stated_values_revoke(&mut self) {
+        let stated = |state: &SettingState| matches!(state.session, SettingValue::Stated(_));
+        if !self.states.iter().chain(self.custom.values()).any(stated) {
+            return;
+        }
+        self.mutation_seq += 1;
+        let seq = self.mutation_seq;
+        for state in self.states.iter_mut().chain(self.custom.values_mut()) {
+            if stated(state) {
+                state.session_unknown_mark(seq);
+            }
+        }
         self.views_rederive();
     }
 
@@ -854,7 +884,7 @@ impl SessionSettings {
         let in_block_value = self.state(Guc::SearchPath).block.as_ref();
         let effective = in_block_value.unwrap_or(&self.state(Guc::SearchPath).session);
         let (search_path, write_search_path) = match effective {
-            SettingValue::Known(value) => {
+            SettingValue::Known(value) | SettingValue::Stated(value) => {
                 let parsed = SearchPath::parse(value);
                 let state = SearchPathState::resolved(&parsed, self.user_for_search_path());
                 let user_certain =
@@ -1538,6 +1568,110 @@ mod tests {
         );
         assert!(!settings.probe_needed(false));
     }
+
+    /// (PGC-695) A session value read off a statement is given up when
+    /// origin answers with an error, which may have rolled the statement
+    /// back: a probe injected after the error reads it again, and one
+    /// injected before does not fill it. A value origin gave stays.
+    #[test]
+    fn test_stated_session_value_is_read_again_after_an_error() {
+        let tenant = EcoString::from("app.tenant");
+        let region = EcoString::from("app.region");
+        let value_at = |settings: &SessionSettings, name: &EcoString| {
+            settings
+                .session_term_context(std::slice::from_ref(name), false)
+                .settings
+                .remove(0)
+                .1
+        };
+        let mut settings = all_known(TransactionStatus::Idle);
+        settings.custom_require(std::slice::from_ref(&region));
+        let mut columns = sample("public");
+        columns.push(Some("eu".into()));
+        settings.probe_sql();
+        settings.probe_apply(&columns, TransactionStatus::Idle, settings.probe_seq());
+
+        let before = settings.probe_seq();
+        settings.custom_effects_apply(
+            &[CustomSettingEffect {
+                name: tenant.clone(),
+                value: Some("2".into()),
+                parameter: None,
+                local: false,
+            }],
+            false,
+        );
+        settings.isolation_known_set(IsolationLevel::Serializable);
+        assert_eq!(
+            value_at(&settings, &tenant),
+            CustomSettingValue::Known("2".into())
+        );
+        assert!(!settings.probe_needed(false));
+
+        settings.stated_values_revoke();
+        assert_eq!(value_at(&settings, &tenant), CustomSettingValue::Unknown);
+        assert_eq!(settings.isolation(), IsolationState::Unknown);
+        assert_eq!(
+            value_at(&settings, &region),
+            CustomSettingValue::Known("eu".into()),
+            "origin's own value stays"
+        );
+        assert!(settings.probe_needed(false));
+
+        let mut columns = sample("public");
+        columns.extend([Some("eu".into()), Some("1".into())]);
+        settings.probe_sql();
+        settings.probe_apply(&columns, TransactionStatus::Idle, before);
+        assert_eq!(
+            value_at(&settings, &tenant),
+            CustomSettingValue::Unknown,
+            "a sample taken before the error"
+        );
+        settings.probe_apply(&columns, TransactionStatus::Idle, settings.probe_seq());
+        assert_eq!(
+            value_at(&settings, &tenant),
+            CustomSettingValue::Known("1".into())
+        );
+        assert_eq!(
+            settings.isolation(),
+            IsolationState::Known(IsolationLevel::ReadCommitted)
+        );
+
+        // Nothing stated: an error changes nothing and costs no probe.
+        let seq = settings.probe_seq();
+        settings.stated_values_revoke();
+        assert_eq!(settings.probe_seq(), seq);
+        assert!(!settings.probe_needed(false));
+    }
+
+    /// (PGC-695) A block value read off a statement is not given up by an
+    /// error: the failed block serves nothing, and its end drops the value.
+    #[test]
+    fn test_block_value_outlasts_an_error() {
+        let tenant = EcoString::from("app.tenant");
+        let set = |value: &str, local: bool| CustomSettingEffect {
+            name: tenant.clone(),
+            value: Some(value.into()),
+            parameter: None,
+            local,
+        };
+        let mut settings = all_known(TransactionStatus::Idle);
+        settings.custom_effects_apply(&[set("1", false)], false);
+        settings.custom_effects_apply(&[set("2", true)], true);
+        settings.stated_values_revoke();
+        assert_eq!(
+            settings
+                .session_term_context(std::slice::from_ref(&tenant), true)
+                .settings,
+            vec![(tenant.clone(), CustomSettingValue::Known("2".into()))]
+        );
+        assert!(!settings.probe_needed(true));
+        assert!(
+            settings.probe_needed(false),
+            "the session value is read again"
+        );
+    }
+
     /// (PGC-691) A block value forwarded behind a block-opening statement is
     /// the next block's: the end of the block before it leaves it alone.
     #[test]

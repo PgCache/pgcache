@@ -15,6 +15,7 @@ use crate::pg::protocol::backend::{
 };
 use crate::proxy::egress::SlotId;
 use crate::proxy::exchange::{Destination, FramesEnd, OriginMessage, ProbeKind, Reply};
+use crate::proxy::session_settings::SessionSettings;
 
 /// An empty simple Query.
 const EMPTY_QUERY_MESSAGE: [u8; 6] = [b'Q', 0, 0, 0, 5, 0];
@@ -287,6 +288,13 @@ impl ConnectionState {
         self.skipped_effects_apply();
         if routed.group_failed {
             self.extended.group_failed = true;
+        }
+        // Outside a block an error rolls back every statement of its
+        // request. A probe's request holds none of the client's.
+        if msg.message_type == PgBackendMessageType::ErrorResponse
+            && routed.to != Destination::Probe
+        {
+            self.session_settings_update(SessionSettings::stated_values_revoke);
         }
 
         let request_answered = match routed.to {

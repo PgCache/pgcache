@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use smallvec::SmallVec;
 use tokio_util::bytes::BytesMut;
 use tracing::debug;
 
@@ -12,9 +13,10 @@ use crate::{
         query_tree_has_volatile_function_except,
     },
     catalog::{FunctionCatalog, schema_is_builtin},
-    query::ast::rope::{Function, NodeKind, QueryTree, View},
+    query::ast::rope::{Body, Function, NodeKind, QueryTree, SelectItem, View},
     query::ast::{
-        AstError, LiteralValue, RawStatement, statement_convert_raw, statement_session_effect_raw,
+        AstError, LiteralValue, NodeId, RawStatement, statement_convert_raw,
+        statement_session_effect_raw,
     },
     query::guc::Guc,
     query::write::{
@@ -23,15 +25,48 @@ use crate::{
     },
 };
 
+/// The select-list expressions origin evaluates once whenever it runs the
+/// statement: those of a `SELECT` with nothing that can leave it without a
+/// row (no FROM, WHERE, GROUP BY, HAVING, LIMIT, OFFSET, CTE or set
+/// operation). An expression nested in one of them may be skipped (a `CASE`
+/// branch, a `COALESCE` argument), as may any expression elsewhere.
+fn select_items_certain(tree: &QueryTree) -> SmallVec<[NodeId; 4]> {
+    let query = tree.root();
+    let Body::Select(select) = query.body() else {
+        return SmallVec::new();
+    };
+    let conditional = query.ctes().len() > 0
+        || query.has_limit()
+        || select.from().len() > 0
+        || select.where_clause().is_some()
+        || select.group_by().len() > 0
+        || select.having().is_some();
+    if conditional {
+        return SmallVec::new();
+    }
+    select
+        .items()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| match item {
+            SelectItem::Expr(item) => Some(item.expr().id()),
+            SelectItem::Star(_) => None,
+        })
+        .collect()
+}
+
 /// The settings effect of the `set_config` calls in a converted statement:
 /// each call with a literal name touches that setting (an untracked name is
-/// a custom setting, with its value when that is a literal too), scoped by
-/// a literal `is_local`; a bound or computed `is_local` leaves the value
-/// unknown and lasting, the probe deciding. A call whose name is not a
-/// literal, or a `set_config` of another schema (a user's function the
-/// text scan matched), may change anything. The caller only asks when the
-/// text mentions `set_config`, so finding no call means it hides somewhere
-/// the converter does not model and the answer is likewise everything.
+/// a custom setting), scoped by a literal `is_local`; a bound or computed
+/// `is_local` leaves the value unknown and lasting, the probe deciding. A
+/// custom setting's value is read off the call (a literal, or a parameter
+/// resolved at Execute) only where origin is certain to evaluate it
+/// (PGC-695): a call it skips sets nothing and reports no error. A call
+/// whose name is not a literal, or a `set_config` of another schema (a
+/// user's function the text scan matched), may change anything. The caller
+/// only asks when the text mentions `set_config`, so finding no call means
+/// it hides somewhere the converter does not model and the answer is
+/// likewise everything.
 fn set_config_calls_effect(tree: &QueryTree) -> SetConfigEffects {
     let unknown = SetConfigEffects {
         settings: SettingsEffect::all(),
@@ -41,6 +76,7 @@ fn set_config_calls_effect(tree: &QueryTree) -> SetConfigEffects {
     let mut settings = SettingsEffect::NONE;
     let mut custom = CustomSettingEffects::new();
     let mut calls = 0usize;
+    let certain = select_items_certain(tree);
     for position in tree.root().node_ref().subtree() {
         let NodeKind::Function { schema, name, .. } = position.kind() else {
             continue;
@@ -66,7 +102,7 @@ fn set_config_calls_effect(tree: &QueryTree) -> SetConfigEffects {
         } else {
             // Without a literal `is_local` the scope is unknown, and so is
             // the setting.
-            let value = value.filter(|_| local.is_some());
+            let value = value.filter(|_| local.is_some() && certain.contains(&position.id()));
             let parameter = value.and_then(|value| value.placeholder());
             let value = match value.and_then(|value| value.literal()) {
                 Some(LiteralValue::String(value)) => Some(value.clone()),
@@ -652,6 +688,67 @@ mod tests {
         for (sql, expected) in cases {
             assert_eq!(custom_settings_of(sql), expected, "{sql}");
         }
+    }
+
+    /// PGC-695: a `set_config` value is read off the call only where origin
+    /// is certain to evaluate it, as a select-list item of a `SELECT` that
+    /// always yields its row. Anywhere else the setting is named without a
+    /// value, for the probe to read.
+    #[test]
+    fn test_analyze_set_config_value_only_where_the_call_must_run() {
+        let call = "set_config('app.tenant', '7', false)";
+        let stated = |sql: &str| {
+            custom_settings_of(sql)
+                .into_iter()
+                .map(|effect| {
+                    (
+                        effect.value.is_some() || effect.parameter.is_some(),
+                        effect.local,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let certain = [
+            format!("SELECT {call}"),
+            format!("SELECT {call} AS tenant, 1"),
+            format!("SELECT DISTINCT {call} ORDER BY 1"),
+            "SELECT set_config('app.tenant', $1, false)".to_owned(),
+            format!("SELECT {call}, 1/(SELECT 0)"),
+        ];
+        for sql in certain {
+            assert_eq!(stated(&sql), vec![(true, false)], "{sql}");
+        }
+        let skippable = [
+            format!("SELECT {call} WHERE false"),
+            format!("SELECT {call} FROM t WHERE id = 99"),
+            format!("SELECT {call} FROM t"),
+            format!("SELECT {call} LIMIT 0"),
+            format!("SELECT {call} OFFSET 1"),
+            format!("SELECT {call} HAVING false"),
+            format!("SELECT CASE WHEN false THEN {call} END"),
+            format!("SELECT coalesce('x', {call})"),
+            format!("SELECT ({call})::text"),
+            format!("SELECT (SELECT {call})"),
+            format!("WITH x AS (SELECT {call}) SELECT 1"),
+            format!("WITH x AS (SELECT 1) SELECT {call}"),
+            format!("SELECT {call} UNION ALL SELECT 'x'"),
+            "SELECT set_config('app.tenant', $1, false) WHERE false".to_owned(),
+        ];
+        for sql in skippable {
+            assert_eq!(stated(&sql), vec![(false, false)], "{sql}");
+        }
+        assert_eq!(
+            stated("SELECT set_config('app.tenant', '7', true) FROM t WHERE id = 99"),
+            vec![(false, true)],
+            "the scope is still the call's"
+        );
+        // Each call by its own position.
+        assert_eq!(
+            stated(&format!(
+                "SELECT {call}, coalesce('x', set_config('app.region', 'eu', true))"
+            )),
+            vec![(true, false), (false, true)]
+        );
     }
 
     #[test]
