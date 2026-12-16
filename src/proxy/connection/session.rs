@@ -216,6 +216,11 @@ impl Session {
         self.portals.get(name)
     }
 
+    /// Whether the cache ran a portal the session still holds.
+    pub(super) fn portal_local_any(&self) -> bool {
+        self.portals.values().any(|portal| portal.local_only)
+    }
+
     /// The portal called `name` and the statement it binds.
     pub(super) fn portal_statement(&self, name: &str) -> Option<(&Portal, &Statement)> {
         let portal = self.portals.get(name)?;

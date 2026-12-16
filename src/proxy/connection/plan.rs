@@ -6,7 +6,8 @@
 //!    skip it, and the group's Sync is answered;
 //! 2. a statement name in the unit is waiting on origin's answer to an
 //!    earlier Parse or Close, the client's or a Parse the proxy sent for a
-//!    statement origin lacked: the unit waits for it;
+//!    statement origin lacked, or the unit uses a portal only the proxy
+//!    holds while origin owes a reply: the unit waits for it;
 //! 3. origin holds part of the group: the unit goes to origin;
 //! 4. the proxy can answer every frame itself (Close of a statement origin
 //!    does not hold, Parse and Describe from a stored description);
@@ -55,7 +56,7 @@ impl ConnectionState {
             return;
         }
         if self.unit_waits() {
-            trace!("net: unit waits for origin's answer to an earlier Parse or Close");
+            trace!("net: unit waits for origin to settle what it names");
             self.extended.held = Some(end);
             self.proxy_mode = ProxyMode::OriginSettle;
             return;
@@ -74,8 +75,9 @@ impl ConnectionState {
         self.exchanges.proxy_sync_pending() || (self.extended.held.is_some() && self.unit_waits())
     }
 
-    /// Whether the unit names a statement origin has yet to settle. Only
-    /// while a reply is on its way: with none, waiting would change nothing.
+    /// Whether the unit names a statement or a portal origin has yet to
+    /// settle. Only while a reply is on its way: with none, waiting would
+    /// change nothing.
     fn unit_waits(&self) -> bool {
         !self.exchanges.is_empty() && self.unit_speculative()
     }

@@ -28,7 +28,13 @@ impl ConnectionState {
                 }
             }
             SessionEffect::PortalUse(name) | SessionEffect::PortalClose(name) => {
-                let bring = self.portal_bring(name);
+                // A reply still on its way may show the portal's transaction
+                // ended: origin answers for itself then.
+                let bring = self
+                    .exchanges
+                    .is_empty()
+                    .then(|| self.portal_bring(name))
+                    .flatten();
                 self.extended.buffer_get_or_create().portal_use(name, bring);
             }
             SessionEffect::None

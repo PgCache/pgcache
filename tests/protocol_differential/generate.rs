@@ -117,6 +117,50 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "Q:begin | P:s1:R1:t S | B:s1:I0>p1 E>p1 S | Q:fetch:p1 | Q:close:all | Q:rollback | CS:s1 S",
     ),
     (
+        "portal the cache ran, run behind a group origin finished (generated seed 3429)",
+        "P:s1:R1:t S | B:s1:I0>p1 E>p1 B:s1:I1 E S + E>p1 S | CS:s1 S",
+    ),
+    (
+        "portal the cache ran, bound again behind a group origin finished",
+        "P:s1:R1:t S | B:s1:I0>p1 E>p1 B:s1:I1 E S + B:s1:I0>p1 E>p1 S | CS:s1 S",
+    ),
+    (
+        "portal the cache ran, described behind a group origin finished",
+        "P:s1:R1:t S | B:s1:I0>p1 E>p1 B:s1:I1 E S + DP>p1 S | CS:s1 S",
+    ),
+    (
+        "portal the cache ran, run behind the group the cache answered",
+        "P:s1:R1:t S | B:s1:I0>p1 E>p1 S + E>p1 S | CS:s1 S",
+    ),
+    (
+        "portal the cache ran in a block, run behind its commit",
+        "P:s1:R1:t S | Q:begin | B:s1:I0>p1 E>p1 S | Q:commit + E>p1 S | CS:s1 S",
+    ),
+    (
+        "portal the cache ran in a block, run behind its commit in one write",
+        "P:s1:R1:t S | Q:begin | B:s1:I0>p1 E>p1 S + Q:commit + E>p1 S | CS:s1 S",
+    ),
+    (
+        "portal the cache ran in a block, run behind its rollback",
+        "P:s1:R1:t S | Q:begin | B:s1:I0>p1 E>p1 S | Q:rollback + E>p1 S | CS:s1 S",
+    ),
+    (
+        "portal the cache ran in a block, bound again behind its commit",
+        "P:s1:R1:t S | Q:begin | B:s1:I0>p1 E>p1 S | Q:commit + B:s1:I0>p1 E>p1 S | CS:s1 S",
+    ),
+    (
+        "portal the cache ran in a block, run again behind its group",
+        "P:s1:R1:t S | Q:begin | B:s1:I0>p1 E>p1 S + E>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "portal the cache ran in a block, run again behind a write",
+        "P:s1:R1:t S | Q:begin | B:s1:I0>p1 E>p1 S | Q:W1:1 + E>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "portal the cache ran in a block, closed by SQL behind its commit",
+        "P:s1:R1:t S | Q:begin | B:s1:I0>p1 E>p1 S | Q:commit + Q:close:p1 | CS:s1 S",
+    ),
+    (
         "Bind with no parameter value",
         "P:s1:R1:t S | B:s1:- E S | B:s1:I0 E S | CS:s1 S",
     ),

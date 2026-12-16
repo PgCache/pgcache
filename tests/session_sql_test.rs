@@ -628,6 +628,35 @@ async fn test_portal_the_cache_ran_is_on_origin_for_sql_that_names_it() -> Resul
     cases_assert(&ctx, &cases).await
 }
 
+/// SQL sent as Parse, Bind and Execute behind the end of the transaction a
+/// portal was bound in finds no portal, though the cache ran it and the
+/// proxy has yet to read that the transaction ended (PGC-694).
+#[tokio::test]
+async fn test_portal_the_cache_ran_is_gone_for_sql_behind_its_transactions_end() -> Result<(), Error>
+{
+    let ctx = context().await?;
+    let mut cases = Vec::new();
+
+    for (label, end, sql) in [
+        ("fetch behind commit", "commit", "fetch 1 from p1"),
+        ("fetch behind rollback", "rollback", "fetch 1 from p1"),
+        ("close behind commit", "commit", "close p1"),
+    ] {
+        cases.push(case(
+            label,
+            vec![
+                step(query("begin")?),
+                step(prepare("s1")?),
+                step(portal_run(0)?),
+                vec![query(end)?, extended(sql)?],
+            ],
+            &["CZ", "1Z", "2DCZ[one]", "CZ", "12EZ(34000)"],
+        ));
+    }
+
+    cases_assert(&ctx, &cases).await
+}
+
 /// A statement only the proxy holds whose table is gone cannot be brought
 /// to origin: the `DEALLOCATE` is origin's to refuse, the proxy's own
 /// failure reaches nobody, and the connection goes on.
