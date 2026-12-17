@@ -817,6 +817,20 @@ impl SessionSettings {
         }
     }
 
+    /// A block opened behind statements the proxy could not read: any
+    /// setting may hold a value of the block's own, for an in-block probe to
+    /// read. A reported setting is left to origin's `ParameterStatus`.
+    pub(crate) fn block_values_unknown_all(&mut self) {
+        self.mutation_seq += 1;
+        let seq = self.mutation_seq;
+        for state in self.states.iter_mut().chain(self.custom.values_mut()) {
+            if !state.reported {
+                state.block_unknown_mark(seq);
+            }
+        }
+        self.views_rederive();
+    }
+
     /// Apply a settings probe's row (one column per [`Guc::ALL`] entry) under
     /// the status its `ReadyForQuery` carried. `seq` is the sequence the probe
     /// was injected at: it fills only values that were unknown since before
@@ -1764,6 +1778,84 @@ mod tests {
             settings.probe_seq(),
         );
         assert!(!settings.probe_needed(true));
+        assert_eq!(resolved(&settings), vec!["public"]);
+    }
+
+    /// (PGC-697) A change made in a request's own transaction is applied
+    /// again as the block's once a `BEGIN` of that request opens it: marked
+    /// behind the opening it is the block's value, and the session value it
+    /// stated waits on how the block ends.
+    #[test]
+    fn test_change_applied_again_behind_an_opening_is_the_blocks() {
+        let tenant = EcoString::from("app.tenant");
+        let value_at = |settings: &SessionSettings, in_block: bool| {
+            settings
+                .session_term_context(std::slice::from_ref(&tenant), in_block)
+                .settings
+                .remove(0)
+                .1
+        };
+        let set = |local: bool| CustomSettingEffect {
+            name: tenant.clone(),
+            value: Some("2".into()),
+            parameter: None,
+            local,
+        };
+        for local in [true, false] {
+            let mut settings = all_known(TransactionStatus::Idle);
+            settings.custom_effects_apply(
+                &[CustomSettingEffect {
+                    value: Some("1".into()),
+                    ..set(false)
+                }],
+                false,
+            );
+            settings.custom_effects_apply(&[set(local)], false);
+            let opening = settings.probe_seq();
+            settings.custom_effects_apply(&[set(local)], true);
+            settings.block_values_drop(Some(opening));
+            assert_eq!(
+                value_at(&settings, true),
+                CustomSettingValue::Known("2".into()),
+                "local {local}: the block opens with the value"
+            );
+            settings.block_values_drop(None);
+            let after = if local {
+                CustomSettingValue::Known("1".into())
+            } else {
+                CustomSettingValue::Unknown
+            };
+            assert_eq!(value_at(&settings, false), after, "local {local}");
+        }
+    }
+
+    /// (PGC-697) In a block no statement the proxy read opened, a sample is
+    /// the block's value, never the session's: the text that opened it may
+    /// have set the value for the transaction ahead of its `BEGIN`.
+    #[test]
+    fn test_block_opened_unseen_keeps_its_samples_to_itself() {
+        let mut settings = all_known(TransactionStatus::Idle);
+        settings.effect_apply(SettingsEffect::all(), false);
+        settings.block_values_unknown_all();
+        assert!(settings.probe_needed(true));
+        settings.probe_apply(
+            &sample("blockschema"),
+            TransactionStatus::InTransaction,
+            settings.probe_seq(),
+        );
+        assert!(!settings.probe_needed(true));
+        assert_eq!(resolved(&settings), vec!["blockschema"]);
+
+        settings.block_values_drop(None);
+        assert!(
+            settings.probe_needed(false),
+            "the session values are read after the block"
+        );
+        settings.probe_apply(
+            &sample("public"),
+            TransactionStatus::Idle,
+            settings.probe_seq(),
+        );
         assert_eq!(resolved(&settings), vec!["public"]);
     }
 }

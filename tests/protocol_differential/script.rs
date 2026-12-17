@@ -26,6 +26,7 @@
 //! | `Q:dealloc:<name>`, `Q:dealloc:all`, `Q:discard` | `DEALLOCATE`, `DISCARD ALL` |
 //! | `Q:fetch:p1`, `Q:close:p1`, `Q:close:all` | `FETCH`, `CLOSE` on the portal `p1`, `CLOSE ALL` |
 //! | `Q:batch:set`, `Q:batch:begin`, `Q:batch:block`, `Q:batch:touch:<slot>` | simple Query of several statements |
+//! | `Q:batch:setbegin`, `Q:batch:setrollback` | the same, a setting ahead of `BEGIN`, of `ROLLBACK` |
 //!
 //! A name is `_` (unnamed), `s1`, `s2` or `s3`. `DP`, `B`, `E` and `CP` act
 //! on the unnamed portal, or on `p1` with `>p1` appended (`E:1>p1`). A
@@ -59,10 +60,13 @@ pub(crate) enum Sql {
     Setting,
     /// The end of a block, for a client that commits through Parse and Bind.
     Commit,
+    /// The start of one, for a group that opens its block behind another
+    /// statement.
+    Begin,
 }
 
 impl Sql {
-    pub(crate) const ALL: [Sql; 9] = [
+    pub(crate) const ALL: [Sql; 10] = [
         Sql::NameById,
         Sql::QuantityById,
         Sql::IdByName,
@@ -72,6 +76,7 @@ impl Sql {
         Sql::Invalid,
         Sql::Setting,
         Sql::Commit,
+        Sql::Begin,
     ];
 
     pub(crate) fn text(self) -> &'static str {
@@ -85,6 +90,7 @@ impl Sql {
             Sql::Invalid => "select missing from items where id = $1",
             Sql::Setting => "select set_config('bytea_output', 'hex', $1 < 0)",
             Sql::Commit => "commit",
+            Sql::Begin => "begin",
         }
     }
 
@@ -99,6 +105,7 @@ impl Sql {
             Sql::Invalid => "X1",
             Sql::Setting => "G1",
             Sql::Commit => "T1",
+            Sql::Begin => "T0",
         }
     }
 
@@ -113,7 +120,8 @@ impl Sql {
             | Sql::Touch
             | Sql::Invalid
             | Sql::Setting
-            | Sql::Commit => 23,
+            | Sql::Commit
+            | Sql::Begin => 23,
         }
     }
 
@@ -127,7 +135,8 @@ impl Sql {
             | Sql::Touch
             | Sql::Invalid
             | Sql::Setting
-            | Sql::Commit => 1,
+            | Sql::Commit
+            | Sql::Begin => 1,
         }
     }
 
@@ -225,6 +234,11 @@ pub(crate) enum Batch {
     Setting,
     /// A block opened and a setting changed for it.
     BeginSetting,
+    /// A setting changed for the transaction, and the block opened behind
+    /// it.
+    SettingBegin,
+    /// A setting changed, and rolled back behind it.
+    SettingRollback,
     /// A block opened and committed around a read of no table.
     Block,
     /// The write of [`Sql::Touch`], then a read of no table.
@@ -401,6 +415,8 @@ impl fmt::Display for Message {
             Message::Query(SimpleQuery::Batch(batch)) => match batch {
                 Batch::Setting => f.write_str("Q:batch:set"),
                 Batch::BeginSetting => f.write_str("Q:batch:begin"),
+                Batch::SettingBegin => f.write_str("Q:batch:setbegin"),
+                Batch::SettingRollback => f.write_str("Q:batch:setrollback"),
                 Batch::Block => f.write_str("Q:batch:block"),
                 Batch::Touch(slot) => write!(f, "Q:batch:touch:{slot}"),
             },
@@ -557,6 +573,10 @@ impl FromStr for Message {
             ["Q", "batch", "set"] => Message::Query(SimpleQuery::Batch(Batch::Setting)),
             ["Q", "batch", "begin"] => Message::Query(SimpleQuery::Batch(Batch::BeginSetting)),
             ["Q", "batch", "block"] => Message::Query(SimpleQuery::Batch(Batch::Block)),
+            ["Q", "batch", "setbegin"] => Message::Query(SimpleQuery::Batch(Batch::SettingBegin)),
+            ["Q", "batch", "setrollback"] => {
+                Message::Query(SimpleQuery::Batch(Batch::SettingRollback))
+            }
             ["Q", "batch", "touch", slot] => {
                 Message::Query(SimpleQuery::Batch(Batch::Touch(slot_parse(slot)?)))
             }
@@ -619,10 +639,11 @@ fn test_script_text_round_trips() {
                 | B:_:- E S | Q:begin | P:s1:R4 B:s1:x>p1 DP>p1 E:2>p1 S | E>p1 CP>p1 S \
                 | Q:W1:0 + Q:commit | Q:rollback | Q:prepare:s3 | Q:exec:s3:1 + Q:dealloc:s3 \
                 | Q:dealloc:all | Q:discard | Q:fetch:p1 | Q:close:p1 + Q:close:all \
-                | Q:batch:set + Q:batch:begin | Q:batch:touch:1 | Q:batch:block";
+                | Q:batch:set + Q:batch:begin | Q:batch:touch:1 | Q:batch:block \
+                | Q:batch:setbegin + Q:batch:setrollback | P:_:T0 B:_:- E S";
     let script: Script = text.parse().expect("parse the script");
     assert_eq!(script.to_string(), text);
-    assert_eq!(script.flights.len(), 24);
+    assert_eq!(script.flights.len(), 27);
     assert!(script.flights[1].messages.contains(&Message::Flush));
 }
 

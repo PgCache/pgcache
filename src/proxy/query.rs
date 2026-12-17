@@ -306,17 +306,6 @@ fn batch_action(
             }
         })
         .collect();
-    // The statements of a request share one transaction until one of them
-    // ends it, which applying them one by one does not follow: a `SET`
-    // ahead of a `ROLLBACK` is undone, one ahead of a `BEGIN` joins its
-    // block. Such a text keeps the single unknown effect.
-    let boundary_inside = effects
-        .iter()
-        .skip(1)
-        .any(|effects| effects.transaction.is_some());
-    if boundary_inside {
-        return Action::Forward(ForwardReason::Invalid, StatementEffects::unknown());
-    }
     Action::ForwardBatch(effects.into())
 }
 
@@ -1093,36 +1082,59 @@ mod tests {
         }
     }
 
-    /// A transaction-control statement behind another statement of the same
-    /// text ends or widens the transaction that statement ran in, which the
-    /// statement-by-statement reading does not follow: the text is unknown
-    /// as a whole.
+    /// Transaction control inside a text is one of its statements: the
+    /// connection follows the transaction the statements share (PGC-697), so
+    /// the text is read statement by statement like any other.
     #[test]
-    fn test_analyze_batch_with_a_boundary_inside_is_unknown() {
+    fn test_analyze_batch_keeps_the_transaction_control_inside_it() {
         let fv = now_catalog();
-        for sql in [
-            "SET app.tenant = '2'; ROLLBACK",
-            "SET LOCAL app.tenant = '2'; BEGIN",
-            "SET app.tenant = '2'; BEGIN",
-            "BEGIN; SET LOCAL app.tenant = '2'; COMMIT",
-            "COMMIT; BEGIN",
-            "SELECT 1; COMMIT AND CHAIN",
-        ] {
-            let Action::Forward(ForwardReason::Invalid, effects) = analyze_fresh(sql, &fv) else {
-                panic!("{sql:?} is forwarded as one unknown statement");
-            };
+        let cases: [(&str, &[Option<TransactionBoundary>]); 6] = [
+            (
+                "SET app.tenant = '2'; ROLLBACK",
+                &[None, Some(TransactionBoundary::End)],
+            ),
+            (
+                "SET LOCAL app.tenant = '2'; BEGIN",
+                &[None, Some(TransactionBoundary::Begin)],
+            ),
+            (
+                "SET app.tenant = '2'; BEGIN",
+                &[None, Some(TransactionBoundary::Begin)],
+            ),
+            (
+                "BEGIN; SET LOCAL app.tenant = '2'; COMMIT",
+                &[
+                    Some(TransactionBoundary::Begin),
+                    None,
+                    Some(TransactionBoundary::End),
+                ],
+            ),
+            (
+                "COMMIT; BEGIN",
+                &[
+                    Some(TransactionBoundary::End),
+                    Some(TransactionBoundary::Begin),
+                ],
+            ),
+            (
+                "SELECT 1; COMMIT AND CHAIN",
+                &[None, Some(TransactionBoundary::Chain)],
+            ),
+        ];
+        for (sql, boundaries) in cases {
+            let effects = batch_effects(sql, &fv);
+            let found: Vec<_> = effects.iter().map(|effects| effects.transaction).collect();
+            assert_eq!(found, boundaries, "for {sql:?}");
             assert!(
-                matches!(effects.write, Some(WriteClass::Connection)),
-                "for {sql:?}"
+                effects.iter().all(|effects| !effects.settings.all),
+                "for {sql:?}: no statement is unknown"
             );
-            assert!(effects.settings.all, "for {sql:?}");
-            assert_eq!(
-                effects.isolation,
-                IsolationEffect::SessionUnknown,
-                "for {sql:?}"
-            );
-            assert!(effects.transaction.is_none(), "for {sql:?}");
         }
+        let effects = batch_effects("SET LOCAL app.tenant = '2'; BEGIN", &fv);
+        assert_eq!(
+            effects[0].custom_settings.as_slice(),
+            &[custom_local("app.tenant", "2")]
+        );
     }
 
     #[test]

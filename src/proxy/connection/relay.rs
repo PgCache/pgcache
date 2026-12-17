@@ -24,6 +24,7 @@ use tracing::{debug, error, instrument, trace, warn};
 use super::block_snapshot::BlockSnapshot;
 use super::cache_batch::{CacheSlot, ExtendedServing, ServingSlot};
 use super::extended_buffer::session_reply_effect;
+use super::request_transaction::RequestLanding;
 use super::session::Session;
 use super::unit::UnitEnd;
 use super::{
@@ -639,6 +640,7 @@ impl ConnectionState {
             cacheability_cache: CacheabilityCache::new(cacheability_store),
             transaction_status: TransactionStatus::Idle,
             block_isolation: IsolationState::Unknown,
+            request_landing: RequestLanding::default(),
             block_snapshot: BlockSnapshot::default(),
             close_requested: false,
             proxy_mode: ProxyMode::Read,
@@ -657,8 +659,9 @@ impl ConnectionState {
     }
     /// Apply what a statement being forwarded to origin does to the
     /// connection's tracked state: its write lands in the read-after-write
-    /// log, its isolation effect and block boundary in the isolation tracker.
-    /// The single apply point for every forward path.
+    /// log, its settings changes where the statement lands (a block, or the
+    /// request's own transaction), its isolation effect and block boundary in
+    /// the isolation tracker. The single apply point for every forward path.
     pub(super) fn forwarded_effects_apply(&mut self, effects: &StatementEffects) {
         if let Some(class) = &effects.write {
             let targets = self.dispatch_handle.write_targets();
@@ -666,14 +669,10 @@ impl ConnectionState {
             self.write_log
                 .record(class, targets.as_deref(), search_path.as_ref());
         }
-        let in_block = self.forwarding_into_block();
-        let settings = effects.settings;
-        self.session_settings_update(|state| state.effect_apply(settings, in_block));
-        if !effects.custom_settings.is_empty() {
-            self.session_settings
-                .custom_effects_apply(&effects.custom_settings, in_block);
-        }
-        self.isolation_effects_apply(effects);
+        let in_block = self.statement_in_block();
+        self.settings_effects_apply(effects.settings, &effects.custom_settings, in_block);
+        self.request_transaction_remember(effects);
+        self.isolation_effects_apply(effects, in_block);
     }
 
     /// Apply what each statement of a forwarded text of several does, in
@@ -780,6 +779,7 @@ impl ConnectionState {
                 // write, and it carries no SQL to classify — record
                 // conservatively so a subsequent read isn't served stale.
                 self.forwarded_effects_apply(&StatementEffects::unknown());
+                self.request_landing_reset();
                 self.origin_stream_write(msg.data.freeze());
             }
             PgFrontendMessageType::CopyDone | PgFrontendMessageType::CopyFail => {

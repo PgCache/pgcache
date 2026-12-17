@@ -462,6 +462,31 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "whole block in one Query, inside a block and outside one",
         "Q:batch:block | Q:R1:0 | Q:begin | Q:R1:0 | Q:batch:block | Q:R1:0 | Q:batch:block + Q:R2:0",
     ),
+    // Transaction control behind a setting in one request (PGC-697).
+    (
+        "setting ahead of BEGIN in one Query, reads in the block",
+        "Q:batch:setbegin | Q:R1:0 | P:_:R2:t B:_:I0 E S | Q:rollback | Q:R1:0",
+    ),
+    (
+        "setting ahead of BEGIN in one Query, reads pipelined behind it",
+        "Q:batch:setbegin + Q:R1:0 + P:_:R2:t B:_:I0 E S | Q:commit | Q:R1:0",
+    ),
+    (
+        "setting ahead of ROLLBACK in one Query, outside a block and inside one",
+        "Q:batch:setrollback | Q:R1:0 | Q:begin | Q:R1:0 | Q:batch:setrollback + Q:R1:0",
+    ),
+    (
+        "setting and BEGIN in one group, reads in the block",
+        "P:_:G1:t B:_:I0 E P:_:T0 B:_:- E S | Q:R1:0 | P:_:R2:t B:_:I0 E S | Q:commit | Q:R1:0",
+    ),
+    (
+        "setting, Flush and BEGIN in one group, reads pipelined behind it",
+        "P:_:G1:t B:_:I0 E H + P:_:T0 B:_:- E S + Q:R1:0 | Q:rollback | Q:R1:0",
+    ),
+    (
+        "setting and COMMIT in one group, outside a block and inside one",
+        "P:_:G1:t B:_:I0 E P:_:T1 B:_:- E S | Q:R1:0 | Q:begin | P:_:G1:t B:_:I0 E P:_:T1 B:_:- E S + Q:R1:0",
+    ),
 ];
 
 /// How a shape's flights are replayed.
@@ -670,15 +695,24 @@ impl Builder<'_> {
     /// A simple Query of several statements.
     fn batch(&mut self) -> Batch {
         match self.rng.below(100) {
-            0..35 => Batch::Setting,
-            35..60 => {
+            0..30 => Batch::Setting,
+            30..50 => {
                 self.in_block = true;
                 self.began = true;
                 Batch::BeginSetting
             }
-            60..75 => {
+            50..62 => {
                 self.in_block = false;
                 Batch::Block
+            }
+            62..74 => {
+                self.in_block = true;
+                self.began = true;
+                Batch::SettingBegin
+            }
+            74..84 => {
+                self.in_block = false;
+                Batch::SettingRollback
             }
             _ => Batch::Touch(self.slot()),
         }

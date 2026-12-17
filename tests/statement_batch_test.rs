@@ -2,9 +2,8 @@
 //!
 //! Origin runs the text as one request, so the proxy forwards it whole. What
 //! it leaves on the connection is what each statement leaves sent alone, in
-//! order: a setting changed, a table written. A text with a
-//! transaction-control statement behind another statement is the exception,
-//! kept as one statement the proxy cannot read.
+//! order: a setting changed, a table written. Transaction control among
+//! the statements is covered in `request_transaction_test.rs`.
 //!
 //! The replayed scripts run against origin and through the proxy, and the
 //! two must answer alike. A response is written as its message tags, the
@@ -215,7 +214,6 @@ async fn test_text_of_several_statements_answers_as_origin() -> Result<(), Error
             TENANT_2,
         ),
         ("text with no statement", &["", ";"], TENANT_1),
-        // Transaction control behind another statement: read as unknown.
         (
             "session value the text rolls back",
             &["SET app.tenant = '2'; ROLLBACK"],

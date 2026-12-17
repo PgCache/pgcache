@@ -57,7 +57,7 @@ read-after-write gate.
   transaction boundary as one `StatementEffects` value that every forward path
   applies through a single method: `BEGIN/START TRANSACTION ... ISOLATION
   LEVEL` sets the level of the block it opens and `SET TRANSACTION` tightens
-  the open block (outside one it is PostgreSQL's no-op); `SET [SESSION]
+  the open block (outside one it lasts to the end of its request); `SET [SESSION]
   default_transaction_isolation` and `SET SESSION CHARACTERISTICS` set the
   default; `RESET`, `RESET ALL`, `DISCARD ALL`, `SET ... TO DEFAULT`, `SET
   LOCAL`, an unreadable value, an unparseable statement, and any text
@@ -83,10 +83,14 @@ read-after-write gate.
   the level it declares, until the ReadyForQuery of its own request: block
   membership is the status or one still unanswered, a `SET TRANSACTION`
   forwarded behind an unanswered `BEGIN` tightens that `BEGIN`'s block, and a
-  `BEGIN` that opens no block is dropped with its level. When that reply
-  leaves a block open without saying which statement opened it or at what
-  level (a `BEGIN` answered inside a block, several in one request), the level
-  is unknown and is read where it stands. `AND CHAIN` keeps the level.
+  `BEGIN` that opens no block is dropped with its level. A `SET TRANSACTION`
+  forwarded ahead of a `BEGIN` of the same request, outside a block, runs in
+  the transaction that `BEGIN` makes the block, so its level is that block's
+  (ADR-056, PGC-697). When that reply leaves a block open without saying
+  which statement opened it or at what level (a `BEGIN` answered inside a
+  block, several in one request, a block no statement the proxy read opened),
+  the level is unknown and is read where it stands. `AND CHAIN` keeps the
+  level.
 - **Statements only tighten.** An explicit READ COMMITTED (on `BEGIN`, `SET
   TRANSACTION`, or the default) is never trusted directly: a block-level one is
   ignored, a session-level one marks unknown so the probe confirms it. Only a

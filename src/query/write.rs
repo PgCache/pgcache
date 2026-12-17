@@ -307,8 +307,7 @@ pub enum WriteClass {
     /// Target relation known, effect not row-enumerable (MERGE, degraded
     /// INSERT/DELETE/UPDATE forms, COPY FROM, TRUNCATE).
     Table(RelationRef),
-    /// Scope unknown: DDL, CALL, DO, EXECUTE, EXPLAIN ANALYZE, several
-    /// statements with transaction control among them, or anything
+    /// Scope unknown: DDL, CALL, DO, EXECUTE, EXPLAIN ANALYZE, or anything
     /// unrecognized.
     Connection,
     /// `PREPARE TRANSACTION`: the commit happens later, possibly from another

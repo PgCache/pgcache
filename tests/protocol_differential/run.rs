@@ -114,6 +114,12 @@ impl Values {
                     "begin; select set_config('bytea_output', 'hex', true)".to_owned()
                 }
                 Batch::Block => "begin; select 1; commit".to_owned(),
+                Batch::SettingBegin => {
+                    "select set_config('bytea_output', 'hex', true); begin".to_owned()
+                }
+                Batch::SettingRollback => {
+                    "select set_config('bytea_output', 'hex', false); rollback".to_owned()
+                }
                 Batch::Touch(slot) => format!(
                     "{}; select 1",
                     Sql::Touch.text().replace("$1", &self.id(*slot).to_string())
@@ -129,7 +135,8 @@ impl Values {
                     | Sql::Touch
                     | Sql::Invalid
                     | Sql::Setting
-                    | Sql::Commit => self.id(*slot).to_string(),
+                    | Sql::Commit
+                    | Sql::Begin => self.id(*slot).to_string(),
                 };
                 query_message_build(&sql.text().replace("$1", &literal))
             }
@@ -570,7 +577,8 @@ impl Harness {
                     | Sql::Touch
                     | Sql::Invalid
                     | Sql::Setting
-                    | Sql::Commit => Parameter::IntText(0),
+                    | Sql::Commit
+                    | Sql::Begin => Parameter::IntText(0),
                 };
                 let messages = [
                     Message::Parse {
