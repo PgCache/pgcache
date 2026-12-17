@@ -25,6 +25,7 @@
 //! | `Q:prepare:<name>`, `Q:exec:<name>:<slot>` | `PREPARE`, `EXECUTE` of a named statement |
 //! | `Q:dealloc:<name>`, `Q:dealloc:all`, `Q:discard` | `DEALLOCATE`, `DISCARD ALL` |
 //! | `Q:fetch:p1`, `Q:close:p1`, `Q:close:all` | `FETCH`, `CLOSE` on the portal `p1`, `CLOSE ALL` |
+//! | `Q:batch:set`, `Q:batch:begin`, `Q:batch:block`, `Q:batch:touch:<slot>` | simple Query of several statements |
 //!
 //! A name is `_` (unnamed), `s1`, `s2` or `s3`. `DP`, `B`, `E` and `CP` act
 //! on the unnamed portal, or on `p1` with `>p1` appended (`E:1>p1`). A
@@ -217,6 +218,19 @@ pub(crate) enum SessionSql {
     CloseAll,
 }
 
+/// A simple Query of several statements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Batch {
+    /// A setting changed to the value it has, then a read of no table.
+    Setting,
+    /// A block opened and a setting changed for it.
+    BeginSetting,
+    /// A block opened and committed around a read of no table.
+    Block,
+    /// The write of [`Sql::Touch`], then a read of no table.
+    Touch(u8),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SimpleQuery {
     One,
@@ -225,6 +239,7 @@ pub(crate) enum SimpleQuery {
     Commit,
     Rollback,
     Session(SessionSql),
+    Batch(Batch),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,6 +329,7 @@ impl Script {
                     } | Message::Query(
                         SimpleQuery::Statement(Sql::Touch, _)
                             | SimpleQuery::Session(SessionSql::Execute(..))
+                            | SimpleQuery::Batch(Batch::Touch(_))
                     )
                 )
             })
@@ -381,6 +397,12 @@ impl fmt::Display for Message {
                 SessionSql::Fetch => f.write_str("Q:fetch:p1"),
                 SessionSql::ClosePortal => f.write_str("Q:close:p1"),
                 SessionSql::CloseAll => f.write_str("Q:close:all"),
+            },
+            Message::Query(SimpleQuery::Batch(batch)) => match batch {
+                Batch::Setting => f.write_str("Q:batch:set"),
+                Batch::BeginSetting => f.write_str("Q:batch:begin"),
+                Batch::Block => f.write_str("Q:batch:block"),
+                Batch::Touch(slot) => write!(f, "Q:batch:touch:{slot}"),
             },
         }
     }
@@ -532,6 +554,12 @@ impl FromStr for Message {
             ["Q", "fetch", "p1"] => session_query(SessionSql::Fetch),
             ["Q", "close", "p1"] => session_query(SessionSql::ClosePortal),
             ["Q", "close", "all"] => session_query(SessionSql::CloseAll),
+            ["Q", "batch", "set"] => Message::Query(SimpleQuery::Batch(Batch::Setting)),
+            ["Q", "batch", "begin"] => Message::Query(SimpleQuery::Batch(Batch::BeginSetting)),
+            ["Q", "batch", "block"] => Message::Query(SimpleQuery::Batch(Batch::Block)),
+            ["Q", "batch", "touch", slot] => {
+                Message::Query(SimpleQuery::Batch(Batch::Touch(slot_parse(slot)?)))
+            }
             ["Q", sql, slot] => {
                 Message::Query(SimpleQuery::Statement(sql_parse(sql)?, slot_parse(slot)?))
             }
@@ -590,10 +618,11 @@ fn test_script_text_round_trips() {
     let text = "warm x3: P:_:R1:t DS:_ B:_:I0:bt E S | B:s2:n1 DP E H + CS:s2 CP S | Q:1 + Q:R2:1 \
                 | B:_:- E S | Q:begin | P:s1:R4 B:s1:x>p1 DP>p1 E:2>p1 S | E>p1 CP>p1 S \
                 | Q:W1:0 + Q:commit | Q:rollback | Q:prepare:s3 | Q:exec:s3:1 + Q:dealloc:s3 \
-                | Q:dealloc:all | Q:discard | Q:fetch:p1 | Q:close:p1 + Q:close:all";
+                | Q:dealloc:all | Q:discard | Q:fetch:p1 | Q:close:p1 + Q:close:all \
+                | Q:batch:set + Q:batch:begin | Q:batch:touch:1 | Q:batch:block";
     let script: Script = text.parse().expect("parse the script");
     assert_eq!(script.to_string(), text);
-    assert_eq!(script.flights.len(), 20);
+    assert_eq!(script.flights.len(), 24);
     assert!(script.flights[1].messages.contains(&Message::Flush));
 }
 
@@ -606,5 +635,6 @@ fn test_script_text_rejects_an_unknown_token() {
     assert!("cold x1: E>p2 S".parse::<Script>().is_err());
     assert!("cold x1: Q:dealloc:_".parse::<Script>().is_err());
     assert!("cold x1: Q:close:p2".parse::<Script>().is_err());
+    assert!("cold x1: Q:batch:touch".parse::<Script>().is_err());
     assert!("P:_:R1 S".parse::<Script>().is_err());
 }

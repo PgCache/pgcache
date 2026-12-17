@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::script::{
-    Flight, Message, Name, Parameter, Portal, SLOTS, Script, SessionSql, SimpleQuery, Sql,
+    Batch, Flight, Message, Name, Parameter, Portal, SLOTS, Script, SessionSql, SimpleQuery, Sql,
 };
 
 /// The batch shapes of the clients the proxy is known to meet, and the
@@ -441,6 +441,27 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "statement the cache answered, used behind a group that failed before its use was written",
         "P:s2:R2:t S | P:s1:R1:t B:s1:I0 E S | B:s2:-:bt E H + B:s1:I0 E S + B:s1:I1:bbb E S | CS:s1 CS:s2 S",
     ),
+    // A simple Query of several statements.
+    (
+        "settings sent as one Query, reads behind it",
+        "Q:batch:set | Q:R1:0 | P:_:R2:t B:_:I0 E S | Q:batch:set + Q:R1:0",
+    ),
+    (
+        "block opened by a Query that also sets, reads in it",
+        "Q:batch:begin | Q:R1:0 | P:_:R2:t B:_:I0 E S | Q:commit | Q:R1:0",
+    ),
+    (
+        "block opened by a Query that also sets, reads pipelined behind it",
+        "Q:batch:begin + Q:R1:0 + P:_:R2:t B:_:I0 E S | Q:rollback | Q:R1:0",
+    ),
+    (
+        "write sent in one Query with another statement, read behind it",
+        "Q:batch:touch:0 | Q:R2:0 | Q:batch:touch:0 + Q:R2:0 + P:_:R1:t B:_:I1 E S",
+    ),
+    (
+        "whole block in one Query, inside a block and outside one",
+        "Q:batch:block | Q:R1:0 | Q:begin | Q:R1:0 | Q:batch:block | Q:R1:0 | Q:batch:block + Q:R2:0",
+    ),
 ];
 
 /// How a shape's flights are replayed.
@@ -621,7 +642,8 @@ impl Builder<'_> {
 
     fn query_push(&mut self) {
         let query = match self.rng.below(100) {
-            0..35 => SimpleQuery::One,
+            0..27 => SimpleQuery::One,
+            27..35 => SimpleQuery::Batch(self.batch()),
             35..80 => {
                 let sql = self.rng.weighted(&[
                     (4, Sql::NameById),
@@ -643,6 +665,23 @@ impl Builder<'_> {
         };
         self.current.messages.push(Message::Query(query));
         self.flight_end();
+    }
+
+    /// A simple Query of several statements.
+    fn batch(&mut self) -> Batch {
+        match self.rng.below(100) {
+            0..35 => Batch::Setting,
+            35..60 => {
+                self.in_block = true;
+                self.began = true;
+                Batch::BeginSetting
+            }
+            60..75 => {
+                self.in_block = false;
+                Batch::Block
+            }
+            _ => Batch::Touch(self.slot()),
+        }
     }
 
     /// A named statement the client has parsed, most of the time.

@@ -6,7 +6,7 @@ use ecow::EcoString;
 
 use crate::query::ast::{
     AstError, BinaryOp, LiteralValue, ParameterNumber, RawStatement, statement_convert_raw,
-    statement_session_effect_raw,
+    statement_session_effect_raw, statements_convert_raw,
 };
 use crate::query::constraints::{ColumnConstraintKind, ConstraintValue, TableConstraint};
 use crate::query::guc::Guc;
@@ -686,6 +686,59 @@ fn test_multi_statement_errors() {
         classify("INSERT INTO t (a) VALUES (1); INSERT INTO t (a) VALUES (2)"),
         Err(AstError::MultipleStatements)
     ));
+}
+
+/// PGC-631: each statement of a text of several is classified as it is
+/// alone, over the bytes of the text it spans.
+#[test]
+fn test_batch_statements_classify_in_order_with_their_spans() {
+    let sql = "SET LOCAL app.tenant = '2' ;\n INSERT INTO t (a) VALUES (1); SELECT a FROM t";
+    let statements = pg_query::parse_raw_scoped(sql, |tree| unsafe {
+        statements_convert_raw(tree, sql.len())
+    })
+    .expect("parse sql");
+    let texts: Vec<&str> = statements
+        .iter()
+        .map(|statement| {
+            sql.get(statement.span.clone())
+                .expect("span inside the text")
+                .trim()
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "SET LOCAL app.tenant = '2'",
+            "INSERT INTO t (a) VALUES (1)",
+            "SELECT a FROM t"
+        ]
+    );
+    let [setting, insert, select] = statements.as_slice() else {
+        panic!("expected three statements, got {statements:?}");
+    };
+    assert!(matches!(
+        &setting.statement,
+        Ok(RawStatement::ReadOnlyUtility { custom_settings, .. }) if custom_settings.len() == 1
+    ));
+    assert!(matches!(
+        &insert.statement,
+        Ok(RawStatement::Write(WriteClass::InsertRows(_)))
+    ));
+    assert!(matches!(
+        &select.statement,
+        Ok(RawStatement::Select {
+            converted: Ok(_),
+            cte_write: None
+        })
+    ));
+
+    for sql in ["", ";", "-- nothing"] {
+        let statements = pg_query::parse_raw_scoped(sql, |tree| unsafe {
+            statements_convert_raw(tree, sql.len())
+        })
+        .expect("parse sql");
+        assert!(statements.is_empty(), "for {sql:?}");
+    }
 }
 
 // ---------- SELECT roots ----------

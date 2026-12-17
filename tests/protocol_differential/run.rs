@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
 use crate::script::{
-    Message, Name, Parameter, Portal, SLOTS, Script, SessionSql, SimpleQuery, Sql,
+    Batch, Message, Name, Parameter, Portal, SLOTS, Script, SessionSql, SimpleQuery, Sql,
 };
 use crate::util::{
     TestContext, WireClient, WireMessage, bind_portal_message_build, close_message_build,
@@ -105,6 +105,19 @@ impl Values {
                 SessionSql::Fetch => "fetch 1 from p1".to_owned(),
                 SessionSql::ClosePortal => "close p1".to_owned(),
                 SessionSql::CloseAll => "close all".to_owned(),
+            }),
+            Message::Query(SimpleQuery::Batch(batch)) => query_message_build(&match batch {
+                Batch::Setting => {
+                    "select set_config('bytea_output', 'hex', false); select 1".to_owned()
+                }
+                Batch::BeginSetting => {
+                    "begin; select set_config('bytea_output', 'hex', true)".to_owned()
+                }
+                Batch::Block => "begin; select 1; commit".to_owned(),
+                Batch::Touch(slot) => format!(
+                    "{}; select 1",
+                    Sql::Touch.text().replace("$1", &self.id(*slot).to_string())
+                ),
             }),
             Message::Query(SimpleQuery::Statement(sql, slot)) => {
                 let literal = match sql {

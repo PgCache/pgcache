@@ -93,7 +93,7 @@ impl TableTiers {
 }
 
 /// Connection-scoped pending writes whose target table is unknown (DDL, CALL,
-/// EXECUTE, multi-statement, unparseable forwards). While pending, *every* read
+/// EXECUTE, unparseable forwards). While pending, *every* read
 /// on the connection intersects.
 #[derive(Debug, Default)]
 pub(super) struct ConnectionTiers {

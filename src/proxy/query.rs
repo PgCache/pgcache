@@ -15,12 +15,12 @@ use crate::{
     catalog::{FunctionCatalog, schema_is_builtin},
     query::ast::rope::{Body, Function, NodeKind, QueryTree, SelectItem, View},
     query::ast::{
-        AstError, LiteralValue, NodeId, RawStatement, statement_convert_raw,
-        statement_session_effect_raw,
+        AstError, LiteralValue, NodeId, RawBatchStatement, RawStatement, statement_convert_raw,
+        statement_session_effect_raw, statements_convert_raw,
     },
     query::guc::Guc,
     query::write::{
-        CustomSettingEffect, CustomSettingEffects, IsolationEffect, SettingsEffect,
+        CustomSettingEffect, CustomSettingEffects, IsolationEffect, SessionEffect, SettingsEffect,
         StatementEffects, WriteClass,
     },
 };
@@ -175,6 +175,9 @@ pub(super) enum Action {
     /// A forwarded statement, with everything it does to the connection's
     /// tracked state (write log, isolation, block boundary).
     Forward(ForwardReason, StatementEffects),
+    /// A forwarded text of several statements, or of none, with what each
+    /// does in the order origin runs them (PGC-631).
+    ForwardBatch(Arc<[StatementEffects]>),
     CacheCheck(DigestedQuery),
     /// `SELECT pgcache_explain(...)` — route to the cache to explain a cached
     /// query's cache-side plan rather than forward to origin (PGC-345).
@@ -236,13 +239,96 @@ pub(super) fn analyze(
     // serialize/decode round-trip (PGC-192). This is the only parse/convert; the
     // explain interception, cacheability classification, and write
     // classification (PGC-124) all read this one pass.
-    let (convert_result, session) = pg_query::parse_raw_scoped(sql, |tree| unsafe {
-        (
-            statement_convert_raw(tree, sql.len()),
-            statement_session_effect_raw(tree),
-        )
+    let parsed = pg_query::parse_raw_scoped(sql, |tree| unsafe {
+        match statement_convert_raw(tree, sql.len()) {
+            Err(AstError::MultipleStatements) => {
+                Parsed::Batch(statements_convert_raw(tree, sql.len()))
+            }
+            converted => Parsed::One(converted, statement_session_effect_raw(tree)),
+        }
     })?;
+    let action = match parsed {
+        Parsed::One(converted, session) => {
+            statement_action(sql, converted, session, function_catalog)
+        }
+        Parsed::Batch(statements) => batch_action(sql, statements, function_catalog),
+    };
 
+    // Don't memoize writes: DML text is almost always unique (fresh literals
+    // per statement), so a write entry would rarely be re-hit, and its class
+    // can carry a per-statement payload (INSERT rows). Interning them would
+    // grow the per-connection memo and the shared store with data they never
+    // serve. Reads intern as before.
+    let writes = match &action {
+        Action::Forward(_, effects) => effects.write.is_some(),
+        Action::ForwardBatch(effects) => effects.iter().any(|effects| effects.write.is_some()),
+        Action::CacheCheck(_) | Action::Explain(_) => false,
+    };
+    if writes {
+        return Ok(action);
+    }
+    Ok(cacheability_cache.intern(key, action))
+}
+
+/// What the parse made of a statement text.
+enum Parsed {
+    One(Result<RawStatement, AstError>, SessionEffect),
+    /// Several statements, or none.
+    Batch(Vec<RawBatchStatement>),
+}
+
+/// The verdict for a text of several statements. Origin runs them as one
+/// request, so the text is forwarded whole; what it leaves behind is what
+/// each statement would leave sent alone, in order, a read the cache would
+/// have served alone leaving nothing (PGC-631). A prepared statement or
+/// cursor a statement names is not followed (ADR-075).
+fn batch_action(
+    sql: &str,
+    statements: Vec<RawBatchStatement>,
+    function_catalog: &Arc<FunctionCatalog>,
+) -> Action {
+    debug!("forwarding query: several statements");
+    let effects: Vec<StatementEffects> = statements
+        .into_iter()
+        .map(|statement| {
+            let text = sql.get(statement.span).unwrap_or(sql);
+            let action = statement_action(
+                text,
+                statement.statement,
+                SessionEffect::None,
+                function_catalog,
+            );
+            match action {
+                Action::Forward(_, effects) => effects,
+                Action::CacheCheck(_) | Action::Explain(_) | Action::ForwardBatch(_) => {
+                    StatementEffects::default()
+                }
+            }
+        })
+        .collect();
+    // The statements of a request share one transaction until one of them
+    // ends it, which applying them one by one does not follow: a `SET`
+    // ahead of a `ROLLBACK` is undone, one ahead of a `BEGIN` joins its
+    // block. Such a text keeps the single unknown effect.
+    let boundary_inside = effects
+        .iter()
+        .skip(1)
+        .any(|effects| effects.transaction.is_some());
+    if boundary_inside {
+        return Action::Forward(ForwardReason::Invalid, StatementEffects::unknown());
+    }
+    Action::ForwardBatch(effects.into())
+}
+
+/// The verdict for one statement: `sql` is its text, `converted` what the
+/// converter made of it and `session` the prepared statement or cursor it
+/// names.
+fn statement_action(
+    sql: &str,
+    converted: Result<RawStatement, AstError>,
+    session: SessionEffect,
+    function_catalog: &Arc<FunctionCatalog>,
+) -> Action {
     // `set_config('default_transaction_isolation', ...)` can hide in any
     // forwarded statement (a SELECT, a DO block, a CALL); a text scan is the
     // conservative catch-all, and a false positive only costs a re-probe.
@@ -267,7 +353,7 @@ pub(super) fn analyze(
     // (`now()`, `nextval()`) runs no user code.
     let mut builtin_volatile_only = false;
 
-    let mut action = match convert_result {
+    let mut action = match converted {
         Ok(RawStatement::Select {
             converted: Ok(query),
             ..
@@ -360,16 +446,10 @@ pub(super) fn analyze(
             .with_settings(statement_settings)
             .with_custom_settings(statement_custom_settings),
         ),
-        Err(ast_error) => {
-            let reason = ast_error_forward_reason(&ast_error);
-            // Any statement of a multi-statement batch can write.
-            let effects = if matches!(ast_error, AstError::MultipleStatements) {
-                StatementEffects::write(WriteClass::Connection, isolation)
-            } else {
-                StatementEffects::read_only(isolation, None)
-            };
-            Action::Forward(reason, effects)
-        }
+        Err(ast_error) => Action::Forward(
+            ast_error_forward_reason(&ast_error),
+            StatementEffects::read_only(isolation, None),
+        ),
     };
     if let Action::Forward(_, effects) = &mut action {
         // A write the proxy cannot attribute to tables (CALL, DO, a user's
@@ -385,16 +465,7 @@ pub(super) fn analyze(
         effects.custom_settings.extend(custom_settings);
         effects.session = session;
     }
-
-    // Don't memoize writes: DML text is almost always unique (fresh literals
-    // per statement), so a write entry would rarely be re-hit, and its class
-    // can carry a per-statement payload (INSERT rows). Interning them would
-    // grow the per-connection memo and the shared store with data they never
-    // serve. Reads intern as before.
-    if matches!(&action, Action::Forward(_, effects) if effects.write.is_some()) {
-        return Ok(action);
-    }
-    Ok(cacheability_cache.intern(key, action))
+    action
 }
 
 #[cfg(test)]
@@ -408,6 +479,7 @@ mod tests {
     use crate::proxy::cacheability_memo::CACHEABILITY_MEMO_CAPACITY;
     use crate::proxy::cacheability_store::CacheabilityStore;
     use crate::query::ast::ParameterNumber;
+    use crate::query::write::TransactionBoundary;
 
     fn empty_catalog() -> Arc<FunctionCatalog> {
         Arc::new(FunctionCatalog::default())
@@ -904,18 +976,153 @@ mod tests {
         ));
     }
 
+    fn batch_effects(sql: &str, fv: &Arc<FunctionCatalog>) -> Arc<[StatementEffects]> {
+        match analyze_fresh(sql, fv) {
+            Action::ForwardBatch(effects) => effects,
+            other => panic!(
+                "expected a batch for {sql:?}, got {}",
+                action_described(&other)
+            ),
+        }
+    }
+
+    fn custom_local(name: &str, value: &str) -> CustomSettingEffect {
+        CustomSettingEffect {
+            name: name.into(),
+            value: Some(value.into()),
+            parameter: None,
+            local: true,
+        }
+    }
+
+    /// PGC-631: a text of several statements leaves what each statement
+    /// leaves sent alone, in order, and no connection-scoped write of its
+    /// own.
     #[test]
-    fn test_analyze_multi_statement_is_a_write() {
-        assert!(matches!(
-            analyze_fresh("SELECT 1; SELECT 2", &empty_catalog()),
-            Action::Forward(
-                ForwardReason::Invalid,
-                StatementEffects {
-                    write: Some(WriteClass::Connection),
-                    ..
-                }
-            )
-        ));
+    fn test_analyze_batch_effects_follow_each_statement() {
+        let fv = now_catalog();
+
+        // Drizzle's Supabase RLS setup, sent inside a block.
+        let effects = batch_effects(
+            "select set_config('request.jwt.claims', '{\"sub\":\"ann\"}', true); \
+             select set_config('request.jwt.claim.sub', 'ann', true); \
+             set local role authenticated",
+            &fv,
+        );
+        assert_eq!(effects.len(), 3);
+        for statement in effects.iter() {
+            assert!(statement.write.is_none());
+            assert_eq!(statement.isolation, IsolationEffect::None);
+            assert!(statement.transaction.is_none());
+        }
+        assert_eq!(
+            effects[0].custom_settings.as_slice(),
+            &[custom_local("request.jwt.claims", "{\"sub\":\"ann\"}")]
+        );
+        assert_eq!(
+            effects[1].custom_settings.as_slice(),
+            &[custom_local("request.jwt.claim.sub", "ann")]
+        );
+        assert_eq!(effects[2].settings, SettingsEffect::guc(Guc::Role, true));
+        assert!(effects[2].custom_settings.is_empty());
+
+        // Npgsql's connection reset: the one write is its advisory-lock call.
+        let effects = batch_effects(
+            "SET SESSION AUTHORIZATION DEFAULT;RESET ALL;CLOSE ALL;UNLISTEN *;\
+             SELECT pg_advisory_unlock_all();DISCARD SEQUENCES;DISCARD TEMP",
+            &Arc::new(FunctionCatalog::test_builtins([(
+                "pg_advisory_unlock_all",
+                FunctionVolatility::Volatile,
+            )])),
+        );
+        assert_eq!(effects.len(), 7);
+        assert!(effects[0].settings.touches(Guc::SessionAuthorization));
+        assert!(effects[1].settings.all, "RESET ALL");
+        assert!(matches!(effects[4].write, Some(WriteClass::Connection)));
+        assert!(
+            !effects[4].settings.all,
+            "a volatile builtin runs no user code"
+        );
+
+        // A write keeps its own table scope.
+        let effects = batch_effects(
+            "SET LOCAL app.tenant = '2'; INSERT INTO t (a) VALUES (1)",
+            &fv,
+        );
+        assert_eq!(
+            effects[0].custom_settings.as_slice(),
+            &[custom_local("app.tenant", "2")]
+        );
+        assert!(matches!(effects[1].write, Some(WriteClass::InsertRows(_))));
+
+        // A statement the analysis cannot follow keeps its own unknown
+        // effect, and a `set_config` it mentions is not read into the others.
+        let effects = batch_effects(
+            "SELECT set_config($1, 'x', false); SET LOCAL ROLE bob; CALL login(2)",
+            &fv,
+        );
+        assert!(effects[0].settings.all);
+        assert_eq!(effects[0].isolation, IsolationEffect::SessionUnknown);
+        assert_eq!(effects[1].settings, SettingsEffect::guc(Guc::Role, true));
+        assert_eq!(effects[1].isolation, IsolationEffect::None);
+        assert!(matches!(effects[2].write, Some(WriteClass::Connection)));
+        assert!(effects[2].settings.all);
+
+        // Reads the cache would serve alone leave nothing.
+        let effects = batch_effects(
+            "SELECT a FROM t WHERE id = 1; SELECT a FROM t WHERE id = 2",
+            &fv,
+        );
+        assert_eq!(effects.len(), 2);
+        for statement in effects.iter() {
+            assert!(statement.write.is_none());
+            assert_eq!(statement.settings, SettingsEffect::NONE);
+        }
+
+        // A block the text opens with its first statement holds the rest.
+        let effects = batch_effects("BEGIN; SET LOCAL app.tenant = '2'", &fv);
+        assert_eq!(effects[0].transaction, Some(TransactionBoundary::Begin));
+        assert_eq!(
+            effects[1].custom_settings.as_slice(),
+            &[custom_local("app.tenant", "2")]
+        );
+
+        // A text with no statement in it does nothing.
+        for sql in ["", ";", "  -- nothing\n"] {
+            assert!(batch_effects(sql, &fv).is_empty(), "for {sql:?}");
+        }
+    }
+
+    /// A transaction-control statement behind another statement of the same
+    /// text ends or widens the transaction that statement ran in, which the
+    /// statement-by-statement reading does not follow: the text is unknown
+    /// as a whole.
+    #[test]
+    fn test_analyze_batch_with_a_boundary_inside_is_unknown() {
+        let fv = now_catalog();
+        for sql in [
+            "SET app.tenant = '2'; ROLLBACK",
+            "SET LOCAL app.tenant = '2'; BEGIN",
+            "SET app.tenant = '2'; BEGIN",
+            "BEGIN; SET LOCAL app.tenant = '2'; COMMIT",
+            "COMMIT; BEGIN",
+            "SELECT 1; COMMIT AND CHAIN",
+        ] {
+            let Action::Forward(ForwardReason::Invalid, effects) = analyze_fresh(sql, &fv) else {
+                panic!("{sql:?} is forwarded as one unknown statement");
+            };
+            assert!(
+                matches!(effects.write, Some(WriteClass::Connection)),
+                "for {sql:?}"
+            );
+            assert!(effects.settings.all, "for {sql:?}");
+            assert_eq!(
+                effects.isolation,
+                IsolationEffect::SessionUnknown,
+                "for {sql:?}"
+            );
+            assert!(effects.transaction.is_none(), "for {sql:?}");
+        }
     }
 
     #[test]
@@ -927,7 +1134,9 @@ mod tests {
         // carry a row payload); a read verdict is memoized as before.
         let cases = [
             ("INSERT INTO t (a) VALUES (1)", "ForwardWrite", 0),
+            ("SELECT 1; INSERT INTO t (a) VALUES (1)", "ForwardBatch", 0),
             ("SELECT * FROM t WHERE a = 1", "CacheCheck", 1),
+            ("SET LOCAL ROLE bob; SELECT 1", "ForwardBatch", 2),
         ];
         for (sql, expected, memoized) in cases {
             let action = analyze(sql, &mut cache, &fv).expect("analyze");
@@ -954,6 +1163,7 @@ mod tests {
         match action {
             Action::Forward(_, StatementEffects { write: None, .. }) => "Forward",
             Action::Forward(_, StatementEffects { write: Some(_), .. }) => "ForwardWrite",
+            Action::ForwardBatch(_) => "ForwardBatch",
             Action::CacheCheck(_) => "CacheCheck",
             Action::Explain(_) => "Explain",
         }
@@ -961,8 +1171,8 @@ mod tests {
 
     /// A write the proxy cannot attribute to tables may run code that changes
     /// the session's settings or role, so it leaves every tracked setting to
-    /// the probe: a volatile function, `DO`, `CALL`, a batch, DDL. A
-    /// table-scoped write does not.
+    /// the probe: a volatile function, `DO`, `CALL`, DDL. A table-scoped
+    /// write does not.
     #[test]
     fn test_analyze_connection_writes_leave_every_setting_unknown() {
         let fv = now_catalog();
@@ -972,7 +1182,6 @@ mod tests {
             "SELECT now(), app_login(2)",
             "DO $$ BEGIN PERFORM become('bob'); END $$",
             "CALL login(2)",
-            "SELECT 1; SET ROLE bob",
             "CREATE TABLE t (id int)",
         ] {
             let Action::Forward(_, effects) = analyze_fresh(sql, &fv) else {

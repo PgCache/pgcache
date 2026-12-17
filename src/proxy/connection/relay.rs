@@ -676,6 +676,14 @@ impl ConnectionState {
         self.isolation_effects_apply(effects);
     }
 
+    /// Apply what each statement of a forwarded text of several does, in
+    /// the order origin runs them.
+    fn batch_effects_apply(&mut self, effects: &[StatementEffects]) {
+        for statement_effects in effects {
+            self.forwarded_effects_apply(statement_effects);
+        }
+    }
+
     /// Mutate the session settings; a change to the effective search_path
     /// clears the describe cache, whose RowDescription column types depend on
     /// how unqualified names resolve.
@@ -709,6 +717,7 @@ impl ConnectionState {
                 self.forwarded_effects_apply(&effects);
                 return effects.session;
             }
+            Ok(Action::ForwardBatch(effects)) => self.batch_effects_apply(&effects),
             Ok(Action::CacheCheck(_)) => {
                 if self.transaction_status == TransactionStatus::Failed {
                     crate::metrics::handles().txn.forward_failed.increment(1);
@@ -834,6 +843,12 @@ impl ConnectionState {
                 forward_reason_metric(reason);
                 self.forwarded_effects_apply(&effects);
                 self.simple_query_forward(msg.data, &effects.session);
+                ProxyMode::Read
+            }
+            Ok(Action::ForwardBatch(effects)) => {
+                forward_reason_metric(ForwardReason::Invalid);
+                self.batch_effects_apply(&effects);
+                self.simple_query_forward(msg.data, &SessionEffect::None);
                 ProxyMode::Read
             }
             Ok(Action::CacheCheck(ast)) => {

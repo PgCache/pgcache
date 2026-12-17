@@ -14,6 +14,7 @@
 
 #![allow(clippy::wildcard_enum_match_arm)]
 
+use std::ops::Range;
 use std::os::raw::c_void;
 
 use ecow::EcoString;
@@ -129,9 +130,62 @@ pub unsafe fn statement_convert_raw(
     tree_root: *const c_void,
     sql_len: usize,
 ) -> Result<RawStatement, AstError> {
+    unsafe { Ok(statement_classify(root_statement(tree_root)?, sql_len)) }
+}
+
+/// One statement of a text that holds several.
+#[derive(Debug)]
+pub struct RawBatchStatement {
+    /// The statement classified as [`statement_convert_raw`] classifies one
+    /// sent alone.
+    pub statement: Result<RawStatement, AstError>,
+    /// The bytes of the text the statement spans.
+    pub span: Range<usize>,
+}
+
+/// Classify every statement of a raw parse tree in order, each as
+/// [`statement_convert_raw`] classifies one sent alone: the path for a text
+/// that entry refuses as [`AstError::MultipleStatements`], which includes a
+/// text with no statement in it. `sql_len` is the whole text's length.
+///
+/// # Safety
+/// As [`statement_convert_raw`].
+pub unsafe fn statements_convert_raw(
+    tree_root: *const c_void,
+    sql_len: usize,
+) -> Vec<RawBatchStatement> {
     unsafe {
-        let stmt = root_statement(tree_root)?;
-        Ok(match node_tag(stmt) {
+        list_nodes(tree_root as *const pg::List)
+            .map(|raw_stmt| {
+                let raw_stmt = cast::<pg::RawStmt>(raw_stmt);
+                let start = usize::try_from((*raw_stmt).stmt_location)
+                    .unwrap_or(0)
+                    .min(sql_len);
+                // A zero length is the parser's "to the end of the text".
+                let end = match usize::try_from((*raw_stmt).stmt_len) {
+                    Ok(len) if len > 0 => start.saturating_add(len).min(sql_len),
+                    _ => sql_len,
+                };
+                let stmt = (*raw_stmt).stmt as NodePtr;
+                let statement = if stmt.is_null() {
+                    Err(AstError::MissingStatement)
+                } else {
+                    Ok(statement_classify(stmt, end - start))
+                };
+                RawBatchStatement {
+                    statement,
+                    span: start..end,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Classify one statement node: a `SelectStmt` converted, anything else
+/// classified for write tracking.
+unsafe fn statement_classify(stmt: NodePtr, sql_len: usize) -> RawStatement {
+    unsafe {
+        match node_tag(stmt) {
             pg::NodeTag_T_SelectStmt => {
                 let select = cast::<pg::SelectStmt>(stmt);
                 let converted = select_root_convert(select, sql_len);
@@ -159,7 +213,7 @@ pub unsafe fn statement_convert_raw(
                     custom_settings,
                 },
             },
-        })
+        }
     }
 }
 

@@ -307,6 +307,9 @@ impl ConnectionState {
                 ForwardReason::UnsupportedStatement | ForwardReason::Invalid,
                 effects,
             )) => (StatementType::NonSelect, effects),
+            // Origin refuses to prepare several statements; a text of none
+            // is prepared, and rare enough to share the answer.
+            Ok(Action::ForwardBatch(_)) => (StatementType::NonSelect, StatementEffects::unknown()),
             // pg_query failed but origin may still parse it (parser version
             // skew): any Execute of this statement could be a write, so record
             // conservatively at connection scope — the same failure direction
