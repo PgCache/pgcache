@@ -17,8 +17,9 @@
 use std::io::Error;
 
 use crate::util::{
-    TestContext, WireClient, WireResponse, bind_message_build, execute_message_build,
-    metrics_delta, parse_message_build, query_message_build, sync_message_build,
+    Request, Step, TestContext, WireClient, bind_message_build, execute_message_build,
+    metrics_delta, parse_message_build, query_message_build, steps_answer_assert, steps_replay,
+    steps_run, sync_message_build,
 };
 
 mod util;
@@ -35,12 +36,6 @@ const TENANT_2: &str = "TDCZ[2]";
 const SESSION_CALL: &str = "set_config('app.tenant', '2', false)";
 const BLOCK_CALL: &str = "set_config('app.tenant', '2', true)";
 
-/// One request: the messages up to a Sync, or one simple Query.
-type Request = Vec<Vec<u8>>;
-
-/// Requests the client writes before it reads the reply to any of them.
-type Step = Vec<Request>;
-
 fn query(sql: &str) -> Result<Step, Error> {
     Ok(vec![vec![query_message_build(sql)?]])
 }
@@ -55,40 +50,6 @@ fn group(statements: &[&str]) -> Result<Request, Error> {
     }
     request.push(sync_message_build()?);
     Ok(request)
-}
-
-fn rendered(response: &WireResponse) -> String {
-    let mut out: String = response.tags().iter().collect();
-    if let Some(sqlstate) = response.error_sqlstate() {
-        out.push_str(&format!("({sqlstate})"));
-    }
-    let values: Vec<String> = response
-        .first_column_values()
-        .into_iter()
-        .map(|value| value.unwrap_or_else(|| "NULL".to_owned()))
-        .collect();
-    if !values.is_empty() {
-        out.push_str(&format!("[{}]", values.join(",")));
-    }
-    out
-}
-
-async fn steps_run(client: &mut WireClient, steps: &[Step]) -> Result<Vec<String>, Error> {
-    let mut out = Vec::new();
-    for requests in steps {
-        for request in requests {
-            client.messages_write(request).await?;
-        }
-        for _ in requests {
-            out.push(rendered(&client.response_read().await?));
-        }
-    }
-    Ok(out)
-}
-
-async fn replay(port: u16, steps: &[Step]) -> Result<Vec<String>, Error> {
-    let mut client = WireClient::connect(port).await?;
-    steps_run(&mut client, steps).await
 }
 
 /// The proxy with the reads by tenant 1 and by tenant 2 cached, outside a
@@ -111,27 +72,12 @@ async fn setup() -> Result<TestContext, Error> {
             query("COMMIT")?,
         ];
         for _ in 0..3 {
-            replay(ctx.cache_port, &session).await?;
-            replay(ctx.cache_port, &block).await?;
+            steps_replay(ctx.cache_port, &session).await?;
+            steps_replay(ctx.cache_port, &block).await?;
             ctx.cache_settle().await?;
         }
     }
     Ok(ctx)
-}
-
-/// Replay `steps` against origin and through the proxy, and check the two
-/// agree and that the last response is `last`.
-async fn answers_check(
-    ctx: &TestContext,
-    label: &str,
-    steps: &[Step],
-    last: &str,
-) -> Result<(), Error> {
-    let origin = replay(ctx.dbs.origin.db_port(), steps).await?;
-    let proxy = replay(ctx.cache_port, steps).await?;
-    assert_eq!(proxy, origin, "{label}: the proxy answers as origin");
-    assert_eq!(origin.last().map(String::as_str), Some(last), "{label}");
-    Ok(())
 }
 
 /// A session at tenant 1 that runs `middle`, then reads by tenant twice.
@@ -179,9 +125,9 @@ async fn test_setting_of_a_request_that_fails_is_not_kept() -> Result<(), Error>
         ),
     ];
     for (label, middle) in cases {
-        answers_check(&ctx, label, &session_script(middle)?, TENANT_1).await?;
+        steps_answer_assert(&ctx, label, &session_script(middle)?, TENANT_1).await?;
     }
-    answers_check(
+    steps_answer_assert(
         &ctx,
         "control: group that succeeds",
         &session_script(vec![vec![group(&[&call, "select 1"])?]])?,
@@ -224,7 +170,7 @@ async fn test_set_config_call_origin_skips_sets_nothing() -> Result<(), Error> {
     };
     for (label, sql) in shapes(SESSION_CALL) {
         let steps = session_script(vec![query(&sql)?])?;
-        answers_check(&ctx, &format!("session: {label}"), &steps, TENANT_1).await?;
+        steps_answer_assert(&ctx, &format!("session: {label}"), &steps, TENANT_1).await?;
     }
     for (label, sql) in shapes(BLOCK_CALL) {
         let steps = [
@@ -234,7 +180,7 @@ async fn test_set_config_call_origin_skips_sets_nothing() -> Result<(), Error> {
             query(TENANT_READ)?,
             query(TENANT_READ)?,
         ];
-        answers_check(&ctx, &format!("block: {label}"), &steps, TENANT_1).await?;
+        steps_answer_assert(&ctx, &format!("block: {label}"), &steps, TENANT_1).await?;
     }
     Ok(())
 }
@@ -265,7 +211,7 @@ async fn test_set_config_call_origin_runs_sets_the_value() -> Result<(), Error> 
         ),
     ] {
         let steps = session_script(vec![query(&sql)?])?;
-        answers_check(&ctx, label, &steps, TENANT_2).await?;
+        steps_answer_assert(&ctx, label, &steps, TENANT_2).await?;
     }
     let steps = [
         query("SET app.tenant = '1'")?,
@@ -274,7 +220,7 @@ async fn test_set_config_call_origin_runs_sets_the_value() -> Result<(), Error> 
         query(TENANT_READ)?,
         query(TENANT_READ)?,
     ];
-    answers_check(&ctx, "block: plain call", &steps, TENANT_2).await
+    steps_answer_assert(&ctx, "block: plain call", &steps, TENANT_2).await
 }
 
 /// A value the statement states for certain is still taken without a

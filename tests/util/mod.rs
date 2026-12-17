@@ -7,6 +7,7 @@ mod http;
 mod metrics;
 mod pgproto;
 mod process;
+mod replay;
 mod wire;
 
 use std::io::Error;
@@ -34,6 +35,9 @@ pub(crate) use process::{
     connect_pgcache_pinned_fault, connect_pgcache_pinned_small_cache, connect_pgcache_small_cache,
     connect_pgcache_tls, find_available_port, pgcache_client_connect, pgcache_run_to_exit,
     pgtemp_start, proxy_wait_for_ready, start_databases,
+};
+pub(crate) use replay::{
+    Request, Step, response_render, steps_answer_assert, steps_replay, steps_run,
 };
 pub(crate) use wire::{
     WireClient, WireMessage, WireResponse, bind_message_build, bind_portal_message_build,

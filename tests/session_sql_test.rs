@@ -16,21 +16,16 @@
 use std::io::Error;
 
 use crate::util::{
-    TestContext, WireClient, WireResponse, bind_message_build, bind_portal_message_build,
+    Request, Step, TestContext, WireClient, bind_message_build, bind_portal_message_build,
     close_message_build, describe_message_build, execute_message_build,
-    execute_portal_message_build, parse_message_build, query_message_build, sync_message_build,
+    execute_portal_message_build, parse_message_build, query_message_build, response_render,
+    steps_replay, sync_message_build,
 };
 
 mod util;
 
 const RAW_ON: (&str, &str) = ("PGCACHE_FAULT_READ_YOUR_WRITES_OFF", "0");
 const READ: &str = "select name from ss_items where id = $1";
-
-/// One request: the messages up to a Sync, or one simple Query.
-type Request = Vec<Vec<u8>>;
-
-/// Requests the client writes before it reads the reply to any of them.
-type Step = Vec<Request>;
 
 fn step(request: Request) -> Step {
     vec![request]
@@ -112,37 +107,6 @@ fn proxy_held() -> Result<Vec<Step>, Error> {
     ])
 }
 
-fn rendered(response: &WireResponse) -> String {
-    let mut out: String = response.tags().iter().collect();
-    if let Some(sqlstate) = response.error_sqlstate() {
-        out.push_str(&format!("({sqlstate})"));
-    }
-    let values: Vec<String> = response
-        .first_column_values()
-        .into_iter()
-        .map(|value| value.unwrap_or_else(|| "NULL".to_owned()))
-        .collect();
-    if !values.is_empty() {
-        out.push_str(&format!("[{}]", values.join(",")));
-    }
-    out
-}
-
-/// Replay `steps` on a new connection to `port`.
-async fn replay(port: u16, steps: &[Step]) -> Result<Vec<String>, Error> {
-    let mut client = WireClient::connect(port).await?;
-    let mut out = Vec::new();
-    for requests in steps {
-        for request in requests {
-            client.messages_write(request).await?;
-        }
-        for _ in requests {
-            out.push(rendered(&client.response_read().await?));
-        }
-    }
-    Ok(out)
-}
-
 struct Case {
     label: &'static str,
     steps: Vec<Step>,
@@ -181,8 +145,8 @@ async fn context() -> Result<TestContext, Error> {
 async fn cases_assert(ctx: &TestContext, cases: &[Case]) -> Result<(), Error> {
     let mut failures = Vec::new();
     for case in cases {
-        let origin = replay(ctx.dbs.origin.db_port(), &case.steps).await?;
-        let proxy = replay(ctx.cache_port, &case.steps).await?;
+        let origin = steps_replay(ctx.dbs.origin.db_port(), &case.steps).await?;
+        let proxy = steps_replay(ctx.cache_port, &case.steps).await?;
         if origin != case.expected {
             failures.push(format!(
                 "{}: origin answered {origin:?}, expected {:?}",
@@ -683,28 +647,31 @@ async fn test_statement_origin_refuses_to_take_leaves_the_connection_usable() ->
         ctx.cache_settle().await?;
     }
     assert_eq!(
-        rendered(&client.messages_send(&gone_prepare(true)?).await?),
+        response_render(&client.messages_send(&gone_prepare(true)?).await?),
         "1tTZ"
     );
-    assert_eq!(rendered(&client.messages_send(&close("s1")?).await?), "3Z");
     assert_eq!(
-        rendered(&client.messages_send(&gone_prepare(false)?).await?),
+        response_render(&client.messages_send(&close("s1")?).await?),
+        "3Z"
+    );
+    assert_eq!(
+        response_render(&client.messages_send(&gone_prepare(false)?).await?),
         "1Z"
     );
     ctx.query("DROP TABLE ss_gone", &[]).await?;
 
     assert_eq!(
-        rendered(&client.messages_send(&query("deallocate s1")?).await?),
+        response_render(&client.messages_send(&query("deallocate s1")?).await?),
         "EZ(26000)"
     );
     assert_eq!(
-        rendered(&client.messages_send(&query("select 7")?).await?),
+        response_render(&client.messages_send(&query("select 7")?).await?),
         "TDCZ[7]"
     );
     let mut request = vec![parse("")?];
     request.extend(run("")?);
     assert_eq!(
-        rendered(&client.messages_send(&request).await?),
+        response_render(&client.messages_send(&request).await?),
         "12DCZ[one]"
     );
     Ok(())

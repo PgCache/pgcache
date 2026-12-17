@@ -17,8 +17,8 @@
 use std::io::Error;
 
 use crate::util::{
-    TestContext, WireClient, WireResponse, assert_cache_hit, assert_cache_miss, metrics_delta,
-    query_message_build,
+    Step, TestContext, WireClient, assert_cache_hit, assert_cache_miss, metrics_delta,
+    query_message_build, steps_answer_assert, steps_replay, steps_run,
 };
 
 mod util;
@@ -41,49 +41,12 @@ const ANN_CLAIMS: &str =
 const ANN_SUB: &str = "select set_config('request.jwt.claim.sub', 'ann', true)";
 const ANN_ROLE: &str = "set local role ann";
 
-/// Simple Queries the client writes before it reads the reply to any.
-type Step = Vec<Vec<u8>>;
-
 fn query(sql: &str) -> Result<Step, Error> {
-    Ok(vec![query_message_build(sql)?])
+    Ok(vec![vec![query_message_build(sql)?]])
 }
 
 fn queries(statements: &[&str]) -> Result<Vec<Step>, Error> {
     statements.iter().map(|sql| query(sql)).collect()
-}
-
-fn rendered(response: &WireResponse) -> String {
-    let mut out: String = response.tags().iter().collect();
-    if let Some(sqlstate) = response.error_sqlstate() {
-        out.push_str(&format!("({sqlstate})"));
-    }
-    let values: Vec<String> = response
-        .first_column_values()
-        .into_iter()
-        .map(|value| value.unwrap_or_else(|| "NULL".to_owned()))
-        .collect();
-    if !values.is_empty() {
-        out.push_str(&format!("[{}]", values.join(",")));
-    }
-    out
-}
-
-async fn steps_run(client: &mut WireClient, steps: &[Step]) -> Result<Vec<String>, Error> {
-    let mut out = Vec::new();
-    for requests in steps {
-        for request in requests {
-            client.messages_write(std::slice::from_ref(request)).await?;
-        }
-        for _ in requests {
-            out.push(rendered(&client.response_read().await?));
-        }
-    }
-    Ok(out)
-}
-
-async fn replay(port: u16, steps: &[Step]) -> Result<Vec<String>, Error> {
-    let mut client = WireClient::connect(port).await?;
-    steps_run(&mut client, steps).await
 }
 
 /// A block that runs `setup`, then `read` three times.
@@ -115,7 +78,7 @@ async fn setup() -> Result<TestContext, Error> {
     warm.push(block(&[ANN_CLAIMS, ANN_SUB, ANN_ROLE], CLAIM_READ)?);
     for steps in &warm {
         for _ in 0..3 {
-            replay(ctx.cache_port, steps).await?;
+            steps_replay(ctx.cache_port, steps).await?;
             ctx.cache_settle().await?;
         }
     }
@@ -143,14 +106,14 @@ async fn test_settings_sent_as_one_text_key_the_reads_behind_it() -> Result<(), 
         ),
     ];
     for (label, statements, read) in cases {
-        let origin = replay(ctx.dbs.origin.db_port(), &block(statements, read)?).await?;
+        let origin = steps_replay(ctx.dbs.origin.db_port(), &block(statements, read)?).await?;
         let text = format!("{};", statements.join("; "));
         for (form, setup) in [
             ("one by one", statements),
             ("one text", &[text.as_str()][..]),
         ] {
             let before = ctx.metrics().await?;
-            let answers = replay(ctx.cache_port, &block(setup, read)?).await?;
+            let answers = steps_replay(ctx.cache_port, &block(setup, read)?).await?;
             let delta = metrics_delta(&before, &ctx.metrics().await?);
             assert_eq!(
                 answers.get(setup.len() + 1..),
@@ -172,21 +135,6 @@ fn session_script(middle: &[&str]) -> Result<Vec<Step>, Error> {
     steps.extend(queries(middle)?);
     steps.extend(queries(&[TENANT_READ, TENANT_READ])?);
     Ok(steps)
-}
-
-/// Replay `steps` against origin and through the proxy, and check the two
-/// agree and that the last response is `last`.
-async fn answers_check(
-    ctx: &TestContext,
-    label: &str,
-    steps: &[Step],
-    last: &str,
-) -> Result<(), Error> {
-    let origin = replay(ctx.dbs.origin.db_port(), steps).await?;
-    let proxy = replay(ctx.cache_port, steps).await?;
-    assert_eq!(proxy, origin, "{label}: the proxy answers as origin");
-    assert_eq!(origin.last().map(String::as_str), Some(last), "{label}");
-    Ok(())
 }
 
 /// Each text leaves the session, or the block, reading as origin does:
@@ -280,7 +228,7 @@ async fn test_text_of_several_statements_answers_as_origin() -> Result<(), Error
         ),
     ];
     for (label, middle, last) in cases {
-        answers_check(&ctx, label, &session_script(middle)?, last).await?;
+        steps_answer_assert(&ctx, label, &session_script(middle)?, last).await?;
     }
     Ok(())
 }
