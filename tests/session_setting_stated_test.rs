@@ -18,8 +18,8 @@ use std::io::Error;
 
 use crate::util::{
     Request, Step, TestContext, WireClient, bind_message_build, execute_message_build,
-    metrics_delta, parse_message_build, query_message_build, steps_answer_assert, steps_replay,
-    steps_run, sync_message_build,
+    metrics_delta, parse_message_build, query_message_build, query_step_build, steps_answer_assert,
+    steps_replay, steps_run, sync_message_build,
 };
 
 mod util;
@@ -35,10 +35,6 @@ const TENANT_1: &str = "TDDCZ[1,3]";
 const TENANT_2: &str = "TDCZ[2]";
 const SESSION_CALL: &str = "set_config('app.tenant', '2', false)";
 const BLOCK_CALL: &str = "set_config('app.tenant', '2', true)";
-
-fn query(sql: &str) -> Result<Step, Error> {
-    Ok(vec![vec![query_message_build(sql)?]])
-}
 
 /// Each statement through Parse, Bind and Execute, under one Sync.
 fn group(statements: &[&str]) -> Result<Request, Error> {
@@ -62,14 +58,14 @@ async fn setup() -> Result<TestContext, Error> {
     ctx.cdc_apply_settle().await?;
     for tenant in ["1", "2"] {
         let session = [
-            query(&format!("SET app.tenant = '{tenant}'"))?,
-            query(TENANT_READ)?,
+            query_step_build(&format!("SET app.tenant = '{tenant}'"))?,
+            query_step_build(TENANT_READ)?,
         ];
         let block = [
-            query("BEGIN")?,
-            query(&format!("SET LOCAL app.tenant = '{tenant}'"))?,
-            query(TENANT_READ)?,
-            query("COMMIT")?,
+            query_step_build("BEGIN")?,
+            query_step_build(&format!("SET LOCAL app.tenant = '{tenant}'"))?,
+            query_step_build(TENANT_READ)?,
+            query_step_build("COMMIT")?,
         ];
         for _ in 0..3 {
             steps_replay(ctx.cache_port, &session).await?;
@@ -82,10 +78,13 @@ async fn setup() -> Result<TestContext, Error> {
 
 /// A session at tenant 1 that runs `middle`, then reads by tenant twice.
 fn session_script(middle: Vec<Step>) -> Result<Vec<Step>, Error> {
-    let mut steps = vec![query("SET app.tenant = '1'")?, query(TENANT_READ)?];
+    let mut steps = vec![
+        query_step_build("SET app.tenant = '1'")?,
+        query_step_build(TENANT_READ)?,
+    ];
     steps.extend(middle);
-    steps.push(query(TENANT_READ)?);
-    steps.push(query(TENANT_READ)?);
+    steps.push(query_step_build(TENANT_READ)?);
+    steps.push(query_step_build(TENANT_READ)?);
     Ok(steps)
 }
 
@@ -110,11 +109,13 @@ async fn test_setting_of_a_request_that_fails_is_not_kept() -> Result<(), Error>
         ),
         (
             "one statement that fails after the call",
-            vec![query(&format!("select {SESSION_CALL}, 1/(select 0)"))?],
+            vec![query_step_build(&format!(
+                "select {SESSION_CALL}, 1/(select 0)"
+            ))?],
         ),
         (
             "several statements in one Query, the last failing",
-            vec![query(&format!("{call}; select 1/0"))?],
+            vec![query_step_build(&format!("{call}; select 1/0"))?],
         ),
         (
             "failing group with the read written behind it",
@@ -169,16 +170,16 @@ async fn test_set_config_call_origin_skips_sets_nothing() -> Result<(), Error> {
         ]
     };
     for (label, sql) in shapes(SESSION_CALL) {
-        let steps = session_script(vec![query(&sql)?])?;
+        let steps = session_script(vec![query_step_build(&sql)?])?;
         steps_answer_assert(&ctx, &format!("session: {label}"), &steps, TENANT_1).await?;
     }
     for (label, sql) in shapes(BLOCK_CALL) {
         let steps = [
-            query("SET app.tenant = '1'")?,
-            query("BEGIN")?,
-            query(&sql)?,
-            query(TENANT_READ)?,
-            query(TENANT_READ)?,
+            query_step_build("SET app.tenant = '1'")?,
+            query_step_build("BEGIN")?,
+            query_step_build(&sql)?,
+            query_step_build(TENANT_READ)?,
+            query_step_build(TENANT_READ)?,
         ];
         steps_answer_assert(&ctx, &format!("block: {label}"), &steps, TENANT_1).await?;
     }
@@ -210,15 +211,15 @@ async fn test_set_config_call_origin_runs_sets_the_value() -> Result<(), Error> 
             format!("select {SESSION_CALL} offset 1"),
         ),
     ] {
-        let steps = session_script(vec![query(&sql)?])?;
+        let steps = session_script(vec![query_step_build(&sql)?])?;
         steps_answer_assert(&ctx, label, &steps, TENANT_2).await?;
     }
     let steps = [
-        query("SET app.tenant = '1'")?,
-        query("BEGIN")?,
-        query(&format!("select {BLOCK_CALL}"))?,
-        query(TENANT_READ)?,
-        query(TENANT_READ)?,
+        query_step_build("SET app.tenant = '1'")?,
+        query_step_build("BEGIN")?,
+        query_step_build(&format!("select {BLOCK_CALL}"))?,
+        query_step_build(TENANT_READ)?,
+        query_step_build(TENANT_READ)?,
     ];
     steps_answer_assert(&ctx, "block: plain call", &steps, TENANT_2).await
 }
@@ -230,15 +231,18 @@ async fn test_set_config_call_origin_runs_sets_the_value() -> Result<(), Error> 
 async fn test_stated_value_needs_a_probe_only_after_an_error() -> Result<(), Error> {
     let mut ctx = setup().await?;
     let mut client = WireClient::connect(ctx.cache_port).await?;
-    let start = [query("SET app.tenant = '1'")?, query(TENANT_READ)?];
+    let start = [
+        query_step_build("SET app.tenant = '1'")?,
+        query_step_build(TENANT_READ)?,
+    ];
     assert_eq!(steps_run(&mut client, &start).await?[1], TENANT_1);
 
     let before = ctx.metrics().await?;
     let stated = [
-        query(&format!("select {SESSION_CALL}"))?,
-        query(TENANT_READ)?,
-        query("SET app.tenant = '1'")?,
-        query(TENANT_READ)?,
+        query_step_build(&format!("select {SESSION_CALL}"))?,
+        query_step_build(TENANT_READ)?,
+        query_step_build("SET app.tenant = '1'")?,
+        query_step_build(TENANT_READ)?,
     ];
     let answers = steps_run(&mut client, &stated).await?;
     assert_eq!(answers[1], TENANT_2);
@@ -250,8 +254,8 @@ async fn test_stated_value_needs_a_probe_only_after_an_error() -> Result<(), Err
     let before = ctx.metrics().await?;
     let failed = [
         vec![group(&[&format!("select {SESSION_CALL}"), "select 1/0"])?],
-        query(TENANT_READ)?,
-        query(TENANT_READ)?,
+        query_step_build(TENANT_READ)?,
+        query_step_build(TENANT_READ)?,
     ];
     let answers = steps_run(&mut client, &failed).await?;
     assert_eq!(answers[1], TENANT_1);

@@ -409,6 +409,20 @@ pub(crate) async fn assert_cache_hit(
     Ok(after)
 }
 
+/// The writer's role poll has seen a role catalog change since `before`.
+pub(crate) async fn role_change_wait(
+    ctx: &mut TestContext,
+    before: &MetricsSnapshot,
+) -> Result<(), Error> {
+    for _ in 0..100 {
+        if ctx.metrics().await?.cache_role_changes > before.cache_role_changes {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(Error::other("the role poll never saw the role change"))
+}
+
 /// Warm `query` into cache: a miss, settle, then a hit serving origin's
 /// rows. Returns the metrics after the hit.
 pub(crate) async fn query_warm(

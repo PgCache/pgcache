@@ -487,6 +487,22 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "setting and COMMIT in one group, outside a block and inside one",
         "P:_:G1:t B:_:I0 E P:_:T1 B:_:- E S | Q:R1:0 | Q:begin | P:_:G1:t B:_:I0 E P:_:T1 B:_:- E S + Q:R1:0",
     ),
+    (
+        "second BEGIN in one group, behind a setting",
+        "P:_:T0 B:_:- E P:_:G1:t B:_:I0 E P:_:T0 B:_:- E S | Q:R1:0 | P:_:R2:t B:_:I0 E S | Q:rollback | Q:R1:0",
+    ),
+    (
+        "BEGIN sent into the block a Query opened behind a setting",
+        "Q:batch:setbegin | Q:begin | Q:R1:0 | P:_:R2:t B:_:I0 E S | Q:commit | Q:R1:0",
+    ),
+    (
+        "setting ahead of BEGIN in one Query, behind a COMMIT not yet answered",
+        "Q:begin | Q:R1:0 | Q:commit + Q:batch:setbegin + Q:R1:0 | P:_:R2:t B:_:I0 E S | Q:rollback | Q:R1:0",
+    ),
+    (
+        "setting and BEGIN in one group, behind a COMMIT not yet answered",
+        "Q:begin | Q:commit + P:_:G1:t B:_:I0 E P:_:T0 B:_:- E S + Q:R1:0 | Q:commit | Q:R1:0",
+    ),
 ];
 
 /// How a shape's flights are replayed.

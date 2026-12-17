@@ -16,7 +16,7 @@ use tokio_postgres::{Client, SimpleQueryMessage, error::SqlState};
 use crate::util::{
     MetricsSnapshot, TestContext, WireClient, assert_cache_hit, assert_cache_miss,
     bind_message_build, connect_cache_db, execute_message_build, metrics_delta,
-    parse_message_build, query_warm, result_rows, sync_message_build,
+    parse_message_build, query_warm, result_rows, role_change_wait, sync_message_build,
 };
 
 mod util;
@@ -332,17 +332,6 @@ async fn resolve_wait(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     Err(Error::other("the writer never counted the resolve"))
-}
-
-/// The writer's role poll has seen a role catalog change since `before`.
-async fn role_change_wait(ctx: &mut TestContext, before: &MetricsSnapshot) -> Result<(), Error> {
-    for _ in 0..100 {
-        if ctx.metrics().await?.cache_role_changes > before.cache_role_changes {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Err(Error::other("the role poll never saw the role change"))
 }
 
 fn row(id: &str, body: &str) -> Vec<Option<String>> {

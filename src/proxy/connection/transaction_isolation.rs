@@ -22,17 +22,20 @@
 //! level that leaves open (the default unknown, a `BEGIN` answered inside a
 //! block, several in one request, a block no statement the proxy read
 //! opened) has it read with `SHOW transaction_isolation`, which inside a
-//! block is the block's level. Explicit statements only ever tighten the
-//! tracked state; only a probe establishes READ COMMITTED, so a statement
-//! that failed at origin can never make the proxy serve wrongly. Unknown
-//! means forward, and unknown is transient: one round trip.
+//! block is the block's level. So has a block a `BEGIN` opened behind changes
+//! its request made on an unsettled reading of where it ran. Explicit
+//! statements only ever tighten the tracked state; only a probe establishes
+//! READ COMMITTED, so a statement that failed at origin can never make the
+//! proxy serve wrongly. Unknown means forward, and unknown is transient: one
+//! round trip.
 //!
 //! Effects are applied when a statement is forwarded, which can run ahead of
 //! the ReadyForQuery that reports the block it lands in (pipelining). Block
 //! membership is therefore the status or a forwarded `BEGIN` whose
 //! ReadyForQuery has not arrived (the exchange queue's), not the lagging
-//! status alone. Within a request, the transaction control already
-//! forwarded says where the next statement lands (`request_transaction.rs`).
+//! status alone, and is certain only once no reply on its way can move the
+//! status. Within a request, the transaction control already forwarded says
+//! where the next statement lands (`request_transaction.rs`).
 //!
 //! Not observable, and documented as limitations: a `postgresql.conf` reload
 //! that changes the default under a live session, and a `SET` executed from
@@ -45,15 +48,29 @@ use crate::proxy::session_settings::IsolationState;
 use crate::query::guc::Guc;
 use crate::query::write::{IsolationEffect, IsolationLevel, StatementEffects, TransactionBoundary};
 
+/// How a statement that opens a transaction block was forwarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpeningKind {
+    /// `BEGIN`, with every change the block starts with applied behind it.
+    Begin,
+    /// `BEGIN` behind settings changes its request made while a block read
+    /// as open, on a status a reply on its way could still move. If that
+    /// block was gone the changes are this one's, so its values are read by
+    /// a probe.
+    BeginUnsettled,
+    /// `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`: the block it opens keeps
+    /// the level of the one it ends.
+    Chain,
+}
+
 /// A forwarded statement that opens a transaction block, until the
 /// ReadyForQuery of its request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BlockOpening {
-    /// `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`: the block it opens keeps
-    /// the level of the one it ends.
-    chained: bool,
+    kind: OpeningKind,
     /// A level stricter than READ COMMITTED declared for the block: by the
-    /// statement's own clause, or by a `SET TRANSACTION` forwarded behind it.
+    /// statement's own clause, or by a `SET TRANSACTION` forwarded behind it
+    /// or ahead of it in the transaction of its request.
     level: Option<IsolationLevel>,
     /// The settings mutation the statement was forwarded behind: a block
     /// value marked later was set in the block this opens, or a later one.
@@ -72,6 +89,12 @@ pub(super) enum TransactionForwardReason {
     IsolationStrict,
 }
 
+impl BlockOpening {
+    fn chained(&self) -> bool {
+        self.kind == OpeningKind::Chain
+    }
+}
+
 impl ConnectionState {
     /// Whether the statement being forwarded lands inside a block: the status
     /// says so, or a forwarded `BEGIN` has not been answered yet.
@@ -83,7 +106,8 @@ impl ConnectionState {
     /// A statement can only tighten what is known: an explicit READ COMMITTED
     /// is confirmed by re-probing rather than trusted (it may have failed at
     /// origin, e.g. `SET TRANSACTION` after the first query).
-    pub(super) fn isolation_effects_apply(&mut self, effects: &StatementEffects, in_block: bool) {
+    pub(super) fn isolation_effects_apply(&mut self, effects: &StatementEffects) {
+        let in_block = self.request.landing.in_block();
         let declared = match effects.isolation {
             IsolationEffect::None => None,
             // READ COMMITTED never tightens anything, so it is ignored.
@@ -108,7 +132,9 @@ impl ConnectionState {
         };
         match effects.transaction {
             Some(TransactionBoundary::Begin) => self.request_block_begin(declared),
-            Some(TransactionBoundary::Chain) => self.block_opening_mark(true, declared),
+            Some(TransactionBoundary::Chain) => {
+                self.block_opening_mark(OpeningKind::Chain, declared);
+            }
             Some(TransactionBoundary::End) => self.request_transaction_end(),
             None => {
                 if let Some(level) = declared {
@@ -120,9 +146,9 @@ impl ConnectionState {
 
     /// A statement that opens a block is about to be written, declaring
     /// `level` for it if any.
-    pub(super) fn block_opening_mark(&mut self, chained: bool, level: Option<IsolationLevel>) {
+    pub(super) fn block_opening_mark(&mut self, kind: OpeningKind, level: Option<IsolationLevel>) {
         self.exchanges.begin_mark(BlockOpening {
-            chained,
+            kind,
             level,
             settings_seq: self.session_settings.probe_seq(),
         });
@@ -130,13 +156,17 @@ impl ConnectionState {
 
     /// `SET TRANSACTION` to a level stricter than READ COMMITTED. In the
     /// request's own transaction it is the level of the block a `BEGIN`
-    /// behind it opens. Else it lands in the open block, or in the one a
-    /// `BEGIN` still unanswered opens: which is not known yet, so both are
-    /// tightened.
+    /// behind it opens; else a block takes it.
     fn transaction_level_tighten(&mut self, level: IsolationLevel) {
-        if self.request_landing.level_declare(level) {
-            return;
+        if !self.request.landing.level_declare(level) {
+            self.block_level_tighten(level);
         }
+    }
+
+    /// A level stricter than READ COMMITTED lands in the open block, or in
+    /// the one a `BEGIN` still unanswered opens: which is not known yet, so
+    /// both are tightened.
+    pub(super) fn block_level_tighten(&mut self, level: IsolationLevel) {
         if self.in_transaction() {
             self.block_isolation = IsolationState::Known(level);
         }
@@ -169,14 +199,20 @@ impl ConnectionState {
     pub(super) fn isolation_block_transition(&mut self, previous: TransactionStatus) {
         let openings = self.exchanges.begins_answered_take();
         let was_in_block = previous != TransactionStatus::Idle;
-        if !was_in_block && openings.is_empty() && self.in_transaction() {
+        let unsettled = openings
+            .last()
+            .is_some_and(|opening| opening.kind == OpeningKind::BeginUnsettled);
+        let unseen = unsettled || (!was_in_block && openings.is_empty());
+        if unseen && self.in_transaction() {
             self.block_unseen_mark();
         }
         match self.transaction_status {
             TransactionStatus::Idle if was_in_block || !openings.is_empty() => self.block_exit(),
             TransactionStatus::Idle => {}
             TransactionStatus::InTransaction => {
-                self.block_settings_settle(&openings, !was_in_block);
+                if !unsettled {
+                    self.block_settings_settle(&openings, !was_in_block);
+                }
                 self.block_level_settle(&openings, !was_in_block);
             }
             // A failed block serves nothing, and what its settings are is
@@ -196,20 +232,22 @@ impl ConnectionState {
         let Some(through) = openings.last().map(|opening| opening.settings_seq) else {
             return;
         };
-        if entered || openings.iter().all(|opening| opening.chained) {
+        if entered || openings.iter().all(BlockOpening::chained) {
             self.session_settings_update(|settings| settings.block_values_drop(Some(through)));
         } else {
             self.session_settings_update(|settings| settings.block_values_unknown_mark(through));
         }
     }
 
-    /// A block is open that no statement the proxy read opened: a text it
-    /// could not read did. What that text changed ahead of its `BEGIN` is
-    /// the block's, so every block value is for an in-block probe to read,
-    /// and a session value stated behind it may be the block's too.
+    /// A block is open whose start the proxy did not follow: a text it
+    /// could not read opened it, or a `BEGIN` behind changes that an
+    /// unsettled reading filed under an earlier block. What was changed
+    /// ahead of the `BEGIN` is the block's, so every block value is for an
+    /// in-block probe to read, and a session value stated behind it may be
+    /// the block's too.
     fn block_unseen_mark(&mut self) {
         self.session_settings_update(|settings| {
-            settings.block_values_unknown_all();
+            settings.block_values_all_unknown_mark();
             settings.stated_values_revoke();
         });
     }
@@ -250,8 +288,10 @@ impl ConnectionState {
         let declared = openings.last().and_then(|opening| opening.level);
         self.block_isolation = match (declared, openings) {
             (Some(level), _) => IsolationState::Known(level),
-            (None, [_]) if entered => self.session_settings.isolation(),
-            (None, _) if !entered && openings.iter().all(|opening| opening.chained) => return,
+            (None, [opening]) if entered && opening.kind != OpeningKind::BeginUnsettled => {
+                self.session_settings.isolation()
+            }
+            (None, _) if !entered && openings.iter().all(BlockOpening::chained) => return,
             (None, _) => IsolationState::Unknown,
         };
     }

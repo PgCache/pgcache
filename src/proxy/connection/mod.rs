@@ -40,7 +40,7 @@ use cache_batch::CacheSlot;
 use describe_cache::{DESCRIBE_CACHE_CAPACITY, DescribeCacheEntry, DescribeKey};
 use extended_buffer::{ExtendedPending, ReplyEffect};
 pub use relay::connection_task;
-use request_transaction::RequestLanding;
+use request_transaction::RequestState;
 use session::Session;
 use telemetry::QueryTelemetry;
 use transaction_isolation::{BlockOpening, TransactionForwardReason};
@@ -76,8 +76,9 @@ pub(super) struct ConnectionState {
     /// TRANSACTION`. Meaningless outside a block.
     block_isolation: IsolationState,
 
-    /// Where the next statement of the request being forwarded lands.
-    request_landing: RequestLanding,
+    /// The request being forwarded: where its next statement lands, and
+    /// what it changed that the session settings do not hold yet.
+    request: RequestState,
 
     /// Whether the client has run a query in the open transaction, which
     /// takes its snapshot. An injected `SELECT` waits for one rather than

@@ -275,6 +275,17 @@ pub(crate) fn query_message_build(sql: &str) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// A simple `Query` message whose text is `bytes`, which need not be UTF-8.
+pub(crate) fn query_bytes_message_build(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let len = u32::try_from(bytes.len() + 5).map_err(Error::other)?;
+    let mut out = Vec::with_capacity(bytes.len() + 6);
+    out.push(b'Q');
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    out.push(0);
+    Ok(out)
+}
+
 /// A frontend message: `tag`, the length word (counting itself), `body`.
 fn frontend_message_build(tag: u8, body: &[u8]) -> Result<Vec<u8>, Error> {
     let len = u32::try_from(body.len() + 4).map_err(Error::other)?;

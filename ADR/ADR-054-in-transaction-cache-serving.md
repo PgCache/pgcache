@@ -86,7 +86,10 @@ read-after-write gate.
   `BEGIN` that opens no block is dropped with its level. A `SET TRANSACTION`
   forwarded ahead of a `BEGIN` of the same request, outside a block, runs in
   the transaction that `BEGIN` makes the block, so its level is that block's
-  (ADR-056, PGC-697). When that reply leaves a block open without saying
+  (ADR-056, PGC-697); it is carried the same when the request was read as
+  inside a block on a status a reply on its way could still move. A `BEGIN`
+  sent into a block that is open for certain opens nothing, and only its
+  level tightens. When that reply leaves a block open without saying
   which statement opened it or at what level (a `BEGIN` answered inside a
   block, several in one request, a block no statement the proxy read opened),
   the level is unknown and is read where it stands. `AND CHAIN` keeps the

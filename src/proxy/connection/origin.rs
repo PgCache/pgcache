@@ -127,6 +127,7 @@ impl ConnectionState {
             self.egress.origin_seal(slot);
             self.skipped_effects_apply();
         }
+        self.request_end_check();
         self.origin_write_buf.push_back(bytes);
         read
     }
@@ -171,6 +172,7 @@ impl ConnectionState {
                 self.egress.origin_seal(slot);
             }
             self.skipped_effects_apply();
+            self.request_end_check();
         }
         self.origin_write_buf.extend(bytes);
     }

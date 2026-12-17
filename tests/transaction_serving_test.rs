@@ -9,7 +9,7 @@ use std::io::Error;
 use crate::util::{
     TestContext, WireClient, assert_cache_hit, assert_cache_miss, assert_row_at,
     bind_message_build, execute_message_build, metrics_delta, parse_message_build,
-    query_message_build, sync_message_build,
+    query_bytes_message_build, query_message_build, sync_message_build,
 };
 
 mod util;
@@ -1068,22 +1068,33 @@ async fn test_settings_probe_is_sent_at_once_in_a_block_that_has_run_a_query() -
 }
 
 /// (PGC-686) A transaction that follows another without the connection
-/// going idle starts with no snapshot, whether the proxy can read the
-/// statement that began it (`AND CHAIN`) or not (a multi-statement Query).
+/// going idle starts with no snapshot, however the boundary is sent: as
+/// `AND CHAIN`, as a `COMMIT` and a `BEGIN` in one Query, or in a text the
+/// proxy cannot read (a LATIN1 byte, which origin takes under that client
+/// encoding).
 #[tokio::test]
 async fn test_block_that_follows_another_starts_with_no_snapshot() -> Result<(), Error> {
     let mut ctx = TestContext::setup_fault(&[RAW_ON]).await?;
     seed_and_register(&mut ctx, READ_ONE).await?;
-    for boundary in ["COMMIT AND CHAIN", "COMMIT; BEGIN"] {
+    let boundaries: [&[u8]; 3] = [
+        b"COMMIT AND CHAIN",
+        b"COMMIT; BEGIN",
+        b"COMMIT; BEGIN /* \xe9 */",
+    ];
+    for boundary in boundaries {
+        let label = String::from_utf8_lossy(boundary);
         let mut wire = block_open(&mut ctx, "BEGIN").await?;
+        wire.query("SET client_encoding = 'LATIN1'").await?;
         wire.query("SELECT 1").await?;
-        let next = wire.query(boundary).await?;
-        assert_eq!(next.ready_status(), b'T', "{boundary}");
+        wire.messages_write(&[query_bytes_message_build(boundary)?])
+            .await?;
+        let next = wire.response_read().await?;
+        assert_eq!(next.ready_status(), b'T', "{label}");
         block_setting_reset(&mut wire).await?;
         let set = wire
             .query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .await?;
-        assert_eq!(set.error_sqlstate(), None, "{boundary}");
+        assert_eq!(set.error_sqlstate(), None, "{label}");
         wire.query("COMMIT").await?;
     }
     Ok(())

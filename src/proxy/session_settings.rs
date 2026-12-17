@@ -101,9 +101,11 @@ impl SettingState {
     }
 
     /// A custom setting first seen at mutation `seq`: unknown until a probe
-    /// samples it or a statement sets it to a literal.
-    fn for_custom(seq: u64) -> Self {
-        Self {
+    /// samples it or a statement sets it to a literal. Inside a block that
+    /// may have changed it unseen since `block_unread`, the block value is
+    /// unknown as well, so an in-block sample is not taken for the session's.
+    fn for_custom(seq: u64, block_unread: Option<u64>) -> Self {
+        let mut state = Self {
             session: SettingValue::Unknown,
             session_since: seq,
             block: None,
@@ -111,7 +113,11 @@ impl SettingState {
             touched_in_block: false,
             reported: false,
             block_sample_valid: true,
+        };
+        if let Some(since) = block_unread {
+            state.block_unknown_mark(since);
         }
+        state
     }
 
     /// A statement set this setting to a value the proxy read off it. A
@@ -398,6 +404,10 @@ pub(crate) struct SessionSettings {
     /// The custom names the in-flight settings probe samples, in column order
     /// after the fixed settings.
     probe_custom_names: Vec<EcoString>,
+    /// The mutation at which the open block last changed settings the proxy
+    /// could not name (it opened unseen, or a statement in it may have set
+    /// any): a custom setting first tracked inside it may hold a block value.
+    block_unread_since: Option<u64>,
 }
 
 /// What a read at one scope dispatches with, derived from the values in
@@ -442,6 +452,7 @@ impl SessionSettings {
             block: ScopeViews::unknown(),
             custom: BTreeMap::new(),
             probe_custom_names: Vec::new(),
+            block_unread_since: None,
         };
         settings.views_rederive();
         settings
@@ -629,11 +640,11 @@ impl SessionSettings {
     /// Track `names` from now on (the settings the policies of a relation
     /// being read depend on): one not yet tracked is unknown until probed.
     pub(crate) fn custom_require(&mut self, names: &[EcoString]) {
-        let seq = self.mutation_seq;
+        let (seq, block_unread) = (self.mutation_seq, self.block_unread_since);
         for name in names {
             self.custom
                 .entry(name.clone())
-                .or_insert_with(|| SettingState::for_custom(seq));
+                .or_insert_with(|| SettingState::for_custom(seq, block_unread));
         }
     }
 
@@ -681,12 +692,12 @@ impl SessionSettings {
     /// outside a block changes no value, but defines the setting all the same.
     pub(crate) fn custom_effects_apply(&mut self, effects: &[CustomSettingEffect], in_block: bool) {
         self.mutation_seq += 1;
-        let seq = self.mutation_seq;
+        let (seq, block_unread) = (self.mutation_seq, self.block_unread_since);
         for effect in effects {
             let state = self
                 .custom
                 .entry(effect.name.clone())
-                .or_insert_with(|| SettingState::for_custom(seq));
+                .or_insert_with(|| SettingState::for_custom(seq, block_unread));
             match &effect.value {
                 Some(value) => state.value_set(value.clone(), effect.local, in_block, seq),
                 None => state.effect_mark(effect.local, in_block, seq),
@@ -733,6 +744,9 @@ impl SessionSettings {
             if effect.all {
                 for state in self.custom.values_mut() {
                     state.effect_mark(effect.local, in_block, seq);
+                }
+                if in_block {
+                    self.block_unread_since = Some(seq);
                 }
             }
         }
@@ -788,6 +802,12 @@ impl SessionSettings {
     /// marked after mutation `through` belongs to a block that was opened
     /// behind those and stays; `None` drops every one.
     pub(crate) fn block_values_drop(&mut self, through: Option<u64>) {
+        if self
+            .block_unread_since
+            .is_some_and(|since| through.is_none_or(|through| since <= through))
+        {
+            self.block_unread_since = None;
+        }
         let mut dropped = false;
         for state in self.states.iter_mut().chain(self.custom.values_mut()) {
             if state.block_marked_through(through) {
@@ -820,9 +840,10 @@ impl SessionSettings {
     /// A block opened behind statements the proxy could not read: any
     /// setting may hold a value of the block's own, for an in-block probe to
     /// read. A reported setting is left to origin's `ParameterStatus`.
-    pub(crate) fn block_values_unknown_all(&mut self) {
+    pub(crate) fn block_values_all_unknown_mark(&mut self) {
         self.mutation_seq += 1;
         let seq = self.mutation_seq;
+        self.block_unread_since = Some(seq);
         for state in self.states.iter_mut().chain(self.custom.values_mut()) {
             if !state.reported {
                 state.block_unknown_mark(seq);
@@ -1836,7 +1857,7 @@ mod tests {
     fn test_block_opened_unseen_keeps_its_samples_to_itself() {
         let mut settings = all_known(TransactionStatus::Idle);
         settings.effect_apply(SettingsEffect::all(), false);
-        settings.block_values_unknown_all();
+        settings.block_values_all_unknown_mark();
         assert!(settings.probe_needed(true));
         settings.probe_apply(
             &sample("blockschema"),
@@ -1857,5 +1878,70 @@ mod tests {
             settings.probe_seq(),
         );
         assert_eq!(resolved(&settings), vec!["public"]);
+    }
+
+    /// (PGC-697) A custom setting first tracked inside a block that changed
+    /// settings the proxy could not name (opened unseen, or behind a
+    /// statement that may set any) may hold a value of the block's: its
+    /// sample there is not the session's, and is gone with the block.
+    #[test]
+    fn test_custom_setting_first_tracked_in_an_unread_block_is_the_blocks() {
+        let tenant = EcoString::from("app.tenant");
+        let value_at = |settings: &SessionSettings, in_block: bool| {
+            settings
+                .session_term_context(std::slice::from_ref(&tenant), in_block)
+                .settings
+                .into_iter()
+                .next()
+                .map(|(_, value)| value)
+        };
+        let unseen: fn(&mut SessionSettings) = |settings| settings.block_values_all_unknown_mark();
+        let any_set: fn(&mut SessionSettings) =
+            |settings| settings.effect_apply(SettingsEffect::all(), true);
+        for (label, block_unread) in [("opened unseen", unseen), ("any setting set", any_set)] {
+            let mut settings = all_known(TransactionStatus::Idle);
+            block_unread(&mut settings);
+            settings.custom_require(std::slice::from_ref(&tenant));
+            let _ = settings.probe_sql();
+            let mut columns = sample("public");
+            columns.push(Some("2".into()));
+            settings.probe_apply(
+                &columns,
+                TransactionStatus::InTransaction,
+                settings.probe_seq(),
+            );
+            assert_eq!(
+                value_at(&settings, true),
+                Some(CustomSettingValue::Known("2".into())),
+                "{label}"
+            );
+
+            settings.block_values_drop(None);
+            assert_eq!(
+                value_at(&settings, false),
+                Some(CustomSettingValue::Unknown),
+                "{label}: the session value is read after the block"
+            );
+
+            // The next block is one the proxy reads: a setting first tracked
+            // in it has only the session's value.
+            let region = EcoString::from("app.region");
+            settings.custom_require(std::slice::from_ref(&region));
+            let _ = settings.probe_sql();
+            let mut columns = sample("public");
+            columns.extend([Some("eu".into()), Some("2".into())]);
+            settings.probe_apply(
+                &columns,
+                TransactionStatus::InTransaction,
+                settings.probe_seq(),
+            );
+            settings.block_values_drop(None);
+            let after = settings.session_term_context(std::slice::from_ref(&region), false);
+            assert_eq!(
+                after.settings,
+                vec![(region, CustomSettingValue::Known("eu".into()))],
+                "{label}"
+            );
+        }
     }
 }

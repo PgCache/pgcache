@@ -11,6 +11,7 @@ use tokio_postgres::{Client, SimpleQueryMessage, error::SqlState};
 
 use crate::util::{
     MetricsSnapshot, TestContext, assert_cache_hit, assert_cache_miss, metrics_delta, result_rows,
+    role_change_wait,
 };
 
 mod util;
@@ -350,17 +351,6 @@ async fn test_coalesced_waiter_of_denied_role_forwards() -> Result<(), Error> {
         "the waiter was forwarded on its role"
     );
     Ok(())
-}
-
-/// The writer's role poll has seen a role catalog change since `before`.
-async fn role_change_wait(ctx: &mut TestContext, before: &MetricsSnapshot) -> Result<(), Error> {
-    for _ in 0..100 {
-        if ctx.metrics().await?.cache_role_changes > before.cache_role_changes {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Err(Error::other("the role poll never saw the role change"))
 }
 
 /// A `readers` group holding `SELECT` on `secret`, and `member` in it.

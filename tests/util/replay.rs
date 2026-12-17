@@ -8,13 +8,18 @@
 use std::io::Error;
 
 use super::context::TestContext;
-use super::wire::{WireClient, WireResponse};
+use super::wire::{WireClient, WireResponse, query_message_build};
 
 /// One request: the messages up to a Sync, or one simple Query.
 pub(crate) type Request = Vec<Vec<u8>>;
 
 /// Requests the client writes before it reads the reply to any of them.
 pub(crate) type Step = Vec<Request>;
+
+/// A step of one request: `sql` as a simple Query.
+pub(crate) fn query_step_build(sql: &str) -> Result<Step, Error> {
+    Ok(vec![vec![query_message_build(sql)?]])
+}
 
 /// A response in the text form above.
 pub(crate) fn response_render(response: &WireResponse) -> String {
@@ -33,16 +38,15 @@ pub(crate) fn response_render(response: &WireResponse) -> String {
     out
 }
 
-/// Run `steps` on `client`; one rendered response per request.
+/// Run `steps` on `client`, each step in one write; one rendered response
+/// per request.
 pub(crate) async fn steps_run(
     client: &mut WireClient,
     steps: &[Step],
 ) -> Result<Vec<String>, Error> {
     let mut out = Vec::new();
     for requests in steps {
-        for request in requests {
-            client.messages_write(request).await?;
-        }
+        client.messages_write(&requests.concat()).await?;
         for _ in requests {
             out.push(response_render(&client.response_read().await?));
         }

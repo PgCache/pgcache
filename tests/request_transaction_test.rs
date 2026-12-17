@@ -8,6 +8,9 @@
 //! origin holds. Each script here is replayed against origin and through the
 //! proxy, with the reads by tenant 1 and by tenant 2 both cached, and the
 //! two must answer alike.
+//!
+//! A request written before the one ahead of it is answered starts where
+//! the proxy cannot yet know: the cases with requests `ahead` cover it.
 
 #![cfg(feature = "fault-injection")]
 
@@ -15,8 +18,8 @@ use std::io::Error;
 
 use crate::util::{
     Request, Step, TestContext, WireClient, bind_message_build, execute_message_build,
-    flush_message_build, metrics_delta, parse_message_build, query_message_build, steps_replay,
-    steps_run, sync_message_build,
+    flush_message_build, metrics_delta, parse_message_build, query_bytes_message_build,
+    query_step_build, steps_answer_assert, steps_replay, steps_run, sync_message_build,
 };
 
 mod util;
@@ -48,10 +51,6 @@ enum Form {
 
 const FORMS: [Form; 3] = [Form::Group, Form::Flushed, Form::Query];
 
-fn query(sql: &str) -> Result<Step, Error> {
-    Ok(vec![vec![query_message_build(sql)?]])
-}
-
 fn group(statements: &[&str], flushed: bool) -> Result<Request, Error> {
     let mut request = Vec::new();
     for sql in statements {
@@ -70,25 +69,35 @@ fn request(form: Form, statements: &[&str]) -> Result<Step, Error> {
     match form {
         Form::Group => Ok(vec![group(statements, false)?]),
         Form::Flushed => Ok(vec![group(statements, true)?]),
-        Form::Query => query(&statements.join("; ")),
+        Form::Query => query_step_build(&statements.join("; ")),
     }
 }
 
-/// A session at tenant 1 that sends `before` a statement at a time, then
-/// `statements` as one request, then `after` a statement at a time.
-fn script(
-    form: Form,
-    before: &[&str],
-    statements: &[&str],
-    after: &[&str],
-) -> Result<Vec<Step>, Error> {
-    let mut steps = vec![query("SET app.tenant = '1'")?, query(READ)?];
-    for sql in before {
-        steps.push(query(sql)?);
+/// `statements` as one request, written behind the `ahead` ones, a Query
+/// each, before any of those is answered.
+fn request_behind(form: Form, ahead: &[&str], statements: &[&str]) -> Result<Step, Error> {
+    let mut step = Vec::new();
+    for sql in ahead {
+        step.extend(query_step_build(sql)?);
     }
-    steps.push(request(form, statements)?);
-    for sql in after {
-        steps.push(query(sql)?);
+    step.extend(request(form, statements)?);
+    Ok(step)
+}
+
+/// A session at tenant 1 that sends `before` a statement at a time, then
+/// `statements` as one request behind the `ahead` ones, then `after` a
+/// statement at a time.
+fn script(form: Form, case: &Case) -> Result<Vec<Step>, Error> {
+    let mut steps = vec![
+        query_step_build("SET app.tenant = '1'")?,
+        query_step_build(READ)?,
+    ];
+    for sql in case.before {
+        steps.push(query_step_build(sql)?);
+    }
+    steps.push(request_behind(form, case.ahead, case.statements)?);
+    for sql in case.after {
+        steps.push(query_step_build(sql)?);
     }
     Ok(steps)
 }
@@ -103,14 +112,14 @@ async fn setup() -> Result<TestContext, Error> {
     ctx.cdc_apply_settle().await?;
     for tenant in ["1", "2"] {
         let session = [
-            query(&format!("SET app.tenant = '{tenant}'"))?,
-            query(READ)?,
+            query_step_build(&format!("SET app.tenant = '{tenant}'"))?,
+            query_step_build(READ)?,
         ];
         let block = [
-            query("BEGIN")?,
-            query(&format!("SET LOCAL app.tenant = '{tenant}'"))?,
-            query(READ)?,
-            query("COMMIT")?,
+            query_step_build("BEGIN")?,
+            query_step_build(&format!("SET LOCAL app.tenant = '{tenant}'"))?,
+            query_step_build(READ)?,
+            query_step_build("COMMIT")?,
         ];
         for _ in 0..3 {
             steps_replay(ctx.cache_port, &session).await?;
@@ -124,6 +133,8 @@ async fn setup() -> Result<TestContext, Error> {
 struct Case {
     label: &'static str,
     before: &'static [&'static str],
+    /// Requests written with the one under test, ahead of it.
+    ahead: &'static [&'static str],
     statements: &'static [&'static str],
     after: &'static [&'static str],
     /// The answer to the last read.
@@ -134,6 +145,7 @@ const CASES: &[Case] = &[
     Case {
         label: "transaction value ahead of BEGIN",
         before: &[],
+        ahead: &[],
         statements: &[SET_LOCAL_2, "BEGIN"],
         after: &[READ, READ, "COMMIT", READ],
         last: TENANT_1,
@@ -141,6 +153,7 @@ const CASES: &[Case] = &[
     Case {
         label: "set_config for the transaction ahead of BEGIN",
         before: &[],
+        ahead: &[],
         statements: &[CALL_LOCAL_2, "BEGIN"],
         after: &[READ, READ, "COMMIT", READ],
         last: TENANT_1,
@@ -148,6 +161,7 @@ const CASES: &[Case] = &[
     Case {
         label: "session value ahead of BEGIN, the block rolled back",
         before: &[],
+        ahead: &[],
         statements: &[SET_2, "BEGIN"],
         after: &[READ, "ROLLBACK", READ, READ],
         last: TENANT_1,
@@ -155,6 +169,7 @@ const CASES: &[Case] = &[
     Case {
         label: "session value ahead of BEGIN, the block committed",
         before: &[],
+        ahead: &[],
         statements: &[SET_2, "BEGIN"],
         after: &[READ, "COMMIT", READ, READ],
         last: TENANT_2,
@@ -162,6 +177,7 @@ const CASES: &[Case] = &[
     Case {
         label: "session value ahead of ROLLBACK",
         before: &[],
+        ahead: &[],
         statements: &[SET_2, "ROLLBACK"],
         after: &[READ, READ],
         last: TENANT_1,
@@ -169,6 +185,7 @@ const CASES: &[Case] = &[
     Case {
         label: "session value ahead of COMMIT",
         before: &[],
+        ahead: &[],
         statements: &[SET_2, "COMMIT"],
         after: &[READ, READ],
         last: TENANT_2,
@@ -176,6 +193,7 @@ const CASES: &[Case] = &[
     Case {
         label: "transaction value between a COMMIT and a BEGIN",
         before: &[],
+        ahead: &[],
         statements: &["BEGIN", "COMMIT", SET_LOCAL_2, "BEGIN"],
         after: &[READ, READ, "COMMIT", READ],
         last: TENANT_1,
@@ -183,6 +201,7 @@ const CASES: &[Case] = &[
     Case {
         label: "session value behind a block of the same request",
         before: &[],
+        ahead: &[],
         statements: &["BEGIN", "COMMIT", SET_2],
         after: &[READ, READ],
         last: TENANT_2,
@@ -190,6 +209,7 @@ const CASES: &[Case] = &[
     Case {
         label: "transaction value of a block the request rolls back",
         before: &[],
+        ahead: &[],
         statements: &[SET_LOCAL_2, "BEGIN", "ROLLBACK", "BEGIN"],
         after: &[READ, "COMMIT", READ],
         last: TENANT_1,
@@ -197,6 +217,7 @@ const CASES: &[Case] = &[
     Case {
         label: "transaction value ahead of a COMMIT and a BEGIN",
         before: &[],
+        ahead: &[],
         statements: &[SET_LOCAL_2, "COMMIT", "BEGIN"],
         after: &[READ, "COMMIT", READ],
         last: TENANT_1,
@@ -204,6 +225,7 @@ const CASES: &[Case] = &[
     Case {
         label: "statement failing in the block the request opened",
         before: &[],
+        ahead: &[],
         statements: &[SET_LOCAL_2, "BEGIN", "select 1/0"],
         after: &["ROLLBACK", READ, READ],
         last: TENANT_1,
@@ -211,6 +233,7 @@ const CASES: &[Case] = &[
     Case {
         label: "statement failing ahead of BEGIN",
         before: &[],
+        ahead: &[],
         statements: &[SET_2, "select 1/0", "BEGIN"],
         after: &[READ, READ],
         last: TENANT_1,
@@ -218,6 +241,7 @@ const CASES: &[Case] = &[
     Case {
         label: "savepoint rolled back in the block the request opened",
         before: &[],
+        ahead: &[],
         statements: &[
             SET_LOCAL_2,
             "BEGIN",
@@ -231,6 +255,7 @@ const CASES: &[Case] = &[
     Case {
         label: "in a block: COMMIT, transaction value, BEGIN",
         before: &["BEGIN"],
+        ahead: &[],
         statements: &["COMMIT", SET_LOCAL_2, "BEGIN"],
         after: &[READ, READ, "COMMIT", READ],
         last: TENANT_1,
@@ -238,6 +263,7 @@ const CASES: &[Case] = &[
     Case {
         label: "in a block: transaction value, COMMIT, BEGIN",
         before: &["BEGIN"],
+        ahead: &[],
         statements: &[SET_LOCAL_2, "COMMIT", "BEGIN"],
         after: &[READ, "COMMIT", READ],
         last: TENANT_1,
@@ -245,6 +271,7 @@ const CASES: &[Case] = &[
     Case {
         label: "in a block: session value, ROLLBACK, BEGIN",
         before: &["BEGIN"],
+        ahead: &[],
         statements: &[SET_2, "ROLLBACK", "BEGIN"],
         after: &[READ, "COMMIT", READ],
         last: TENANT_1,
@@ -252,9 +279,130 @@ const CASES: &[Case] = &[
     Case {
         label: "in a block: ROLLBACK, session value",
         before: &["BEGIN"],
+        ahead: &[],
         statements: &["ROLLBACK", SET_2],
         after: &[READ, READ],
         last: TENANT_2,
+    },
+    Case {
+        label: "transaction value between two BEGINs",
+        before: &[],
+        ahead: &[],
+        statements: &["BEGIN", SET_LOCAL_2, "BEGIN"],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "second BEGIN behind a transaction value and its BEGIN",
+        before: &[],
+        ahead: &[],
+        statements: &[SET_LOCAL_2, "BEGIN", "BEGIN"],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "in a block: transaction value, BEGIN",
+        before: &["BEGIN"],
+        ahead: &[],
+        statements: &[SET_LOCAL_2, "BEGIN"],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered COMMIT: transaction value, BEGIN",
+        before: &["BEGIN"],
+        ahead: &["COMMIT"],
+        statements: &[SET_LOCAL_2, "BEGIN"],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered ROLLBACK: set_config for the transaction, BEGIN",
+        before: &["BEGIN"],
+        ahead: &["ROLLBACK"],
+        statements: &[CALL_LOCAL_2, "BEGIN"],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered BEGIN and COMMIT: transaction value, BEGIN",
+        before: &[],
+        ahead: &["BEGIN", "COMMIT"],
+        statements: &[SET_LOCAL_2, "BEGIN"],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered block in one Query: transaction value, BEGIN",
+        before: &[],
+        ahead: &["BEGIN; COMMIT"],
+        statements: &[SET_LOCAL_2, "BEGIN"],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered COMMIT: session value, BEGIN, rolled back",
+        before: &["BEGIN"],
+        ahead: &["COMMIT"],
+        statements: &[SET_2, "BEGIN"],
+        after: &[READ, "ROLLBACK", READ, READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered COMMIT: session value, BEGIN, committed",
+        before: &["BEGIN"],
+        ahead: &["COMMIT"],
+        statements: &[SET_2, "BEGIN"],
+        after: &[READ, "COMMIT", READ, READ],
+        last: TENANT_2,
+    },
+    Case {
+        label: "behind an unanswered COMMIT: session value, ROLLBACK",
+        before: &["BEGIN"],
+        ahead: &["COMMIT"],
+        statements: &[SET_2, "ROLLBACK"],
+        after: &[READ, READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered COMMIT: a failure in the block opened, undone",
+        before: &["BEGIN"],
+        ahead: &["COMMIT"],
+        statements: &[SET_LOCAL_2, "BEGIN", "SAVEPOINT s", "select 1/0"],
+        after: &["ROLLBACK TO s", READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered statement of an open block: transaction value, BEGIN",
+        before: &["BEGIN"],
+        ahead: &["SELECT 1"],
+        statements: &[SET_LOCAL_2, "BEGIN"],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered BEGIN: transaction value",
+        before: &[],
+        ahead: &["BEGIN"],
+        statements: &[SET_LOCAL_2],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered BEGIN: transaction value, BEGIN",
+        before: &[],
+        ahead: &["BEGIN"],
+        statements: &[SET_LOCAL_2, "BEGIN"],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
+    },
+    Case {
+        label: "behind an unanswered read outside a block: transaction value, BEGIN",
+        before: &[],
+        ahead: &["SELECT 1"],
+        statements: &[SET_LOCAL_2, "BEGIN"],
+        after: &[READ, READ, "COMMIT", READ],
+        last: TENANT_1,
     },
 ];
 
@@ -266,52 +414,92 @@ async fn test_request_with_transaction_control_answers_as_origin() -> Result<(),
     for case in CASES {
         for form in FORMS {
             let label = format!("{} ({form:?})", case.label);
-            let steps = script(form, case.before, case.statements, case.after)?;
-            let origin = steps_replay(ctx.dbs.origin.db_port(), &steps).await?;
-            let proxy = steps_replay(ctx.cache_port, &steps).await?;
-            assert_eq!(proxy, origin, "{label}: the proxy answers as origin");
-            assert_eq!(
-                origin.last().map(String::as_str),
-                Some(case.last),
-                "{label}"
-            );
+            steps_answer_assert(&ctx, &label, &script(form, case)?, case.last).await?;
         }
     }
     Ok(())
 }
 
 /// A block opened behind a transaction-scoped value is keyed on that value
-/// straight off the statements: its reads are served with no probe.
+/// straight off the statements: its reads are served with no probe. So is
+/// one whose value follows its `BEGIN` before that is answered, one a
+/// second `BEGIN` is sent into, and one whose `BEGIN` follows a `COMMIT`
+/// not yet answered.
 #[tokio::test]
 async fn test_block_opened_behind_a_setting_is_keyed_without_a_probe() -> Result<(), Error> {
+    struct Shape {
+        label: &'static str,
+        before: &'static [&'static str],
+        ahead: &'static [&'static str],
+        statements: &'static [&'static str],
+    }
+    const fn shape(label: &'static str, statements: &'static [&'static str]) -> Shape {
+        Shape {
+            label,
+            before: &[],
+            ahead: &[],
+            statements,
+        }
+    }
     let mut ctx = setup().await?;
-    let cases: [(&str, &[&str]); 3] = [
-        ("SET LOCAL", &[SET_LOCAL_2, "BEGIN"]),
-        ("set_config", &[CALL_LOCAL_2, "BEGIN"]),
-        (
+    let shapes = [
+        shape("SET LOCAL", &[SET_LOCAL_2, "BEGIN"]),
+        shape("set_config", &[CALL_LOCAL_2, "BEGIN"]),
+        shape(
             "behind an earlier block",
             &["BEGIN", "COMMIT", SET_LOCAL_2, "BEGIN"],
         ),
+        shape("BEGIN ahead of the value", &["BEGIN", SET_LOCAL_2]),
+        shape("second BEGIN", &["BEGIN", SET_LOCAL_2, "BEGIN"]),
+        shape(
+            "second BEGIN behind the first",
+            &[SET_LOCAL_2, "BEGIN", "BEGIN"],
+        ),
+        Shape {
+            label: "value behind an unanswered BEGIN",
+            before: &[],
+            ahead: &["BEGIN"],
+            statements: &[SET_LOCAL_2],
+        },
+        Shape {
+            label: "value behind an unanswered COMMIT and BEGIN",
+            before: &["BEGIN"],
+            ahead: &["COMMIT", "BEGIN"],
+            statements: &[SET_LOCAL_2],
+        },
+        Shape {
+            label: "BEGIN behind an unanswered COMMIT, the value in the same request",
+            before: &["BEGIN"],
+            ahead: &["COMMIT"],
+            statements: &["BEGIN", SET_LOCAL_2],
+        },
     ];
-    for (label, statements) in cases {
+    for shape in &shapes {
         for form in FORMS {
             let mut client = WireClient::connect(ctx.cache_port).await?;
-            let start = [query("SET app.tenant = '1'")?, query(READ)?];
+            let mut start = vec![
+                query_step_build("SET app.tenant = '1'")?,
+                query_step_build(READ)?,
+            ];
+            for sql in shape.before {
+                start.push(query_step_build(sql)?);
+            }
             assert_eq!(steps_run(&mut client, &start).await?[1], TENANT_1);
 
             let before = ctx.metrics().await?;
             let steps = [
-                request(form, statements)?,
-                query(READ)?,
-                query(READ)?,
-                query("COMMIT")?,
-                query(READ)?,
+                request_behind(form, shape.ahead, shape.statements)?,
+                query_step_build(READ)?,
+                query_step_build(READ)?,
+                query_step_build("COMMIT")?,
+                query_step_build(READ)?,
             ];
             let answers = steps_run(&mut client, &steps).await?;
             let delta = metrics_delta(&before, &ctx.metrics().await?);
-            let label = format!("{label} ({form:?})");
-            assert_eq!(answers[1..3], [TENANT_2, TENANT_2], "{label}");
-            assert_eq!(answers[4], TENANT_1, "{label}");
+            let label = format!("{} ({form:?})", shape.label);
+            let reads = shape.ahead.len() + 1;
+            assert_eq!(answers[reads..reads + 2], [TENANT_2, TENANT_2], "{label}");
+            assert_eq!(answers[reads + 3], TENANT_1, "{label}");
             assert_eq!(delta.conn_settings_probes, 0, "{label}: no probe");
             assert_eq!(delta.queries_cache_hit, 3, "{label}: every read served");
         }
@@ -320,32 +508,52 @@ async fn test_block_opened_behind_a_setting_is_keyed_without_a_probe() -> Result
 }
 
 /// `SET TRANSACTION` ahead of `BEGIN` sets the level of the block it opens:
-/// a serializable block's reads go to origin.
+/// a serializable block's reads go to origin. Also when the request is
+/// written behind a `COMMIT` not yet answered, where the proxy still reads
+/// the block the `COMMIT` ends as open.
 #[tokio::test]
 async fn test_level_set_ahead_of_begin_is_the_blocks() -> Result<(), Error> {
+    const AFTER: &[&str] = &[READ, READ, "SHOW transaction_isolation", "COMMIT", READ];
     let mut ctx = setup().await?;
-    for form in FORMS {
-        let steps = script(
-            form,
-            &[],
-            &[SERIALIZABLE, "BEGIN"],
-            &[READ, READ, "SHOW transaction_isolation", "COMMIT", READ],
-        )?;
-        let origin = steps_replay(ctx.dbs.origin.db_port(), &steps).await?;
-        assert_eq!(origin[5], "TDCZ[serializable]", "{form:?}");
+    let cases = [
+        Case {
+            label: "outside a block",
+            before: &[],
+            ahead: &[],
+            statements: &[SERIALIZABLE, "BEGIN"],
+            after: AFTER,
+            last: TENANT_1,
+        },
+        Case {
+            label: "behind an unanswered COMMIT",
+            before: &["BEGIN"],
+            ahead: &["COMMIT"],
+            statements: &[SERIALIZABLE, "BEGIN"],
+            after: AFTER,
+            last: TENANT_1,
+        },
+    ];
+    for case in &cases {
+        for form in FORMS {
+            let label = format!("{} ({form:?})", case.label);
+            let steps = script(form, case)?;
+            let origin = steps_replay(ctx.dbs.origin.db_port(), &steps).await?;
+            let shown = 2 + case.before.len() + case.ahead.len() + 3;
+            assert_eq!(origin[shown], "TDCZ[serializable]", "{label}");
 
-        let before = ctx.metrics().await?;
-        let proxy = steps_replay(ctx.cache_port, &steps).await?;
-        let delta = metrics_delta(&before, &ctx.metrics().await?);
-        assert_eq!(proxy, origin, "{form:?}: the proxy answers as origin");
-        assert_eq!(
-            delta.txn_forward_isolation_strict, 2,
-            "{form:?}: the block's reads are forwarded for its level"
-        );
-        assert_eq!(
-            delta.queries_cache_hit, 2,
-            "{form:?}: only the reads outside the block are served"
-        );
+            let before = ctx.metrics().await?;
+            let proxy = steps_replay(ctx.cache_port, &steps).await?;
+            let delta = metrics_delta(&before, &ctx.metrics().await?);
+            assert_eq!(proxy, origin, "{label}: the proxy answers as origin");
+            assert_eq!(
+                delta.txn_forward_isolation_strict, 2,
+                "{label}: the block's reads are forwarded for its level"
+            );
+            assert_eq!(
+                delta.queries_cache_hit, 2,
+                "{label}: only the reads outside the block are served"
+            );
+        }
     }
     Ok(())
 }
@@ -362,11 +570,18 @@ async fn test_session_value_beside_transaction_control_in_a_request() -> Result<
     for (label, statements, probes, answer) in cases {
         for form in FORMS {
             let mut client = WireClient::connect(ctx.cache_port).await?;
-            let start = [query("SET app.tenant = '1'")?, query(READ)?];
+            let start = [
+                query_step_build("SET app.tenant = '1'")?,
+                query_step_build(READ)?,
+            ];
             assert_eq!(steps_run(&mut client, &start).await?[1], TENANT_1);
 
             let before = ctx.metrics().await?;
-            let steps = [request(form, statements)?, query(READ)?, query(READ)?];
+            let steps = [
+                request(form, statements)?,
+                query_step_build(READ)?,
+                query_step_build(READ)?,
+            ];
             let answers = steps_run(&mut client, &steps).await?;
             let delta = metrics_delta(&before, &ctx.metrics().await?);
             let label = format!("{label} ({form:?})");
@@ -378,40 +593,55 @@ async fn test_session_value_beside_transaction_control_in_a_request() -> Result<
     Ok(())
 }
 
-/// A simple Query whose text is `bytes`, which need not be UTF-8.
-fn query_bytes(bytes: &[u8]) -> Step {
-    let length = u32::try_from(bytes.len() + 5).expect("text fits a frame");
-    let mut message = vec![b'Q'];
-    message.extend_from_slice(&length.to_be_bytes());
-    message.extend_from_slice(bytes);
-    message.push(0);
-    vec![vec![message]]
+/// `sql` as a simple Query the proxy cannot read: it ends in a LATIN1 byte,
+/// which origin takes under that client encoding.
+fn unreadable_step_build(sql: &str) -> Result<Step, Error> {
+    let mut text = sql.as_bytes().to_vec();
+    text.extend_from_slice(b" /* \xe9 */");
+    Ok(vec![vec![query_bytes_message_build(&text)?]])
 }
 
-/// A block opened by a text the proxy cannot read (LATIN1 bytes, which
-/// origin takes under that client encoding) holds whatever the text set
-/// ahead of its `BEGIN`. What the block reads is not taken for the session's
-/// value once the block is rolled back.
+/// A block opened by a text the proxy cannot read holds whatever the text
+/// set ahead of its `BEGIN`. What the block reads is not taken for the
+/// session's value once the block is rolled back.
 #[tokio::test]
 async fn test_block_opened_by_an_unreadable_text_keeps_its_values_to_itself() -> Result<(), Error> {
     let ctx = setup().await?;
-    let mut opening = format!("{SET_LOCAL_2}; BEGIN /* ").into_bytes();
-    opening.extend_from_slice(b"\xe9 */");
     let steps = vec![
-        query("SET app.tenant = '1'")?,
-        query(READ)?,
-        query("SET client_encoding = 'LATIN1'")?,
-        query_bytes(&opening),
-        query("SELECT current_setting('app.tenant')")?,
-        query("ROLLBACK")?,
-        query("SET client_encoding = 'UTF8'")?,
-        query(READ)?,
-        query(READ)?,
+        query_step_build("SET app.tenant = '1'")?,
+        query_step_build(READ)?,
+        query_step_build("SET client_encoding = 'LATIN1'")?,
+        unreadable_step_build(&format!("{SET_LOCAL_2}; BEGIN"))?,
+        query_step_build("SELECT current_setting('app.tenant')")?,
+        query_step_build("ROLLBACK")?,
+        query_step_build("SET client_encoding = 'UTF8'")?,
+        query_step_build(READ)?,
+        query_step_build(READ)?,
     ];
     let origin = steps_replay(ctx.dbs.origin.db_port(), &steps).await?;
-    let proxy = steps_replay(ctx.cache_port, &steps).await?;
     assert_eq!(origin[4], "TDCZ[2]", "the block holds the text's value");
-    assert_eq!(proxy, origin, "the proxy answers as origin");
-    assert_eq!(origin.last().map(String::as_str), Some(TENANT_1));
-    Ok(())
+    steps_answer_assert(&ctx, "unreadable opening", &steps, TENANT_1).await
+}
+
+/// The same for a setting the proxy first tracks inside that block, the
+/// session's value having been set in a text it could not read either: the
+/// value read there is the block's, and the session's is read after it.
+#[tokio::test]
+async fn test_setting_first_tracked_in_a_block_opened_unseen_is_the_blocks() -> Result<(), Error> {
+    let ctx = setup().await?;
+    let steps = vec![
+        query_step_build("SET client_encoding = 'LATIN1'")?,
+        unreadable_step_build("SET app.tenant = '1'")?,
+        unreadable_step_build(&format!("{SET_LOCAL_2}; BEGIN"))?,
+        query_step_build("SET LOCAL client_encoding = 'UTF8'")?,
+        query_step_build(READ)?,
+        query_step_build(READ)?,
+        query_step_build("ROLLBACK")?,
+        query_step_build("SET client_encoding = 'UTF8'")?,
+        query_step_build(READ)?,
+        query_step_build(READ)?,
+    ];
+    let origin = steps_replay(ctx.dbs.origin.db_port(), &steps).await?;
+    assert_eq!(origin[5], TENANT_2, "the block holds the text's value");
+    steps_answer_assert(&ctx, "setting first tracked in the block", &steps, TENANT_1).await
 }

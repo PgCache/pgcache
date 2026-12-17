@@ -17,7 +17,7 @@ use std::io::Error;
 
 use crate::util::{
     Step, TestContext, WireClient, assert_cache_hit, assert_cache_miss, metrics_delta,
-    query_message_build, steps_answer_assert, steps_replay, steps_run,
+    query_step_build, steps_answer_assert, steps_replay, steps_run,
 };
 
 mod util;
@@ -40,20 +40,16 @@ const ANN_CLAIMS: &str =
 const ANN_SUB: &str = "select set_config('request.jwt.claim.sub', 'ann', true)";
 const ANN_ROLE: &str = "set local role ann";
 
-fn query(sql: &str) -> Result<Step, Error> {
-    Ok(vec![vec![query_message_build(sql)?]])
-}
-
 fn queries(statements: &[&str]) -> Result<Vec<Step>, Error> {
-    statements.iter().map(|sql| query(sql)).collect()
+    statements.iter().map(|sql| query_step_build(sql)).collect()
 }
 
 /// A block that runs `setup`, then `read` three times.
 fn block(setup: &[&str], read: &str) -> Result<Vec<Step>, Error> {
-    let mut steps = vec![query("BEGIN")?];
+    let mut steps = vec![query_step_build("BEGIN")?];
     steps.extend(queries(setup)?);
     steps.extend(queries(&[read, read, read])?);
-    steps.push(query("COMMIT")?);
+    steps.push(query_step_build("COMMIT")?);
     Ok(steps)
 }
 

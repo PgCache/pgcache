@@ -62,15 +62,10 @@ impl ConnectionState {
             return;
         }
         self.unit_walk();
-        // A Flush leaves the request open; a Sync or a simple Query ends it.
-        let request_ends = !matches!(end, UnitEnd::Flush(_));
         match end {
             UnitEnd::Sync(sync) => self.unit_sync(sync),
             UnitEnd::Flush(flush) => self.unit_flush(flush),
             UnitEnd::Query(query) => self.simple_query_handle(query).await,
-        }
-        if request_ends {
-            self.request_landing_reset();
         }
     }
 
@@ -96,7 +91,6 @@ impl ConnectionState {
             return;
         };
         self.extended.group_failed = false;
-        self.request_landing_reset();
         if self.local_ready_possible() {
             trace!("net: Sync of a failed group → local ReadyForQuery");
             self.local_ready_push();

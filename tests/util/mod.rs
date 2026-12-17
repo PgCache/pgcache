@@ -26,7 +26,7 @@ pub(crate) use http::{http_get, http_post, http_put};
 pub(crate) use metrics::{
     MetricsSnapshot, assert_cache_hit, assert_cache_miss, assert_not_subsumed, assert_subsume_hit,
     metrics_after_outcomes, metrics_delta, metrics_http_get, origin_change_applied_in_place,
-    origin_change_invalidates, query_warm,
+    origin_change_invalidates, query_warm, role_change_wait,
 };
 pub(crate) use pgproto::pgproto_run;
 pub(crate) use process::{
@@ -37,13 +37,13 @@ pub(crate) use process::{
     pgtemp_start, proxy_wait_for_ready, start_databases,
 };
 pub(crate) use replay::{
-    Request, Step, response_render, steps_answer_assert, steps_replay, steps_run,
+    Request, Step, query_step_build, response_render, steps_answer_assert, steps_replay, steps_run,
 };
 pub(crate) use wire::{
     WireClient, WireMessage, WireResponse, bind_message_build, bind_portal_message_build,
     close_message_build, describe_message_build, execute_message_build,
-    execute_portal_message_build, flush_message_build, parse_message_build, query_message_build,
-    sync_message_build,
+    execute_portal_message_build, flush_message_build, parse_message_build,
+    query_bytes_message_build, query_message_build, sync_message_build,
 };
 
 // --- Standalone helpers that don't belong to a specific submodule ---

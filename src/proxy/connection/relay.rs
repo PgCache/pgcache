@@ -24,7 +24,7 @@ use tracing::{debug, error, instrument, trace, warn};
 use super::block_snapshot::BlockSnapshot;
 use super::cache_batch::{CacheSlot, ExtendedServing, ServingSlot};
 use super::extended_buffer::session_reply_effect;
-use super::request_transaction::RequestLanding;
+use super::request_transaction::RequestState;
 use super::session::Session;
 use super::unit::UnitEnd;
 use super::{
@@ -640,7 +640,7 @@ impl ConnectionState {
             cacheability_cache: CacheabilityCache::new(cacheability_store),
             transaction_status: TransactionStatus::Idle,
             block_isolation: IsolationState::Unknown,
-            request_landing: RequestLanding::default(),
+            request: RequestState::default(),
             block_snapshot: BlockSnapshot::default(),
             close_requested: false,
             proxy_mode: ProxyMode::Read,
@@ -663,16 +663,28 @@ impl ConnectionState {
     /// request's own transaction), its isolation effect and block boundary in
     /// the isolation tracker. The single apply point for every forward path.
     pub(super) fn forwarded_effects_apply(&mut self, effects: &StatementEffects) {
+        self.request_landing_start();
         if let Some(class) = &effects.write {
             let targets = self.dispatch_handle.write_targets();
-            let search_path = self.session_settings.search_path_resolved();
+            let search_path = self.write_search_path();
             self.write_log
                 .record(class, targets.as_deref(), search_path.as_ref());
         }
-        let in_block = self.statement_in_block();
+        self.request.settings_note(effects.settings);
+        let in_block = self.request.landing.in_block();
         self.settings_effects_apply(effects.settings, &effects.custom_settings, in_block);
         self.request_transaction_remember(effects);
-        self.isolation_effects_apply(effects, in_block);
+        self.isolation_effects_apply(effects);
+    }
+
+    /// The path origin resolves a write's unqualified target along, `None`
+    /// for any schema: the session's, unless a statement ahead of the write
+    /// in its request changed how names resolve.
+    fn write_search_path(&self) -> Option<Arc<[EcoString]>> {
+        if self.request.name_resolution_changed() {
+            return None;
+        }
+        self.session_settings.search_path_resolved()
     }
 
     /// Apply what each statement of a forwarded text of several does, in
@@ -779,7 +791,6 @@ impl ConnectionState {
                 // write, and it carries no SQL to classify — record
                 // conservatively so a subsequent read isn't served stale.
                 self.forwarded_effects_apply(&StatementEffects::unknown());
-                self.request_landing_reset();
                 self.origin_stream_write(msg.data.freeze());
             }
             PgFrontendMessageType::CopyDone | PgFrontendMessageType::CopyFail => {
