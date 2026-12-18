@@ -9,8 +9,9 @@ use tokio_postgres::SimpleQueryMessage;
 
 use crate::util::{
     MetricsSnapshot, TestContext, WireClient, assert_cache_hit, assert_cache_miss,
-    assert_limit_order_decides, assert_proxy_rows_match_origin, assert_row_at, metrics_delta,
-    role_change_wait,
+    assert_limit_order_decides, assert_proxy_rows_match_origin, assert_row_at, bind_message_build,
+    execute_message_build, metrics_delta, parse_message_build, query_message_build,
+    role_change_wait, sync_message_build,
 };
 
 mod util;
@@ -1550,6 +1551,313 @@ async fn test_gate_write_behind_a_path_set_for_its_request_holds_any_schema() ->
             "{label}: the read of the written table is forwarded"
         );
         assert_row_at(&res, 1, &[("v", "11")])?;
+    }
+    Ok(())
+}
+
+/// How a statement of [`UnansweredCase`] reaches the proxy.
+#[derive(Clone, Copy)]
+enum Sent {
+    /// A simple Query.
+    Query(&'static str),
+    /// Parse, Bind, Execute and Sync on the unnamed statement.
+    Group(&'static str),
+}
+
+impl Sent {
+    fn bytes(self) -> Result<Vec<u8>, Error> {
+        match self {
+            Sent::Query(sql) => query_message_build(sql),
+            Sent::Group(sql) => Ok([
+                parse_message_build("", sql, &[])?,
+                bind_message_build("", &[], &[], &[])?,
+                execute_message_build()?,
+                sync_message_build()?,
+            ]
+            .concat()),
+        }
+    }
+}
+
+/// A write sent behind a statement that changes how its name resolves.
+struct UnansweredCase {
+    label: &'static str,
+    /// Run one at a time, each answered, on a new connection.
+    before: &'static [&'static str],
+    /// Written to the proxy in one write, then answered.
+    together: &'static [Sent],
+    /// Run one at a time once those are answered.
+    after: &'static [&'static str],
+    /// The table origin wrote, and a table of the same name it did not.
+    written: &'static str,
+    other: &'static str,
+}
+
+const UNANSWERED_SCHEMAS: [&str; 3] = ["ur1", "ur2", "ur_writer"];
+
+/// Create `tables` in every schema of [`UNANSWERED_SCHEMAS`], a row of
+/// `v = 10` each, and the role `$user` follows.
+async fn unanswered_tables_create(ctx: &mut TestContext, tables: &[&str]) -> Result<(), Error> {
+    let before = ctx.metrics().await?;
+    ctx.query("CREATE ROLE ur_writer", &[]).await?;
+    // The role poll forgets every privilege verdict once: ahead of the reads.
+    role_change_wait(ctx, &before).await?;
+    for schema in UNANSWERED_SCHEMAS {
+        ctx.query(&format!("CREATE SCHEMA {schema}"), &[]).await?;
+        ctx.query(&format!("GRANT ALL ON SCHEMA {schema} TO ur_writer"), &[])
+            .await?;
+        for table in tables {
+            for sql in [
+                format!("CREATE TABLE {schema}.{table} (id int primary key, v int)"),
+                format!("INSERT INTO {schema}.{table} VALUES (1, 10)"),
+                format!("GRANT ALL ON {schema}.{table} TO ur_writer"),
+            ] {
+                ctx.query(&sql, &[]).await?;
+            }
+        }
+    }
+    ctx.cdc_apply_settle().await
+}
+
+/// Run a case's statements on a new connection, which then reads.
+async fn unanswered_case_run(
+    ctx: &TestContext,
+    case: &UnansweredCase,
+) -> Result<WireClient, Error> {
+    let label = case.label;
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    for sql in case.before {
+        let response = client.query(sql).await?;
+        assert_eq!(response.error_sqlstate(), None, "{label}: {sql}");
+    }
+    let mut bytes = Vec::new();
+    for sent in case.together {
+        bytes.push(sent.bytes()?);
+    }
+    client.messages_write(&bytes).await?;
+    for _ in case.together {
+        let response = client.response_read().await?;
+        assert_eq!(response.error_sqlstate(), None, "{label}: written together");
+    }
+    for sql in case.after {
+        let response = client.query(sql).await?;
+        assert_eq!(response.error_sqlstate(), None, "{label}: {sql}");
+    }
+    Ok(client)
+}
+
+const UNANSWERED_CASES: &[UnansweredCase] = &[
+    UnansweredCase {
+        label: "path set, two Queries",
+        before: &["SET search_path = ur1"],
+        together: &[
+            Sent::Query("SET search_path = ur2"),
+            Sent::Query("UPDATE t_set SET v = 11 WHERE id = 1"),
+        ],
+        after: &[],
+        written: "ur2.t_set",
+        other: "ur1.t_set",
+    },
+    UnansweredCase {
+        label: "path set, two groups",
+        before: &["SET search_path = ur1"],
+        together: &[
+            Sent::Group("SET search_path = ur2"),
+            Sent::Group("UPDATE t_group SET v = 11 WHERE id = 1"),
+        ],
+        after: &[],
+        written: "ur2.t_group",
+        other: "ur1.t_group",
+    },
+    UnansweredCase {
+        label: "session authorization $user follows",
+        before: &["SET search_path = \"$user\", ur1"],
+        together: &[
+            Sent::Query("SET SESSION AUTHORIZATION ur_writer"),
+            Sent::Query("UPDATE t_user SET v = 11 WHERE id = 1"),
+        ],
+        after: &["RESET SESSION AUTHORIZATION"],
+        written: "ur_writer.t_user",
+        other: "ur1.t_user",
+    },
+    UnansweredCase {
+        label: "block's own path, COMMIT and the write in one Query",
+        before: &[
+            "SET search_path = ur1",
+            "BEGIN",
+            "SET LOCAL search_path = ur2",
+        ],
+        together: &[Sent::Query(
+            "COMMIT; UPDATE t_commit_one SET v = 11 WHERE id = 1",
+        )],
+        after: &[],
+        written: "ur1.t_commit_one",
+        other: "ur2.t_commit_one",
+    },
+    UnansweredCase {
+        label: "block's own path, COMMIT then the write",
+        before: &[
+            "SET search_path = ur1",
+            "BEGIN",
+            "SET LOCAL search_path = ur2",
+        ],
+        together: &[
+            Sent::Query("COMMIT"),
+            Sent::Query("UPDATE t_commit SET v = 11 WHERE id = 1"),
+        ],
+        after: &[],
+        written: "ur1.t_commit",
+        other: "ur2.t_commit",
+    },
+    UnansweredCase {
+        label: "path set in a block, ROLLBACK and the write in one Query",
+        before: &["SET search_path = ur1", "BEGIN", "SET search_path = ur2"],
+        together: &[Sent::Query(
+            "ROLLBACK; UPDATE t_rollback_one SET v = 11 WHERE id = 1",
+        )],
+        after: &[],
+        written: "ur1.t_rollback_one",
+        other: "ur2.t_rollback_one",
+    },
+    UnansweredCase {
+        label: "path set in a block, ROLLBACK then the write",
+        before: &["SET search_path = ur1", "BEGIN", "SET search_path = ur2"],
+        together: &[
+            Sent::Group("ROLLBACK"),
+            Sent::Group("UPDATE t_rollback SET v = 11 WHERE id = 1"),
+        ],
+        after: &[],
+        written: "ur1.t_rollback",
+        other: "ur2.t_rollback",
+    },
+    UnansweredCase {
+        label: "block's own path, COMMIT AND CHAIN then the write",
+        before: &[
+            "SET search_path = ur1",
+            "BEGIN",
+            "SET LOCAL search_path = ur2",
+        ],
+        together: &[
+            Sent::Query("COMMIT AND CHAIN"),
+            Sent::Query("UPDATE t_chain SET v = 11 WHERE id = 1"),
+        ],
+        after: &["COMMIT"],
+        written: "ur1.t_chain",
+        other: "ur2.t_chain",
+    },
+    UnansweredCase {
+        label: "path set behind a savepoint, ROLLBACK TO then the write",
+        before: &[
+            "SET search_path = ur1",
+            "BEGIN",
+            "SAVEPOINT s",
+            "SET LOCAL search_path = ur2",
+        ],
+        together: &[
+            Sent::Query("ROLLBACK TO SAVEPOINT s"),
+            Sent::Query("UPDATE t_savepoint SET v = 11 WHERE id = 1"),
+        ],
+        after: &["COMMIT"],
+        written: "ur1.t_savepoint",
+        other: "ur2.t_savepoint",
+    },
+];
+
+/// (PGC-697) Origin resolves a write's unqualified name when it runs the
+/// write, behind every statement sent ahead of it; the proxy records the
+/// write when it forwards it. A statement ahead that is not yet answered and
+/// changes how names resolve (the path, the user `$user` follows, the end of
+/// a block with a path of its own) leaves the proxy with the path as it was:
+/// the write is recorded for any schema, so the read of the table origin did
+/// change is held back.
+#[tokio::test]
+async fn test_gate_write_behind_an_unanswered_path_change_holds_any_schema() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_fault(&RAW_LAG).await?;
+    let tables: Vec<&str> = UNANSWERED_CASES
+        .iter()
+        .filter_map(|case| case.written.split('.').nth(1))
+        .collect();
+    unanswered_tables_create(&mut ctx, &tables).await?;
+    for case in UNANSWERED_CASES {
+        register(
+            &mut ctx,
+            &format!("SELECT v FROM {} WHERE id = 1", case.written),
+        )
+        .await?;
+    }
+    for case in UNANSWERED_CASES {
+        let label = case.label;
+        let mut client = unanswered_case_run(&ctx, case).await?;
+        let m = ctx.metrics().await?;
+        let read = client
+            .query(&format!("SELECT v FROM {} WHERE id = 1", case.written))
+            .await?;
+        let delta = metrics_delta(&m, &ctx.metrics().await?);
+        assert_eq!(
+            delta.raw_forwards_table, 1,
+            "{label}: the read of the written table is forwarded"
+        );
+        assert_eq!(read.first_value().as_deref(), Some("11"), "{label}");
+    }
+    Ok(())
+}
+
+/// (PGC-697) Once the statement that changed how names resolve is answered,
+/// the proxy holds the path origin runs the next request under: a write is
+/// recorded for the table on it alone, and the read of the same-named table
+/// in another schema is still served.
+#[tokio::test]
+async fn test_gate_write_behind_an_answered_path_change_holds_its_schema() -> Result<(), Error> {
+    let cases = [
+        UnansweredCase {
+            label: "path set",
+            before: &[
+                "SET search_path = ur1",
+                "SET search_path = ur2",
+                "UPDATE t_set SET v = 11 WHERE id = 1",
+            ],
+            together: &[],
+            after: &[],
+            written: "ur2.t_set",
+            other: "ur1.t_set",
+        },
+        UnansweredCase {
+            label: "block's own path, COMMIT",
+            before: &[
+                "SET search_path = ur1",
+                "BEGIN",
+                "SET LOCAL search_path = ur2",
+                "COMMIT",
+                "UPDATE t_commit SET v = 11 WHERE id = 1",
+            ],
+            together: &[],
+            after: &[],
+            written: "ur1.t_commit",
+            other: "ur2.t_commit",
+        },
+    ];
+    let mut ctx = TestContext::setup_fault(&RAW_LAG).await?;
+    unanswered_tables_create(&mut ctx, &["t_set", "t_commit"]).await?;
+    for case in &cases {
+        register(
+            &mut ctx,
+            &format!("SELECT v FROM {} WHERE id = 1", case.other),
+        )
+        .await?;
+    }
+    for case in &cases {
+        let label = case.label;
+        let mut client = unanswered_case_run(&ctx, case).await?;
+        let m = ctx.metrics().await?;
+        let read = client
+            .query(&format!("SELECT v FROM {} WHERE id = 1", case.other))
+            .await?;
+        let delta = metrics_delta(&m, &ctx.metrics_after_outcomes(&m, 1).await?);
+        assert_eq!(
+            delta.queries_cache_hit, 1,
+            "{label}: the read of the table off the path is served"
+        );
+        assert_eq!(read.first_value().as_deref(), Some("10"), "{label}");
     }
     Ok(())
 }

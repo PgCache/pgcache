@@ -18,9 +18,13 @@
 //! from them needs no such care: a block origin opened unseen is found at
 //! the ReadyForQuery that reports it.
 //!
-//! A request also changes how its own later statements resolve an
-//! unqualified name before the session settings hold the change, so a write
-//! behind such a change is recorded for any schema.
+//! A write's unqualified name is resolved when origin runs it, along a path
+//! the session settings may not hold yet. A change to a setting origin
+//! reports is known only at the reply; one scoped to the request's own
+//! transaction changes no tracked value; a block's values are tracked until
+//! the reply to the statement that ends it. A write behind such a statement,
+//! in its request or while its reply is on its way, is recorded for any
+//! schema.
 
 use smallvec::SmallVec;
 
@@ -30,6 +34,7 @@ use crate::proxy::session_settings::SessionSettings;
 use crate::query::guc::Guc;
 use crate::query::write::{
     CustomSettingEffect, CustomSettingEffects, IsolationLevel, SettingsEffect, StatementEffects,
+    TransactionBoundary,
 };
 
 /// What the statements of a request changed in the request's own
@@ -86,44 +91,19 @@ impl RequestLanding {
     }
 }
 
-/// What the proxy follows of the request being forwarded, from its first
-/// statement until origin's group closes.
-#[derive(Debug, Default)]
-pub(super) struct RequestState {
-    pub(super) landing: RequestLanding,
-    /// A statement of the request changed how an unqualified name resolves:
-    /// the path, or a role `$user` on it follows. The session settings may
-    /// not hold the change while the request runs: scoped to a transaction
-    /// outside a block it changes no tracked value, and one origin reports
-    /// by `ParameterStatus` is known only at the reply.
-    name_resolution_changed: bool,
-}
-
-impl RequestState {
-    /// Whether origin may resolve an unqualified name of this request
-    /// along a path the session settings do not hold.
-    pub(super) fn name_resolution_changed(&self) -> bool {
-        self.name_resolution_changed
-    }
-
-    /// A statement making the `settings` changes is being forwarded.
-    pub(super) fn settings_note(&mut self, settings: SettingsEffect) {
-        let resolution = [Guc::SearchPath, Guc::Role, Guc::SessionAuthorization];
-        if settings.block_revert || resolution.into_iter().any(|guc| settings.touches(guc)) {
-            self.name_resolution_changed = true;
-        }
-    }
-}
-
 impl ConnectionState {
     /// The first statement of a request is being forwarded: it lands where
     /// the connection is. The statements behind it land where the
     /// transaction control among them leaves it.
     pub(super) fn request_landing_start(&mut self) {
-        if !matches!(self.request.landing, RequestLanding::Unstarted) {
+        if !matches!(self.request_landing, RequestLanding::Unstarted) {
             return;
         }
-        self.request.landing = if !self.forwarding_into_block() {
+        // Every earlier request is answered: the settings hold what they did.
+        if !self.exchanges.client_replies_pending() {
+            self.name_resolution_unanswered = false;
+        }
+        self.request_landing = if !self.forwarding_into_block() {
             RequestLanding::Transaction(RequestTransaction::default())
         } else if self.status_current() {
             RequestLanding::Block
@@ -136,7 +116,25 @@ impl ConnectionState {
     /// request's transaction, are over.
     pub(super) fn request_end_check(&mut self) {
         if self.exchanges.at_rest() {
-            self.request = RequestState::default();
+            self.request_landing = RequestLanding::Unstarted;
+        }
+    }
+
+    /// A statement being forwarded may change how origin resolves an
+    /// unqualified name behind it: it sets the path or a role `$user` on it
+    /// follows, undoes such a change (`ROLLBACK TO SAVEPOINT`), or ends a
+    /// block, whose own values end with it.
+    pub(super) fn name_resolution_note(&mut self, effects: &StatementEffects) {
+        let settings = effects.settings;
+        let resolution = [Guc::SearchPath, Guc::Role, Guc::SessionAuthorization];
+        let set = settings.block_revert || resolution.into_iter().any(|guc| settings.touches(guc));
+        let block_ended = self.request_landing.in_block()
+            && matches!(
+                effects.transaction,
+                Some(TransactionBoundary::End | TransactionBoundary::Chain)
+            );
+        if set || block_ended {
+            self.name_resolution_unanswered = true;
         }
     }
 
@@ -159,7 +157,7 @@ impl ConnectionState {
     /// when that is where it may have landed.
     pub(super) fn request_transaction_remember(&mut self, effects: &StatementEffects) {
         let (RequestLanding::Transaction(transaction)
-        | RequestLanding::BlockUnsettled(transaction)) = &mut self.request.landing
+        | RequestLanding::BlockUnsettled(transaction)) = &mut self.request_landing
         else {
             return;
         };
@@ -181,7 +179,7 @@ impl ConnectionState {
     /// instead. In a block that is open for certain origin opens no other,
     /// and applies only the level.
     pub(super) fn request_block_begin(&mut self, declared: Option<IsolationLevel>) {
-        let landing = std::mem::replace(&mut self.request.landing, RequestLanding::Block);
+        let landing = std::mem::replace(&mut self.request_landing, RequestLanding::Block);
         let transaction = match landing {
             RequestLanding::Block => {
                 if let Some(level) = declared {
@@ -213,7 +211,7 @@ impl ConnectionState {
     /// One applied as a block's was left to a probe already.
     pub(super) fn request_transaction_end(&mut self) {
         let landing = std::mem::replace(
-            &mut self.request.landing,
+            &mut self.request_landing,
             RequestLanding::Transaction(RequestTransaction::default()),
         );
         if let RequestLanding::Transaction(transaction) = landing

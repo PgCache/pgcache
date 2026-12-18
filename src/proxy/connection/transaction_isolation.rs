@@ -107,7 +107,7 @@ impl ConnectionState {
     /// is confirmed by re-probing rather than trusted (it may have failed at
     /// origin, e.g. `SET TRANSACTION` after the first query).
     pub(super) fn isolation_effects_apply(&mut self, effects: &StatementEffects) {
-        let in_block = self.request.landing.in_block();
+        let in_block = self.request_landing.in_block();
         let declared = match effects.isolation {
             IsolationEffect::None => None,
             // READ COMMITTED never tightens anything, so it is ignored.
@@ -158,7 +158,7 @@ impl ConnectionState {
     /// request's own transaction it is the level of the block a `BEGIN`
     /// behind it opens; else a block takes it.
     fn transaction_level_tighten(&mut self, level: IsolationLevel) {
-        if !self.request.landing.level_declare(level) {
+        if !self.request_landing.level_declare(level) {
             self.block_level_tighten(level);
         }
     }

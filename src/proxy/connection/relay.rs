@@ -24,7 +24,7 @@ use tracing::{debug, error, instrument, trace, warn};
 use super::block_snapshot::BlockSnapshot;
 use super::cache_batch::{CacheSlot, ExtendedServing, ServingSlot};
 use super::extended_buffer::session_reply_effect;
-use super::request_transaction::RequestState;
+use super::request_transaction::RequestLanding;
 use super::session::Session;
 use super::unit::UnitEnd;
 use super::{
@@ -640,7 +640,8 @@ impl ConnectionState {
             cacheability_cache: CacheabilityCache::new(cacheability_store),
             transaction_status: TransactionStatus::Idle,
             block_isolation: IsolationState::Unknown,
-            request: RequestState::default(),
+            request_landing: RequestLanding::default(),
+            name_resolution_unanswered: false,
             block_snapshot: BlockSnapshot::default(),
             close_requested: false,
             proxy_mode: ProxyMode::Read,
@@ -670,18 +671,19 @@ impl ConnectionState {
             self.write_log
                 .record(class, targets.as_deref(), search_path.as_ref());
         }
-        self.request.settings_note(effects.settings);
-        let in_block = self.request.landing.in_block();
+        self.name_resolution_note(effects);
+        let in_block = self.request_landing.in_block();
         self.settings_effects_apply(effects.settings, &effects.custom_settings, in_block);
         self.request_transaction_remember(effects);
         self.isolation_effects_apply(effects);
     }
 
     /// The path origin resolves a write's unqualified target along, `None`
-    /// for any schema: the session's, unless a statement ahead of the write
-    /// in its request changed how names resolve.
+    /// for any schema: the session's, unless a statement ahead of the write,
+    /// in its request or not yet answered, may have changed how names
+    /// resolve.
     fn write_search_path(&self) -> Option<Arc<[EcoString]>> {
-        if self.request.name_resolution_changed() {
+        if self.name_resolution_unanswered {
             return None;
         }
         self.session_settings.search_path_resolved()
