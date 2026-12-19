@@ -2530,7 +2530,7 @@ dependencies = [
 
 [[package]]
 name = "pgcache"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2634,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "pgcache-fit"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "bytes",
