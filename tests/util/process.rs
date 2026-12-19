@@ -193,9 +193,21 @@ pub(crate) async fn test_db_connect(db: &PgTempDB) -> Result<Client, Error> {
     Ok(client)
 }
 
+/// The directory of the PostgreSQL binaries origin runs on, when it is to be
+/// another major version than the one on the path. The cache database always
+/// runs the one on the path: it needs the `pgcache_pgrx` extension.
+const ORIGIN_BIN_PATH_VAR: &str = "PGCACHE_TEST_ORIGIN_BIN";
+
+fn origin_builder() -> PgTempDBBuilder {
+    match std::env::var_os(ORIGIN_BIN_PATH_VAR) {
+        Some(path) => PgTempDBBuilder::new().with_bin_path(path),
+        None => PgTempDBBuilder::new(),
+    }
+}
+
 pub(crate) async fn start_databases() -> Result<(TempDBs, Client), Error> {
     let db = pgtemp_start(
-        PgTempDBBuilder::new()
+        origin_builder()
             .with_dbname("origin_test")
             .with_config_param("wal_level", "logical")
             .with_config_param("synchronous_commit", "on")

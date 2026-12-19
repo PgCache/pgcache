@@ -1477,6 +1477,11 @@ async fn test_gate_unqualified_write_resolves_along_search_path() -> Result<(), 
     register(&mut ctx, q).await?;
 
     ctx.simple_query("SET search_path = sp1, public").await?;
+    // An origin before PostgreSQL 18 does not report the path: a served
+    // read waits for the settings probe that reads it, ahead of the write.
+    let m = ctx.metrics().await?;
+    let _ = ctx.simple_query(q).await?;
+    let _ = assert_cache_hit(&mut ctx, m).await?;
     ctx.simple_query("UPDATE orders SET v = 11 WHERE id = 1")
         .await?;
     let res = ctx.simple_query(q).await?;
@@ -1805,7 +1810,10 @@ async fn test_gate_write_behind_an_unanswered_path_change_holds_any_schema() -> 
 /// (PGC-697) Once the statement that changed how names resolve is answered,
 /// the proxy holds the path origin runs the next request under: a write is
 /// recorded for the table on it alone, and the read of the same-named table
-/// in another schema is still served.
+/// in another schema is still served. An origin before PostgreSQL 18 does
+/// not report the path, so the proxy holds it once its settings probe is
+/// answered: each case serves a read ahead of the write, which waits for
+/// that.
 #[tokio::test]
 async fn test_gate_write_behind_an_answered_path_change_holds_its_schema() -> Result<(), Error> {
     let cases = [
@@ -1814,6 +1822,7 @@ async fn test_gate_write_behind_an_answered_path_change_holds_its_schema() -> Re
             before: &[
                 "SET search_path = ur1",
                 "SET search_path = ur2",
+                "SELECT v FROM ur1.t_set WHERE id = 1",
                 "UPDATE t_set SET v = 11 WHERE id = 1",
             ],
             together: &[],
@@ -1828,6 +1837,7 @@ async fn test_gate_write_behind_an_answered_path_change_holds_its_schema() -> Re
                 "BEGIN",
                 "SET LOCAL search_path = ur2",
                 "COMMIT",
+                "SELECT v FROM ur2.t_commit WHERE id = 1",
                 "UPDATE t_commit SET v = 11 WHERE id = 1",
             ],
             together: &[],
