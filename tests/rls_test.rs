@@ -14,9 +14,12 @@ use std::time::Duration;
 use tokio_postgres::{Client, SimpleQueryMessage, error::SqlState};
 
 use crate::util::{
-    MetricsSnapshot, TestContext, WireClient, assert_cache_hit, assert_cache_miss,
-    bind_message_build, connect_cache_db, execute_message_build, metrics_delta,
-    parse_message_build, query_warm, result_rows, role_change_wait, sync_message_build,
+    MetricsSnapshot, TestContext, assert_cache_hit, assert_cache_miss, connect_cache_db,
+    metrics_delta, query_warm, result_rows, role_change_wait,
+};
+#[cfg(feature = "fault-injection")]
+use crate::util::{
+    WireClient, bind_message_build, execute_message_build, parse_message_build, sync_message_build,
 };
 
 mod util;
