@@ -94,6 +94,7 @@ impl DispatchContext {
             has_parse: prep.has_parse,
             has_bind: prep.has_bind,
             emit_rfq: is_last,
+            execute_max_rows: candidate.execute_max_rows,
         };
         let msg = CacheMessage::QueryParameterized(
             BytesMut::new(),

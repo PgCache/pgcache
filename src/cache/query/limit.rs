@@ -52,6 +52,15 @@ impl RowLimit {
         let rows = self.count?.checked_add(self.offset)?;
         i64::try_from(rows).is_ok().then_some(rows)
     }
+
+    /// The same read with no more than `rows` rows: what a serve returns
+    /// when only the first `rows` of the result are read.
+    pub fn count_capped(self, rows: u64) -> Self {
+        Self {
+            count: Some(self.count.map_or(rows, |count| count.min(rows))),
+            offset: self.offset,
+        }
+    }
 }
 
 /// Rows the root LIMIT and OFFSET of `query` need, its bind values already
@@ -187,6 +196,26 @@ mod tests {
 
     fn limit(count: Option<u64>, offset: u64) -> Option<RowLimit> {
         Some(RowLimit { count, offset })
+    }
+
+    #[test]
+    fn test_row_limit_count_capped_keeps_the_smaller_count_and_the_offset() {
+        let unlimited = RowLimit {
+            count: None,
+            offset: 4,
+        };
+        assert_eq!(
+            unlimited.count_capped(3),
+            RowLimit {
+                count: Some(3),
+                offset: 4
+            }
+        );
+        let small = RowLimit {
+            count: Some(2),
+            offset: 0,
+        };
+        assert_eq!(small.count_capped(3), small);
     }
 
     #[test]

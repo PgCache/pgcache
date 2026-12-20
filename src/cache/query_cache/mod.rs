@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -96,8 +97,12 @@ pub struct ServeRequest {
     pub reply_tx: ReplySender<CacheReply>,
     /// Per-query timing data
     pub timing: QueryTiming,
-    /// The incoming query's LIMIT and OFFSET, applied at serve time
+    /// The LIMIT and OFFSET the serve reads: the query's own, cut to
+    /// `execute_max_rows`.
     pub limit: RowLimit,
+    /// The Execute's row limit: a reply that fills it ends in
+    /// PortalSuspended instead of CommandComplete.
+    pub execute_max_rows: Option<NonZeroU32>,
     /// Whether the serve path should append ReadyForQuery after this execute's
     /// response (the trailing execute of a Sync-terminated dispatch).
     pub emit_rfq: bool,

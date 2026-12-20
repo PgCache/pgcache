@@ -1,6 +1,7 @@
 //! Relaying one serve's cache-DB response to the primary client and coalesced
 //! waiters, and settling the pooled connection afterwards.
 
+use std::num::NonZeroU32;
 use std::time::Instant;
 
 use tokio::io::AsyncWriteExt;
@@ -23,8 +24,8 @@ use crate::cache::write_queue::WriteQueue;
 use crate::cache::{CacheError, CacheResult};
 use crate::pg::cache_connection::{CacheConnection, ParkedConnection, PrepareOutcome};
 use crate::pg::protocol::PgMessage;
-use crate::pg::protocol::backend::{PgBackendMessageCodec, PgBackendMessageType};
-use crate::pg::protocol::encode::SERVE_ERROR_MSG;
+use crate::pg::protocol::backend::{PgBackendMessageCodec, PgBackendMessageType, data_rows_prefix};
+use crate::pg::protocol::encode::{PORTAL_SUSPENDED_MSG, SERVE_ERROR_MSG};
 use crate::proxy::ClientSocket;
 use crate::query::Fingerprint;
 use crate::timing::QueryTiming;
@@ -137,6 +138,33 @@ impl ServeClient<'_> {
     }
 }
 
+/// What is left of an Execute's row limit as the serve's rows arrive.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExecuteLimit {
+    rows_left: u64,
+}
+
+impl ExecuteLimit {
+    pub(super) fn new(max_rows: NonZeroU32) -> Self {
+        Self {
+            rows_left: u64::from(max_rows.get()),
+        }
+    }
+
+    /// How many leading bytes of a DataRows batch the client gets.
+    fn batch_take(&mut self, batch: &[u8]) -> usize {
+        let prefix = data_rows_prefix(batch, self.rows_left);
+        self.rows_left -= prefix.rows;
+        prefix.len
+    }
+
+    /// PostgreSQL ends an Execute that returned its whole row limit with
+    /// PortalSuspended, whether or not rows remain.
+    fn suspended(self) -> bool {
+        self.rows_left == 0
+    }
+}
+
 /// Request shape logged when a serve stalls or desyncs.
 pub(super) struct ServeDiagnostics {
     pub(super) fingerprint: Fingerprint,
@@ -156,6 +184,8 @@ pub(super) struct Relay {
     pub(super) broadcast: Option<BroadcastState>,
     /// In-flight memo capture (`None` when this serve isn't being memoized).
     pub(super) memo_capture: Option<MemoCapture>,
+    /// The Execute's row limit (`None` runs the portal to its end).
+    pub(super) execute_limit: Option<ExecuteLimit>,
     pub(super) bytes_served: usize,
     // Read-only for the relay's duration:
     pub(super) prepare: PrepareOutcome,
@@ -250,11 +280,17 @@ impl Relay {
                     "net: cache→client DataRow (serve, {} bytes)",
                     frame.data.len()
                 );
-                self.bytes_served += frame.data.len();
                 if let Some(cap) = &mut self.memo_capture {
                     cap.data_push(&frame.data);
                 }
-                push_and_broadcast(write_queue, &self.broadcast, frame.data);
+                let mut data = frame.data;
+                if let Some(limit) = &mut self.execute_limit {
+                    data.truncate(limit.batch_take(&data));
+                }
+                if !data.is_empty() {
+                    self.bytes_served += data.len();
+                    push_and_broadcast(write_queue, &self.broadcast, data);
+                }
             }
             (ServeResponseState::DataRows, PgBackendMessageType::CommandComplete) => {
                 trace!(
@@ -264,7 +300,15 @@ impl Relay {
                 if let Some(cap) = &mut self.memo_capture {
                     cap.command_complete_push(&frame.data);
                 }
-                push_and_broadcast(write_queue, &self.broadcast, frame.data);
+                if self.execute_limit.is_some_and(ExecuteLimit::suspended) {
+                    push_and_broadcast(
+                        write_queue,
+                        &self.broadcast,
+                        Bytes::from_static(PORTAL_SUSPENDED_MSG),
+                    );
+                } else {
+                    push_and_broadcast(write_queue, &self.broadcast, frame.data);
+                }
                 timing.query_done_at = Some(Instant::now());
             }
             (_, _) => return Some(frame),
@@ -410,5 +454,46 @@ async fn broadcast_finish(
     match broadcast {
         Some(bc) => broadcast_join(bc).await,
         None => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A DataRow ('D') with one text column.
+    fn data_row(value: &str) -> Vec<u8> {
+        let body_len = u32::try_from(4 + 2 + 4 + value.len()).expect("row length fits");
+        let value_len = u32::try_from(value.len()).expect("value length fits");
+        let mut frame = vec![b'D'];
+        frame.extend_from_slice(&body_len.to_be_bytes());
+        frame.extend_from_slice(&1u16.to_be_bytes());
+        frame.extend_from_slice(&value_len.to_be_bytes());
+        frame.extend_from_slice(value.as_bytes());
+        frame
+    }
+
+    fn limit(max_rows: u32) -> ExecuteLimit {
+        ExecuteLimit::new(NonZeroU32::new(max_rows).expect("row limit above zero"))
+    }
+
+    #[test]
+    fn test_execute_limit_takes_rows_up_to_the_limit_across_batches() {
+        let mut limit = limit(3);
+        let first: Vec<u8> = [data_row("a"), data_row("b")].concat();
+        assert_eq!(limit.batch_take(&first), first.len());
+        let second: Vec<u8> = [data_row("c"), data_row("d")].concat();
+        assert_eq!(limit.batch_take(&second), data_row("c").len());
+        assert!(limit.suspended());
+        assert_eq!(limit.batch_take(&data_row("e")), 0);
+    }
+
+    #[test]
+    fn test_execute_limit_is_suspended_only_once_the_limit_is_reached() {
+        let mut limit = limit(2);
+        assert_eq!(limit.batch_take(&data_row("a")), data_row("a").len());
+        assert!(!limit.suspended());
+        assert_eq!(limit.batch_take(&data_row("b")), data_row("b").len());
+        assert!(limit.suspended());
     }
 }

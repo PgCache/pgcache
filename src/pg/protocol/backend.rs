@@ -233,6 +233,26 @@ fn next_data_row_len(buf: &[u8], position: usize) -> Option<usize> {
     (position + len <= buf.len()).then_some(len)
 }
 
+/// The leading DataRows of a buffer, at most a given number of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DataRowsPrefix {
+    /// Their length in bytes, tags included.
+    pub(crate) len: usize,
+    pub(crate) rows: u64,
+}
+
+/// The complete DataRows `buf` starts with, at most `rows` of them.
+pub(crate) fn data_rows_prefix(buf: &[u8], rows: u64) -> DataRowsPrefix {
+    let mut prefix = DataRowsPrefix { len: 0, rows: 0 };
+    while prefix.rows < rows
+        && let Some(len) = next_data_row_len(buf, prefix.len)
+    {
+        prefix.len += len;
+        prefix.rows += 1;
+    }
+    prefix
+}
+
 /// The backend transaction status carried by every `ReadyForQuery`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TransactionStatus {
@@ -389,6 +409,31 @@ mod tests {
 
     fn rows(values: &[&str]) -> Vec<u8> {
         values.iter().flat_map(|v| data_row(v)).collect()
+    }
+
+    #[test]
+    fn test_data_rows_prefix_stops_at_the_row_count() {
+        let buf = rows(&["a", "bb", "ccc"]);
+        let two = rows(&["a", "bb"]).len();
+        assert_eq!(
+            data_rows_prefix(&buf, 2),
+            DataRowsPrefix { len: two, rows: 2 }
+        );
+        assert_eq!(
+            data_rows_prefix(&buf, 0),
+            DataRowsPrefix { len: 0, rows: 0 }
+        );
+    }
+
+    #[test]
+    fn test_data_rows_prefix_stops_at_the_first_other_message() {
+        let mut buf = rows(&["a"]);
+        let one = buf.len();
+        buf.extend_from_slice(&[COMMAND_COMPLETE_TAG, 0, 0, 0, 4]);
+        assert_eq!(
+            data_rows_prefix(&buf, 5),
+            DataRowsPrefix { len: one, rows: 1 }
+        );
     }
 
     #[test]

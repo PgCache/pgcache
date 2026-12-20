@@ -86,5 +86,5 @@ Origin saw nothing for either unit.
 - **The entry is invalidated before unit 2.** The cache answers Forward. B is `Absent`, so the Parse frame kept on B is sent ahead of the Bind on the proxy's account, its ParseComplete swallowed, and B becomes `Present`.
 - **The client pipelines unit 2 behind unit 1 on the cold path.** Unit 2 names `""` while A's Parse is unanswered. Rule 2 holds the unit until origin answers, then plans it as above.
 - **The connection is inside a transaction block.** Rule 4 does not apply, since a statement parsed in a block resolves against the block's snapshot. Unit 1 goes to origin under rule 6 each time; unit 2 is still offered to the cache.
-- **The Execute carries a row limit.** The entry has no cache candidate, and the unit is forwarded under rule 7.
+- **The Execute carries a row limit.** Outside a block the Sync ends the portal, so rule 5 still applies: the cache reads at most that many rows and ends with PortalSuspended when it sends that many, as origin does. Inside a block, or while a reply on its way may open one, the entry is not certain and the unit is forwarded under rule 7.
 - **Unit 1 also carries the Bind** (`Parse Bind Describe Flush`, then `Execute Sync`). Rule 6 does not apply, because a Sync would destroy the portal. Both units go to origin. Only cursor and stream APIs send this, with a row limit.

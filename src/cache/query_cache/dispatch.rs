@@ -89,6 +89,15 @@ struct DispatchTarget {
 }
 
 impl QueryRequest {
+    /// The LIMIT the serve reads: the query's own, cut to the Execute's row
+    /// limit.
+    pub(super) fn serve_limit(&self) -> RowLimit {
+        match self.pipeline.as_ref().and_then(|p| p.execute_max_rows) {
+            Some(max_rows) => self.limit.count_capped(u64::from(max_rows.get())),
+            None => self.limit,
+        }
+    }
+
     /// Forward this request to origin.
     pub(super) fn forward(self) -> CacheResult<()> {
         reply_forward(

@@ -11,8 +11,9 @@
 //! 3. origin holds part of the group: the unit goes to origin;
 //! 4. the proxy can answer every frame itself (Close of a statement origin
 //!    does not hold, Parse and Describe from a stored description);
-//! 5. every Execute is a cacheable read in clean shape, at a Sync: one cache
-//!    slot each, a miss sending it and the rest to origin;
+//! 5. every Execute is a cacheable read in clean shape, at a Sync, and one
+//!    with a row limit is outside a transaction block: one cache slot each,
+//!    a miss sending it and the rest to origin;
 //! 6. only statements are parsed, described or closed, at a Flush: the unit
 //!    goes to origin ending in a Sync of the proxy's own, so origin is at
 //!    rest for what the client sends next;
@@ -209,6 +210,14 @@ impl ConnectionState {
         let Some(candidate) = &entry.candidate else {
             return false;
         };
+        // A row limit can leave the portal open with rows to come, which only
+        // origin could give. Outside a block the Sync ends the portal, and the
+        // unit uses no portal it does not bind in the same segment. A reply
+        // in flight (a pipelined BEGIN) may yet open a block.
+        if candidate.execute_max_rows.is_some() && (self.in_transaction() || !self.status_current())
+        {
+            return false;
+        }
         let settled = self
             .session
             .statement(candidate.statement)

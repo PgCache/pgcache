@@ -8,6 +8,7 @@ pub(crate) const PARSE_COMPLETE_MSG: &[u8] = &[b'1', 0, 0, 0, 4];
 pub(crate) const BIND_COMPLETE_MSG: &[u8] = &[b'2', 0, 0, 0, 4];
 pub(crate) const CLOSE_COMPLETE_MSG: &[u8] = &[b'3', 0, 0, 0, 4];
 pub(crate) const NO_DATA_MSG: &[u8] = &[b'n', 0, 0, 0, 4];
+pub(crate) const PORTAL_SUSPENDED_MSG: &[u8] = &[b's', 0, 0, 0, 4];
 pub(crate) const READY_FOR_QUERY_IDLE_MSG: &[u8] = &[b'Z', 0, 0, 0, 5, b'I'];
 pub(crate) const READY_FOR_QUERY_IN_TRANSACTION_MSG: &[u8] = &[b'Z', 0, 0, 0, 5, b'T'];
 pub(crate) const READY_FOR_QUERY_FAILED_MSG: &[u8] = &[b'Z', 0, 0, 0, 5, b'E'];

@@ -3,6 +3,7 @@
 //! for what it forwards.
 
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 
 use ecow::EcoString;
 use smallvec::SmallVec;
@@ -44,6 +45,8 @@ pub(super) struct CacheCandidate {
     pub(super) describe: DescribeReply,
     /// The statement the portal binds.
     pub(super) statement: StatementId,
+    /// The Execute's row limit, `None` to run the portal to its end.
+    pub(super) execute_max_rows: Option<NonZeroU32>,
 }
 
 /// A Describe('S') whose reply origin owes.

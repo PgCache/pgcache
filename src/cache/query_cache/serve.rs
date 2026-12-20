@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::time::Instant;
 
 use tokio::io::AsyncWriteExt;
@@ -15,8 +16,8 @@ use crate::cache::mv::MvServe;
 use crate::cache::types::{SharedQueryShape, SharedResolvedQuery};
 use crate::cache::write_queue::WriteQueue;
 use crate::cache::{CacheError, CacheResult};
-use crate::pg::protocol::backend::TransactionStatus;
-use crate::pg::protocol::encode::{BIND_COMPLETE_MSG, PARSE_COMPLETE_MSG};
+use crate::pg::protocol::backend::{TransactionStatus, data_rows_prefix};
+use crate::pg::protocol::encode::{BIND_COMPLETE_MSG, PARSE_COMPLETE_MSG, PORTAL_SUSPENDED_MSG};
 use crate::query::Fingerprint;
 
 /// A pre-checked plan to serve a request from an in-process memo snapshot: the
@@ -29,6 +30,16 @@ struct MemoServe {
     /// with Describe). When false the stored leading RowDescription is sliced off.
     wants_row_description: bool,
     emit_rfq: bool,
+    execute_max_rows: Option<NonZeroU32>,
+}
+
+/// Where a memo core's rows stop when they fill an Execute's row limit,
+/// which PostgreSQL ends with PortalSuspended; `None` when fewer rows fit.
+fn core_rows_end(core: &[u8], rd_len: usize, max_rows: NonZeroU32) -> Option<usize> {
+    let rows = core.get(rd_len..)?;
+    let max_rows = u64::from(max_rows.get());
+    let prefix = data_rows_prefix(rows, max_rows);
+    (prefix.rows == max_rows).then_some(rd_len + prefix.len)
 }
 
 /// The trailing ReadyForQuery a serve appends, or `None` when the client
@@ -84,27 +95,29 @@ impl CacheDispatch {
         if !self.state_view.memo.enabled() {
             return None;
         }
-        let (has_parse, has_bind, wants_row_description, emit_rfq) = match msg.query_type {
-            QueryType::Simple => (false, false, true, true),
-            QueryType::Extended => {
-                let pipeline = msg.pipeline.as_ref()?;
-                let wants_rd = match pipeline.describe {
-                    DescribeReply::Statement { .. } => return None,
-                    DescribeReply::Portal => true,
-                    DescribeReply::None => false,
-                };
-                (
-                    pipeline.has_parse,
-                    pipeline.has_bind,
-                    wants_rd,
-                    pipeline.emit_rfq,
-                )
-            }
-        };
+        let (has_parse, has_bind, wants_row_description, emit_rfq, execute_max_rows) =
+            match msg.query_type {
+                QueryType::Simple => (false, false, true, true, None),
+                QueryType::Extended => {
+                    let pipeline = msg.pipeline.as_ref()?;
+                    let wants_rd = match pipeline.describe {
+                        DescribeReply::Statement { .. } => return None,
+                        DescribeReply::Portal => true,
+                        DescribeReply::None => false,
+                    };
+                    (
+                        pipeline.has_parse,
+                        pipeline.has_bind,
+                        wants_rd,
+                        pipeline.emit_rfq,
+                        pipeline.execute_max_rows,
+                    )
+                }
+            };
         let key = MemoKey {
             fingerprint,
             result_formats: msg.result_formats.clone(),
-            limit: msg.limit,
+            limit: msg.serve_limit(),
             profile: msg.output_settings.profile(),
         };
         let hit = self.state_view.memo.get(&key, wants_row_description)?;
@@ -114,6 +127,7 @@ impl CacheDispatch {
             has_bind,
             wants_row_description,
             emit_rfq,
+            execute_max_rows,
         })
     }
 
@@ -134,15 +148,13 @@ impl CacheDispatch {
             has_bind,
             wants_row_description,
             emit_rfq,
+            execute_max_rows,
         } = serve;
         // The cached core is a refcounted `Bytes`; push it around the small
         // static envelope frames instead of memcpying the whole body. Slicing
         // off the leading RowDescription is a zero-copy `Bytes::slice`.
-        let core: Bytes = if wants_row_description {
-            hit.core
-        } else {
-            hit.core.slice(hit.rd_len.min(hit.core.len())..)
-        };
+        let rd_len = hit.rd_len.min(hit.core.len());
+        let start = if wants_row_description { 0 } else { rd_len };
         let mut buf = WriteQueue::new();
         if has_parse {
             buf.push(Bytes::from_static(PARSE_COMPLETE_MSG));
@@ -150,7 +162,13 @@ impl CacheDispatch {
         if has_bind {
             buf.push(Bytes::from_static(BIND_COMPLETE_MSG));
         }
-        buf.push(core);
+        match execute_max_rows.and_then(|max_rows| core_rows_end(&hit.core, rd_len, max_rows)) {
+            Some(end) => {
+                buf.push(hit.core.slice(start..end));
+                buf.push(Bytes::from_static(PORTAL_SUSPENDED_MSG));
+            }
+            None => buf.push(hit.core.slice(start..)),
+        }
         if let Some(rfq) = trailing_rfq(emit_rfq, msg.transaction_status) {
             buf.push(Bytes::from_static(rfq));
         }
@@ -240,16 +258,19 @@ impl CacheDispatch {
         // `lookup_complete_at` is stamped earlier in `query_dispatch` (and
         // copied through coalesce drains), so it's already set on
         // `msg.timing` at this point.
-        let (emit_rfq, has_parse, has_bind, describe, forward_bytes) = match msg.pipeline {
-            Some(pipeline) => (
-                pipeline.emit_rfq,
-                pipeline.has_parse,
-                pipeline.has_bind,
-                pipeline.describe,
-                Some(pipeline.buffered_bytes),
-            ),
-            None => (false, false, false, DescribeReply::None, None),
-        };
+        let limit = msg.serve_limit();
+        let (emit_rfq, has_parse, has_bind, describe, forward_bytes, execute_max_rows) =
+            match msg.pipeline {
+                Some(pipeline) => (
+                    pipeline.emit_rfq,
+                    pipeline.has_parse,
+                    pipeline.has_bind,
+                    pipeline.describe,
+                    Some(pipeline.buffered_bytes),
+                    pipeline.execute_max_rows,
+                ),
+                None => (false, false, false, DescribeReply::None, None, None),
+            };
 
         if let Err(SendError(job)) = self.serve_tx.send(ServeJob::Query(ServeRequest {
             fingerprint,
@@ -264,7 +285,8 @@ impl CacheDispatch {
             client_socket: msg.client_socket,
             reply_tx: msg.reply_tx,
             timing: msg.timing,
-            limit: msg.limit,
+            limit,
+            execute_max_rows,
             emit_rfq,
             transaction_status: msg.transaction_status,
             has_parse,
@@ -289,5 +311,58 @@ impl CacheDispatch {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg::protocol::backend::DATA_ROW_TAG;
+
+    fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(4 + body.len()).expect("message length fits");
+        let mut frame = vec![tag];
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    /// A RowDescription, three DataRows and a CommandComplete, and the
+    /// RowDescription's length.
+    fn core() -> (Vec<u8>, usize) {
+        let row_description = message(b'T', &[0, 0]);
+        let rd_len = row_description.len();
+        let rows = (0..3).map(|row| message(DATA_ROW_TAG, &[0, 1, 0, 0, 0, 1, b'0' + row]));
+        let core = [row_description]
+            .into_iter()
+            .chain(rows)
+            .chain([message(b'C', b"SELECT 3\0")])
+            .collect::<Vec<_>>()
+            .concat();
+        (core, rd_len)
+    }
+
+    fn max_rows(rows: u32) -> NonZeroU32 {
+        NonZeroU32::new(rows).expect("row limit above zero")
+    }
+
+    #[test]
+    fn test_core_rows_end_cuts_where_the_rows_fill_the_limit() {
+        let (core, rd_len) = core();
+        let row_len = 5 + 7;
+        assert_eq!(
+            core_rows_end(&core, rd_len, max_rows(2)),
+            Some(rd_len + 2 * row_len)
+        );
+        assert_eq!(
+            core_rows_end(&core, rd_len, max_rows(3)),
+            Some(rd_len + 3 * row_len)
+        );
+    }
+
+    #[test]
+    fn test_core_rows_end_is_none_when_fewer_rows_fit() {
+        let (core, rd_len) = core();
+        assert_eq!(core_rows_end(&core, rd_len, max_rows(4)), None);
     }
 }

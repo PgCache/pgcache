@@ -28,7 +28,7 @@ mod sqlstate;
 use super::runtime::serve_pool::ConnectionGuard;
 pub(super) use coalesce::CoalescedOutcome;
 use coalesce::{BroadcastState, broadcast_setup, push_and_broadcast};
-use relay::{Relay, ServeClient, ServeDiagnostics};
+use relay::{ExecuteLimit, Relay, ServeClient, ServeDiagnostics};
 use response_state::ServeResponseState;
 
 /// Max gap between cache-DB frames while draining a response for a departed
@@ -325,6 +325,7 @@ pub(super) async fn handle_cached_query(
         guard,
         broadcast,
         memo_capture,
+        execute_limit: msg.execute_max_rows.map(ExecuteLimit::new),
         bytes_served: 0,
         prepare,
         include_describe,

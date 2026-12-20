@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
@@ -410,9 +411,11 @@ impl ConnectionState {
     /// what serving or forwarding it needs.
     pub(super) fn execute_frame_handle(&mut self, data: Bytes) {
         let parsed = parse_execute_message(&data).ok();
-        // Origin stops a row-limited Execute part way and keeps the portal
-        // open; the cache serves whole results only.
-        let whole = parsed.as_ref().is_some_and(|parsed| parsed.max_rows == 0);
+        // PostgreSQL runs a portal to its end for a row limit of 0 or less.
+        let execute_max_rows = parsed
+            .as_ref()
+            .and_then(|parsed| u32::try_from(parsed.max_rows).ok())
+            .and_then(NonZeroU32::new);
         let portal_name = parsed.map(|parsed| parsed.portal_name);
 
         // Snapshot the cache candidate now, while the portal/statement still
@@ -424,9 +427,9 @@ impl ConnectionState {
             .buffer
             .as_ref()
             .map_or(PipelineDescribe::None, |b| b.pending.describe);
-        let candidate = whole
-            .then(|| self.execute_cache_candidate(portal_name.as_deref(), describe))
-            .flatten();
+        let candidate = portal_name.as_deref().and_then(|portal_name| {
+            self.execute_cache_candidate(portal_name, describe, execute_max_rows)
+        });
         let snapshot = ExecuteSnapshot {
             candidate,
             effects: self.execute_effects(portal_name.as_deref()),
@@ -484,10 +487,11 @@ impl ConnectionState {
     /// separately at Sync.
     pub(super) fn execute_cache_candidate(
         &mut self,
-        portal_name: Option<&str>,
+        portal_name: &str,
         describe: PipelineDescribe,
+        execute_max_rows: Option<NonZeroU32>,
     ) -> Option<CacheCandidate> {
-        let portal = self.session.portal(portal_name?)?;
+        let portal = self.session.portal(portal_name)?;
         // Origin fails the Execute of a portal bound with a code that is
         // neither text nor binary.
         if !portal.result_formats.codes_supported() {
@@ -533,7 +537,7 @@ impl ConnectionState {
         };
 
         let oids = stmt.parameter_oids.clone();
-        let portal = self.session.portal(portal_name?)?;
+        let portal = self.session.portal(portal_name)?;
         Some(CacheCandidate {
             cacheable_query,
             parameters: QueryParameters {
@@ -544,6 +548,7 @@ impl ConnectionState {
             result_formats: portal.result_formats.clone(),
             describe,
             statement,
+            execute_max_rows,
         })
     }
 

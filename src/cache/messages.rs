@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use ecow::EcoString;
@@ -127,6 +128,10 @@ pub struct PipelineContext {
     /// response. True for a Sync-terminated dispatch's trailing execute; false
     /// for non-trailing executes and Flush dispatches (one Sync ⇒ one RFQ).
     pub emit_rfq: bool,
+    /// The Execute's row limit: the serve sends at most this many rows, and
+    /// PortalSuspended when it sends that many. `None` runs the portal to its
+    /// end.
+    pub execute_max_rows: Option<NonZeroU32>,
 }
 
 /// Message types for communication between proxy and cache

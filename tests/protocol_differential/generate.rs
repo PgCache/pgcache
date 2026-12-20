@@ -299,6 +299,10 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "P:_:R3 B:_:n0:b>p1 DP>p1 E:1>p1 B:_:n0 E S",
     ),
     (
+        "row limit behind a pipelined begin",
+        "Q:begin + P:_:R4:t B:_:I0>p1 E:2>p1 S | E:2>p1 S | Q:commit",
+    ),
+    (
         "Parse of one statement, Bind of another origin lacks",
         "P:_:R4 E>p1 S | P:s2:R3:t DS:_ B:_:i1:b E S | CS:s1 CS:s2 S",
     ),
@@ -366,6 +370,14 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
     (
         "node-postgres, named statement",
         "P:s1:R1 B:s1:i0:t DP E S | B:s1:i0:t DP E S | CS:s1 S",
+    ),
+    (
+        "asyncpg fetchrow and fetchval",
+        "P:s1:R4 DS:s1 H | B:s1:I0:b E:1 S | B:s1:I1:b E:1 S | B:s1:I0:b E:1 S | CS:s1 S",
+    ),
+    (
+        "pgjdbc with a row limit and autocommit on",
+        "P:_:R4:t B:_:I0 DP E:2 S | P:_:R4:t B:_:I0 DP E:2 S | P:_:R4:t B:_:I0 DP E:3 S",
     ),
     // Found in review.
     (
