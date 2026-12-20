@@ -117,7 +117,7 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "Q:begin | P:s1:R1:t S | B:s1:I0>p1 E>p1 S | Q:fetch:p1 | Q:close:all | Q:rollback | CS:s1 S",
     ),
     (
-        "portal the cache ran, run behind a group origin finished (generated seed 3429)",
+        "portal the cache ran, run behind a group origin finished",
         "P:s1:R1:t S | B:s1:I0>p1 E>p1 B:s1:I1 E S + E>p1 S | CS:s1 S",
     ),
     (
