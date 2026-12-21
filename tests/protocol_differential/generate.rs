@@ -514,6 +514,55 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
     (
         "setting and BEGIN in one group, behind a COMMIT not yet answered",
         "Q:begin | Q:commit + P:_:G1:t B:_:I0 E P:_:T0 B:_:- E S + Q:R1:0 | Q:commit | Q:R1:0",
+    ), // A portal read in pages inside a block, which the cache stores and
+    // answers the later pages of.
+    (
+        "stored portal read a row at a time past its end",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | E:1>p1 S | E:1>p1 S | E:1>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "stored portal described, then read to its end, in one group",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | DP>p1 E:1>p1 E>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "stored portal read behind a write in one group",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | P:_:W1:t B:_:I0 E E:1>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "stored portal read behind a statement origin refuses",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | P:_:X1:t B:_:I0 E E:1>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "stored portal read behind a Parse in one group",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | P:s2:R1 E:1>p1 S | Q:commit | CS:s1 CS:s2 S",
+    ),
+    (
+        "stored portal read over a Flush",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | E:1>p1 H | E>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "stored portal closed, then run",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | CP>p1 S | E>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "stored portal bound again by name",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | B:s1:I0>p1 E>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "two stored portals read in turn",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 B:s1:I0 E:1 S | E:1>p1 E:1 E>p1 E S | Q:commit | CS:s1 S",
+    ),
+    (
+        "stored portal fetched with SQL, then run",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | Q:fetch:p1 | E>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "stored portal closed with SQL",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | Q:close:p1 | E>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "stored portal used in a failed block",
+        "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | Q:X1:0 | E>p1 S | Q:rollback | CS:s1 S",
     ),
 ];
 

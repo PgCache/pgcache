@@ -20,6 +20,7 @@ use super::protocol::session::ResultFormats;
 use crate::cache::Generation;
 use crate::cache::output_settings::{OUTPUT_GUCS, OutputProfile, OutputSettings, SETOUT_SQL};
 use crate::cache::{CacheError, CacheResult, MapIntoReport};
+use crate::oid::TypeOid;
 use crate::query::ShapeKey;
 use crate::query::ast::LiteralValue;
 use crate::settings::PgSettings;
@@ -245,7 +246,7 @@ impl CacheConnection {
 
     /// Read one framed backend message, awaiting more bytes as needed. Errors on
     /// EOF (connection closed mid-stream).
-    async fn frame_next(&mut self) -> CacheResult<PgMessage<PgBackendMessageType>> {
+    pub(crate) async fn frame_next(&mut self) -> CacheResult<PgMessage<PgBackendMessageType>> {
         loop {
             if let Some(msg) = self
                 .codec
@@ -379,7 +380,7 @@ impl CacheConnection {
     /// (parse-on-first-use), bound to the generation as text, no Describe —
     /// its one-row result is consumed by the caller's state machine. No
     /// trailing Sync (shared). Returns whether the Parse was sent.
-    fn generation_stamp_append(&mut self, generation: Generation) -> CacheResult<bool> {
+    pub(crate) fn generation_stamp_append(&mut self, generation: Generation) -> CacheResult<bool> {
         let send_setgen_parse = !self.setgen_parsed;
         self.setgen_parsed = true;
         let mut gen_buf = itoa::Buffer::new();
@@ -415,7 +416,10 @@ impl CacheConnection {
     /// session already runs under `output`'s values: a prepared
     /// `set_config(…)` per setting (parse-on-first-use), bound as text, no
     /// Describe, no Sync (shared with what follows). Returns what was sent.
-    fn output_settings_append(&mut self, output: &OutputSettings) -> CacheResult<(bool, bool)> {
+    pub(crate) fn output_settings_append(
+        &mut self,
+        output: &OutputSettings,
+    ) -> CacheResult<(bool, bool)> {
         let profile = output.profile();
         if self.applied_output == Some(profile) {
             return Ok((false, false));
@@ -442,6 +446,60 @@ impl CacheConnection {
             .serve_settings_applied
             .increment(1);
         Ok((true, send_parse))
+    }
+
+    /// Start a pipeline of statements in `write_buf`, sent by
+    /// [`pipeline_send`](Self::pipeline_send).
+    pub(crate) fn pipeline_clear(&mut self) {
+        self.write_buf.clear();
+    }
+
+    /// Append an unnamed statement to the pipeline: `literals` bind `$1..$k`
+    /// and `tail_params`, typed `tail_param_oids`, the parameters after them.
+    /// No Describe, no Sync.
+    pub(crate) fn unnamed_statement_append(
+        &mut self,
+        sql: &str,
+        literals: &[LiteralValue],
+        tail_param_oids: &[TypeOid],
+        tail_params: &[Option<&str>],
+        result_formats: &ResultFormats,
+    ) -> CacheResult<()> {
+        extended_query_build(
+            &mut self.write_buf,
+            b"",
+            sql,
+            true,
+            literals,
+            tail_param_oids,
+            tail_params,
+            false,
+            result_formats,
+            false,
+        )
+    }
+
+    /// End the pipeline with a Sync and send it.
+    pub(crate) async fn pipeline_send(&mut self) -> CacheResult<()> {
+        frontend_msg_append(&mut self.write_buf, b'S', |_| Ok(()))?;
+        self.stream
+            .write_all(&self.write_buf)
+            .await
+            .map_into_report::<CacheError>()
+    }
+
+    /// Send `sql` as a simple Query.
+    pub(crate) async fn simple_query_send(&mut self, sql: &str) -> CacheResult<()> {
+        self.write_buf.clear();
+        frontend_msg_append(&mut self.write_buf, b'Q', |b| {
+            b.put_slice(sql.as_bytes());
+            b.put_u8(0);
+            Ok(())
+        })?;
+        self.stream
+            .write_all(&self.write_buf)
+            .await
+            .map_into_report::<CacheError>()
     }
 
     /// Extended-protocol serve with an *unnamed* statement and no parameters for

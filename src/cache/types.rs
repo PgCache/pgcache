@@ -14,6 +14,7 @@ use rootcause::Report;
 use super::generation::Generation;
 use super::join_subsumers::JoinSubsumers;
 use super::population_pool::PopulationPool;
+use super::portal_snapshot::PortalSnapshots;
 use super::pressure::CpuPressureCell;
 use super::privileges::PrivilegeVerdicts;
 use super::refusals::ReadRefusals;
@@ -595,6 +596,9 @@ pub struct CacheStateView {
     /// fixed 1µs–60s bound pre-allocates ~20 KB per query, the dominant cost
     /// under high query cardinality.
     pub latency_template: Histogram<u64>,
+    /// The tables row-limited results are stored in for later pages
+    /// (ADR-076). Per generation: the cache database is recreated with it.
+    pub(crate) portal_snapshots: Arc<PortalSnapshots>,
 }
 
 impl std::fmt::Debug for CacheStateView {
@@ -616,7 +620,10 @@ impl CacheStateView {
         self.settled_lsn.load(Ordering::Relaxed) >= self.startup_lsn.load(Ordering::Relaxed)
     }
 
-    pub fn new(dynamic: DynamicConfigHandle) -> CacheResult<Self> {
+    pub(crate) fn new(
+        dynamic: DynamicConfigHandle,
+        portal_snapshots: PortalSnapshots,
+    ) -> CacheResult<Self> {
         let latency_template =
             Histogram::new(2).map_err(|_| Report::from(CacheError::LatencyHistogram))?;
         Ok(Self {
@@ -646,6 +653,7 @@ impl CacheStateView {
             privileges: PrivilegeVerdicts::default(),
             refusals: ReadRefusals::default(),
             latency_template,
+            portal_snapshots: Arc::new(portal_snapshots),
         })
     }
 

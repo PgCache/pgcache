@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 use tokio_util::bytes::{Bytes, BytesMut};
 
 use super::output_settings::OutputSettings;
+use super::portal_snapshot::StoredPortal;
 use super::query::QueryParameters;
 use super::query::{CacheableQuery, DigestedQuery};
 use super::reply::ReplySender;
@@ -190,6 +191,9 @@ pub struct CacheReply {
 pub enum CacheOutcome {
     /// Query completed successfully. Worker wrote the full response to the client.
     Complete(Option<QueryTiming>),
+    /// As `Complete`, for a row-limited Execute inside a block: what the
+    /// portal's later frames are answered from (ADR-076).
+    Kept(StoredPortal, Option<QueryTiming>),
     /// Query should be forwarded to origin (cache miss or not cacheable).
     /// Contains buffered bytes for origin (or just execute_data if no pipeline),
     /// plus the per-query timing struct so the proxy can continue stamping

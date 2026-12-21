@@ -71,6 +71,8 @@ pub(crate) mod output_settings;
 #[cfg(feature = "proxy")]
 mod population_pool;
 #[cfg(feature = "proxy")]
+pub(crate) mod portal_snapshot;
+#[cfg(feature = "proxy")]
 pub(crate) mod pressure;
 #[cfg(feature = "proxy")]
 pub(crate) mod privileges;
@@ -119,7 +121,9 @@ pub use mv::{
 };
 pub use mv_shape::{ShapeGate, shape_classify};
 #[cfg(feature = "proxy")]
-pub use query_cache::{CacheDispatchHandle, CacheDispatchPublisher, CacheDispatchUpdater};
+pub use portal_snapshot::{PortalSnapshot, PortalTake, StoredPortal};
+#[cfg(feature = "proxy")]
+pub use query_cache::{CacheDispatchHandle, CacheDispatchPublisher, CacheDispatchUpdater, PageJob};
 #[cfg(feature = "proxy")]
 pub use reply::{Delivery, ReplySender, ReplySlot};
 #[cfg(feature = "proxy")]

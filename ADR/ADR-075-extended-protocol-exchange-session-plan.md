@@ -39,7 +39,7 @@ SQL names the same statements and portals as the protocol, so a statement's clas
 - The harness reports no divergence over 284 client-shape scripts and 4,000 generated ones.
 - Reads prepared and executed across a Flush are served from the cache.
 - Pipelined clients get each reply on the request that asked for it.
-- A row-limited Execute whose group ends at a Sync outside a transaction block is answered by the cache, its first rows then PortalSuspended as origin sends them: the Sync ends the portal. Inside a block or behind a Flush it goes to origin, as do a portal used twice and a wrong result-format count.
+- A row-limited Execute whose group ends at a Sync outside a transaction block is answered by the cache, its first rows then PortalSuspended as origin sends them: the Sync ends the portal. Inside a block the cache also stores the rest and answers the portal's later Executes (ADR-076). Behind a Flush it goes to origin, as do a portal used twice and a wrong result-format count.
 - Read-only throughput and CPU per transaction are unchanged; the write mixes are within measurement noise.
 
 ### Negative
@@ -53,4 +53,4 @@ SQL names the same statements and portals as the protocol, so a statement's clas
 ## Implementation Notes
 `proxy/exchange.rs` is the exchange queue; `proxy/connection/session.rs` the session; `proxy/connection/unit.rs` and `plan.rs` the unit and its rules; `proxy/connection/origin.rs` every origin write and reply; `proxy/connection/session_sql.rs` what SQL names. The harness is `tests/protocol_differential/`; set `PGCACHE_DIFFERENTIAL_COUNT` to widen the generated run. Worked example: [docs/walkthroughs/extended-protocol-unit.md](../docs/walkthroughs/extended-protocol-unit.md).
 
-A Bind sent ahead of a Flush with its Execute after it is forwarded whole. Captures of pgjdbc and node-postgres, and the send paths of eleven other drivers, show only cursor and stream APIs sending that shape, always with a row limit, which the cache serves only at a Sync outside a block.
+A Bind sent ahead of a Flush with its Execute after it is forwarded whole. Captures of pgjdbc and node-postgres, and the send paths of eleven other drivers, show only cursor and stream APIs sending that shape, always with a row limit, which the cache serves only at a Sync.

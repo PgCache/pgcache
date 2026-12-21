@@ -11,7 +11,8 @@ use super::extended_buffer::{OriginFrames, PortalBring, PortalNeed, ReplyEffect}
 use super::relay::sasl_plus_mechanism_strip;
 use super::session::{StatementId, StatementState};
 use crate::pg::protocol::backend::{
-    AUTHENTICATION_SASL, PgBackendMessage, PgBackendMessageType, authentication_type,
+    AUTHENTICATION_SASL, PgBackendMessage, PgBackendMessageType, TransactionStatus,
+    authentication_type,
 };
 use crate::proxy::egress::SlotId;
 use crate::proxy::exchange::{Destination, FramesEnd, OriginMessage, ProbeKind, Reply};
@@ -58,14 +59,14 @@ fn origin_message_kind(message_type: PgBackendMessageType) -> OriginMessage {
 /// then, or nothing.
 const PORTAL_STATEMENT_NAME: &str = "_pgcache_portal";
 
-/// An Execute of the portal called `name`, with no row limit.
-fn execute_frame_build(name: &str) -> Bytes {
+/// An Execute of the portal called `name`, with row limit `max_rows`.
+fn execute_frame_build(name: &str, max_rows: i32) -> Bytes {
     let mut frame = BytesMut::with_capacity(name.len() + 10);
     frame.put_u8(b'E');
     frame.put_u32(u32::try_from(name.len() + 9).unwrap_or(u32::MAX));
     frame.put_slice(name.as_bytes());
     frame.put_u8(0);
-    frame.put_u32(0);
+    frame.put_i32(max_rows);
     frame.freeze()
 }
 
@@ -234,9 +235,15 @@ impl ConnectionState {
             .session
             .portal_statement(name)
             .filter(|(portal, _)| portal.local_only)?;
+        // A stored portal is part read: origin's runs past what the client
+        // has, on a newer snapshot than the stored rows came from.
+        let execute_max_rows = portal.stored.as_ref().map_or(0, |stored| {
+            i32::try_from(stored.position).unwrap_or(i32::MAX)
+        });
         Some(PortalBring {
             parse: frame_name_replace(&statement.parse_frame, 0, PORTAL_STATEMENT_NAME)?,
             bind: frame_name_replace(&portal.bind_frame, 1, PORTAL_STATEMENT_NAME)?,
+            execute_max_rows,
         })
     }
 
@@ -252,9 +259,16 @@ impl ConnectionState {
         frames.proxy_frame(Reply::CloseComplete, close.clone());
         frames.proxy_frame(Reply::ParseComplete, bring.parse);
         frames.proxy_frame(Reply::BindComplete, bring.bind);
-        frames.proxy_frame(Reply::ExecuteResult, execute_frame_build(&need.name));
+        frames.proxy_frame(
+            Reply::ExecuteResult,
+            execute_frame_build(&need.name, bring.execute_max_rows),
+        );
         frames.proxy_frame(Reply::CloseComplete, close);
-        self.session.portal_sent(&need.name);
+        // In a failed block origin refuses the bring, and the portal stays
+        // the proxy's for a rollback to a savepoint to bring back.
+        if self.transaction_status != TransactionStatus::Failed {
+            self.session.portal_sent(&need.name);
+        }
     }
 
     /// Handle a message from the origin database (backend): apply what it

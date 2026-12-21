@@ -216,6 +216,16 @@ impl TestContext {
         Ok(Self::assemble(dbs, origin, connected))
     }
 
+    /// [`Self::setup_fault`] with extra pgcache CLI args.
+    pub(crate) async fn setup_fault_args(
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Self, Error> {
+        let (dbs, origin) = start_databases().await?;
+        let connected = connect_pgcache_fault_args(&dbs, args, env).await?;
+        Ok(Self::assemble(dbs, origin, connected))
+    }
+
     /// [`Self::setup_fault`] with a `before_start` closure run against origin
     /// before pgcache spawns, as [`Self::setup_before_start`].
     pub(crate) async fn setup_fault_before_start<F, Fut>(

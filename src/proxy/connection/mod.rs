@@ -28,6 +28,7 @@ mod request_transaction;
 mod rls;
 mod session;
 mod session_sql;
+mod stored_portal;
 mod telemetry;
 mod transaction_isolation;
 mod unit;

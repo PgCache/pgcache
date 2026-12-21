@@ -508,6 +508,7 @@ fn base_toml_config() -> SettingsToml {
         population_workers_min: None,
         population_workers_max: None,
         role_poll_interval: None,
+        portal_snapshot_max_rows: None,
         origin: PgSettings {
             host: "origin.example.com".to_owned(),
             port: 5432,

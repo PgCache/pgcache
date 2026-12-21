@@ -234,6 +234,16 @@ pub mod names {
     /// Serves that applied the client's rendering settings on the cache
     /// connection (not skipped as already applied) (PGC-287).
     pub const CACHE_SERVE_SETTINGS_APPLIED: &str = "pgcache.cache.serve_settings_applied";
+    /// Row-limited results stored in the cache database for later pages
+    /// (ADR-076).
+    pub const CACHE_PORTAL_SNAPSHOT_STORED: &str = "pgcache.cache.portal_snapshot.stored";
+    /// Later pages of stored results served.
+    pub const CACHE_PORTAL_SNAPSHOT_PAGES: &str = "pgcache.cache.portal_snapshot.pages";
+    /// Row-limited Executes inside a block sent to origin instead of stored,
+    /// by reason.
+    pub const CACHE_PORTAL_SNAPSHOT_FORWARDS: &str = "pgcache.cache.portal_snapshot.forwards";
+    /// Snapshot tables in the cache database.
+    pub const CACHE_PORTAL_SNAPSHOT_TABLES: &str = "pgcache.cache.portal_snapshot.tables";
     /// Memo entries dropped as stale (CDC-evicted via the seqlock). Entries
     /// displaced for room are `memo_replacements`, not counted here.
     pub const CACHE_MEMO_EVICTIONS: &str = "pgcache.cache.memo_evictions";
@@ -788,6 +798,14 @@ pub struct CacheHandles {
     pub memo_refused: Counter,
     /// Rendering-settings applications on serve connections (PGC-287).
     pub serve_settings_applied: Counter,
+    /// Stored row-limited results (ADR-076).
+    pub portal_snapshot_stored: Counter,
+    pub portal_snapshot_pages: Counter,
+    pub portal_snapshot_forward_disabled: Counter,
+    pub portal_snapshot_forward_over_cap: Counter,
+    pub portal_snapshot_forward_table_pending: Counter,
+    pub portal_snapshot_forward_table_failed: Counter,
+    pub portal_snapshot_tables: Gauge,
     pub memo_entries: Gauge,
     pub memo_bytes: Gauge,
     pub memo_slots: Gauge,
@@ -841,14 +859,15 @@ impl CacheHandles {
             CACHE_MEMO_REFUSED, CACHE_MEMO_REPLACEMENTS, CACHE_MEMO_SLOTS,
             CACHE_MEMORY_BUDGET_BYTES, CACHE_MEMORY_USED_BYTES, CACHE_MV_BUILDS_SUPPRESSED,
             CACHE_MV_FALLTHROUGH, CACHE_MV_HITS, CACHE_POOL_AVAILABLE, CACHE_POOL_RECYCLED,
-            CACHE_POOL_REPLENISHED, CACHE_QUERY_COUNT_CAP, CACHE_REFERENCE_ONLY_FORWARD_TOTAL,
-            CACHE_REG_GATE_BTLBW, CACHE_REG_GATE_DRAIN_RATE, CACHE_REG_GATE_LOADING,
-            CACHE_REG_GATE_QUEUE_MIN, CACHE_REG_GATE_RATE, CACHE_REGISTRATION_THROTTLED,
-            CACHE_REGISTRATION_THROTTLED_TOTAL, CACHE_RESTARTS_TOTAL, CACHE_ROLE_CHANGES,
-            CACHE_RSS_BYTES, CACHE_SERVE_DESYNC_TOTAL, CACHE_SERVE_DIRTY_RETURN_TOTAL,
-            CACHE_SERVE_POOL_BACKSTOP_GROWS, CACHE_SERVE_POOL_SCALE_DOWN,
-            CACHE_SERVE_POOL_SCALE_UP, CACHE_SERVE_POOL_SIZE, CACHE_SERVE_SETTINGS_APPLIED,
-            CACHE_SERVE_STALL_TOTAL, CACHE_SERVES_IN_FLIGHT,
+            CACHE_POOL_REPLENISHED, CACHE_PORTAL_SNAPSHOT_FORWARDS, CACHE_PORTAL_SNAPSHOT_PAGES,
+            CACHE_PORTAL_SNAPSHOT_STORED, CACHE_PORTAL_SNAPSHOT_TABLES, CACHE_QUERY_COUNT_CAP,
+            CACHE_REFERENCE_ONLY_FORWARD_TOTAL, CACHE_REG_GATE_BTLBW, CACHE_REG_GATE_DRAIN_RATE,
+            CACHE_REG_GATE_LOADING, CACHE_REG_GATE_QUEUE_MIN, CACHE_REG_GATE_RATE,
+            CACHE_REGISTRATION_THROTTLED, CACHE_REGISTRATION_THROTTLED_TOTAL, CACHE_RESTARTS_TOTAL,
+            CACHE_ROLE_CHANGES, CACHE_RSS_BYTES, CACHE_SERVE_DESYNC_TOTAL,
+            CACHE_SERVE_DIRTY_RETURN_TOTAL, CACHE_SERVE_POOL_BACKSTOP_GROWS,
+            CACHE_SERVE_POOL_SCALE_DOWN, CACHE_SERVE_POOL_SCALE_UP, CACHE_SERVE_POOL_SIZE,
+            CACHE_SERVE_SETTINGS_APPLIED, CACHE_SERVE_STALL_TOTAL, CACHE_SERVES_IN_FLIGHT,
         };
         Self {
             lookup_latency: metrics::histogram!(CACHE_LOOKUP_LATENCY_SECONDS),
@@ -861,6 +880,13 @@ impl CacheHandles {
             memo_hits: metrics::counter!(CACHE_MEMO_HITS),
             memo_captures: metrics::counter!(CACHE_MEMO_CAPTURES),
             serve_settings_applied: metrics::counter!(CACHE_SERVE_SETTINGS_APPLIED),
+            portal_snapshot_stored: metrics::counter!(CACHE_PORTAL_SNAPSHOT_STORED),
+            portal_snapshot_pages: metrics::counter!(CACHE_PORTAL_SNAPSHOT_PAGES),
+            portal_snapshot_forward_disabled: metrics::counter!(CACHE_PORTAL_SNAPSHOT_FORWARDS, "reason" => "disabled"),
+            portal_snapshot_forward_over_cap: metrics::counter!(CACHE_PORTAL_SNAPSHOT_FORWARDS, "reason" => "over_cap"),
+            portal_snapshot_forward_table_pending: metrics::counter!(CACHE_PORTAL_SNAPSHOT_FORWARDS, "reason" => "table_pending"),
+            portal_snapshot_forward_table_failed: metrics::counter!(CACHE_PORTAL_SNAPSHOT_FORWARDS, "reason" => "table_failed"),
+            portal_snapshot_tables: metrics::gauge!(CACHE_PORTAL_SNAPSHOT_TABLES),
             memo_evictions: metrics::counter!(CACHE_MEMO_EVICTIONS),
             memo_replacements: metrics::counter!(CACHE_MEMO_REPLACEMENTS),
             memo_refused: metrics::counter!(CACHE_MEMO_REFUSED),

@@ -58,7 +58,7 @@ fn frame_name_use(frame: &[u8]) -> Option<NameUse<'_>> {
 
 /// How a frame refers to a portal name.
 #[derive(Debug, PartialEq, Eq)]
-enum PortalUse<'a> {
+pub(super) enum PortalUse<'a> {
     Binds(&'a str),
     Closes(&'a str),
     /// A portal Describe or an Execute.
@@ -66,7 +66,7 @@ enum PortalUse<'a> {
 }
 
 /// The portal name `frame` binds, closes or uses, if it has one to read.
-fn frame_portal_use(frame: &[u8]) -> Option<PortalUse<'_>> {
+pub(super) fn frame_portal_use(frame: &[u8]) -> Option<PortalUse<'_>> {
     let (tag, rest) = frame.split_first()?;
     let body = rest.get(4..)?;
     match tag {
@@ -110,6 +110,26 @@ fn frames_portal_bring<'a>(
         settled.push(name);
     }
     false
+}
+
+/// Where `frames` first use a portal the cache stored, `stored` saying
+/// which names those are. Behind the frames' own Bind or Close a name means
+/// what that left.
+pub(super) fn frames_stored_use<'a>(
+    frames: impl IntoIterator<Item = &'a [u8]>,
+    stored: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let mut settled: SmallVec<[&str; 2]> = SmallVec::new();
+    for (at, frame) in frames.into_iter().enumerate() {
+        match frame_portal_use(frame) {
+            Some(PortalUse::Uses(name)) if !settled.contains(&name) && stored(name) => {
+                return Some(at);
+            }
+            Some(PortalUse::Binds(name) | PortalUse::Closes(name)) => settled.push(name),
+            Some(PortalUse::Uses(_)) | None => {}
+        }
+    }
+    None
 }
 
 impl ConnectionState {
@@ -243,6 +263,35 @@ mod tests {
         frames_portal_bring(frames.iter().map(Vec::as_slice), |name| {
             local.contains(&name)
         })
+    }
+
+    #[test]
+    fn test_frames_stored_use_finds_the_first_use_of_a_stored_portal() {
+        let named = |tag: u8, kind: &[u8], portal: &str| {
+            let mut body = kind.to_vec();
+            body.extend_from_slice(portal.as_bytes());
+            body.extend_from_slice(b"\0\0\0\0\0");
+            frame(tag, &body)
+        };
+        let bind = |portal: &str| {
+            let mut body = portal.as_bytes().to_vec();
+            body.extend_from_slice(b"\0s1\0\0\0\0\0\0\0");
+            frame(b'B', &body)
+        };
+        let parse = frame(b'P', b"s1\0select 1\0\0\0");
+        let stored_use = |frames: &[Vec<u8>]| {
+            frames_stored_use(frames.iter().map(Vec::as_slice), |name| name == "p1")
+        };
+
+        assert_eq!(stored_use(&[named(b'E', b"", "p1")]), Some(0));
+        assert_eq!(stored_use(&[parse, named(b'D', b"P", "p1")]), Some(1));
+        assert_eq!(stored_use(&[named(b'E', b"", "p2")]), None);
+        // Behind its own Bind or Close the name is another portal.
+        assert_eq!(stored_use(&[bind("p1"), named(b'E', b"", "p1")]), None);
+        assert_eq!(
+            stored_use(&[named(b'C', b"P", "p1"), named(b'E', b"", "p1")]),
+            None
+        );
     }
 
     #[test]

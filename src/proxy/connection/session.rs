@@ -18,6 +18,7 @@ use ecow::EcoString;
 use smallvec::SmallVec;
 use tokio_util::bytes::Bytes;
 
+use crate::cache::StoredPortal;
 use crate::oid::TypeOid;
 use crate::pg::protocol::ByteString;
 use crate::pg::protocol::session::{ResultFormats, StatementType};
@@ -126,8 +127,12 @@ pub(super) struct Portal {
     /// The Bind frame, sent to origin when the portal is needed there and
     /// only the proxy has it.
     pub(super) bind_frame: Bytes,
-    /// The cache ran the portal to its end and origin never saw its Bind.
+    /// The cache ran the portal and origin never saw its Bind.
     pub(super) local_only: bool,
+    /// What the cache kept of a portal it ran with a row limit inside a
+    /// block, which answers its later frames (ADR-076). Only on a
+    /// `local_only` portal.
+    pub(super) stored: Option<StoredPortal>,
     pub(super) parameter_values: Vec<Option<Bytes>>,
     /// 0 = text, 1 = binary.
     pub(super) parameter_formats: Vec<i16>,
@@ -219,6 +224,25 @@ impl Session {
     /// Whether the cache ran a portal the session still holds.
     pub(super) fn portal_local_any(&self) -> bool {
         self.portals.values().any(|portal| portal.local_only)
+    }
+
+    /// What the cache kept of the portal called `name`, if it kept it.
+    pub(super) fn portal_stored(&self, name: &str) -> Option<&StoredPortal> {
+        self.portals.get(name)?.stored.as_ref()
+    }
+
+    /// The portal called `name` and what the cache kept of it.
+    pub(super) fn portal_stored_mut(
+        &mut self,
+        name: &str,
+    ) -> Option<(&mut StoredPortal, &ResultFormats)> {
+        let portal = self.portals.get_mut(name)?;
+        Some((portal.stored.as_mut()?, &portal.result_formats))
+    }
+
+    /// Whether the session holds a portal the cache kept.
+    pub(super) fn portal_stored_any(&self) -> bool {
+        self.portals.values().any(|portal| portal.stored.is_some())
     }
 
     /// The portal called `name` and the statement it binds.
@@ -522,10 +546,20 @@ impl Session {
         }
     }
 
+    /// The cache ran the portal called `name` with a row limit inside a
+    /// block, and kept `stored` to answer its later frames.
+    pub(super) fn portal_store(&mut self, name: &str, stored: StoredPortal) {
+        if let Some(portal) = self.portals.get_mut(name) {
+            portal.local_only = true;
+            portal.stored = Some(stored);
+        }
+    }
+
     /// The portal called `name` was brought onto origin.
     pub(super) fn portal_sent(&mut self, name: &str) {
         if let Some(portal) = self.portals.get_mut(name) {
             portal.local_only = false;
+            portal.stored = None;
         }
     }
 
@@ -650,6 +684,7 @@ mod tests {
             statement,
             bind_frame: Bytes::new(),
             local_only: false,
+            stored: None,
             parameter_values: Vec::new(),
             parameter_formats: Vec::new(),
             result_formats: ResultFormats::Implicit,

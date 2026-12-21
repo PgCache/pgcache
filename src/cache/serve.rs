@@ -11,6 +11,7 @@ use super::{
     CacheError, CacheResult,
     memo::{MEMO_CAPTURE_MIN_HITS, MemoCapture, MemoKey},
     mv::{MvServe, mv_serve_sql_into},
+    query::RowLimit,
     query_cache::{QueryType, ServeRequest},
     types::CacheStateView,
     write_queue::WriteQueue,
@@ -21,6 +22,9 @@ use crate::pg::protocol::backend::TransactionStatus;
 use crate::pg::protocol::encode::{BIND_COMPLETE_MSG, PARSE_COMPLETE_MSG};
 
 mod coalesce;
+mod kept;
+mod page;
+mod pipeline_frames;
 mod relay;
 mod response_state;
 mod sqlstate;
@@ -28,6 +32,8 @@ mod sqlstate;
 use super::runtime::serve_pool::ConnectionGuard;
 pub(super) use coalesce::CoalescedOutcome;
 use coalesce::{BroadcastState, broadcast_setup, push_and_broadcast};
+pub(super) use kept::{KeptOutcome, handle_kept_query};
+pub(super) use page::handle_page_request;
 use relay::{ExecuteLimit, Relay, ServeClient, ServeDiagnostics};
 use response_state::ServeResponseState;
 
@@ -178,12 +184,13 @@ fn row_count_bind_text(value: Option<u64>, buffer: &mut itoa::Buffer) -> Option<
 async fn serve_query_send(
     conn: &mut CacheConnection,
     msg: &ServeRequest,
+    limit: RowLimit,
     include_describe: bool,
 ) -> CacheResult<PrepareOutcome> {
     if let MvServe::Mv(plan) = &msg.mv {
         // Render into the connection's recycled SQL buffer rather than a fresh
         // String.
-        mv_serve_sql_into(&mut conn.sql_buf, plan, msg.limit);
+        mv_serve_sql_into(&mut conn.sql_buf, plan, limit);
         return conn
             .extended_query_unnamed_send(
                 &msg.output_settings,
@@ -212,8 +219,8 @@ async fn serve_query_send(
 
     let mut limit_itoa = itoa::Buffer::new();
     let mut offset_itoa = itoa::Buffer::new();
-    let limit_text = row_count_bind_text(msg.limit.count, &mut limit_itoa);
-    let offset = (msg.limit.offset > 0).then_some(msg.limit.offset);
+    let limit_text = row_count_bind_text(limit.count, &mut limit_itoa);
+    let offset = (limit.offset > 0).then_some(limit.offset);
     let offset_text = row_count_bind_text(offset, &mut offset_itoa);
     conn.pipelined_named_query_send(NamedQuerySend {
         shape_key: shape.key,
@@ -228,19 +235,27 @@ async fn serve_query_send(
     .await
 }
 
-/// Queue the replies a serve owes before its first row, in the order origin
-/// sends them: ParseComplete, BindComplete, and a statement Describe's stored
-/// reply on the side of BindComplete its Describe was sent on.
+/// Queue the replies a serve owes before its first row (see
+/// [`leading_replies`]).
 fn leading_replies_push(
     msg: &ServeRequest,
     write_queue: &mut WriteQueue,
     broadcast: &Option<BroadcastState>,
 ) {
+    for reply in leading_replies(msg).into_iter().flatten() {
+        push_and_broadcast(write_queue, broadcast, reply);
+    }
+}
+
+/// The replies a serve owes before its first row, in the order origin
+/// sends them: ParseComplete, BindComplete, and a statement Describe's stored
+/// reply on the side of BindComplete its Describe was sent on.
+fn leading_replies(msg: &ServeRequest) -> [Option<Bytes>; 4] {
     let parse_complete = msg
         .has_parse
         .then(|| Bytes::from_static(PARSE_COMPLETE_MSG));
     let bind_complete = msg.has_bind.then(|| Bytes::from_static(BIND_COMPLETE_MSG));
-    let replies = match &msg.describe {
+    match &msg.describe {
         DescribeReply::Statement {
             description,
             before_bind,
@@ -254,9 +269,6 @@ fn leading_replies_push(
             }
         }
         DescribeReply::None | DescribeReply::Portal => [parse_complete, bind_complete, None, None],
-    };
-    for reply in replies.into_iter().flatten() {
-        push_and_broadcast(write_queue, broadcast, reply);
     }
 }
 
@@ -300,7 +312,7 @@ pub(super) async fn handle_cached_query(
 
     // Issue the query on the cache-DB connection; `prepare` records what was sent
     // so the response state machine knows which completions to expect.
-    let prepare = serve_query_send(&mut conn, msg, include_describe)
+    let prepare = serve_query_send(&mut conn, msg, msg.limit, include_describe)
         .await
         .inspect_err(|_| {
             guard.poisoned = true;

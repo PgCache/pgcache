@@ -6,14 +6,17 @@ use tokio::sync::mpsc::{
     Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
 };
 use tokio_postgres::error::SqlState;
+use tokio_util::bytes::BytesMut;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use super::pool_controller::{PoolController, PoolControllerConfig, StepKind, TickSample};
 use crate::cache::explain::handle_explain_request;
 use crate::cache::messages::{CacheOutcome, CacheReply, slices_concat};
-use crate::cache::query_cache::{ServeJob, ServeRequest};
-use crate::cache::serve::{CoalescedOutcome, handle_cached_query};
+use crate::cache::query_cache::{PageJob, ServeJob, ServeRequest};
+use crate::cache::serve::{
+    CoalescedOutcome, KeptOutcome, handle_cached_query, handle_kept_query, handle_page_request,
+};
 use crate::cache::serve_pool_state::ServePool;
 use crate::cache::types::CacheStateView;
 use crate::cache::{CacheError, CacheResult, ReportExt};
@@ -92,6 +95,11 @@ async fn handle_serve_request(
 
     msg.timing.worker_start_at = Some(Instant::now());
 
+    if msg.portal_keep {
+        kept_request_handle(conn, return_tx, replenish_tx, msg, &state_view).await;
+        return;
+    }
+
     let reply = match handle_cached_query(conn, return_tx, replenish_tx, &mut msg, &state_view)
         .await
     {
@@ -150,10 +158,7 @@ async fn handle_serve_request(
                 error!("handle_cached_query failed: {}", error_chain_format(ctx));
             }
             // Coalesced clients already received Error replies inside the serve path
-            let error_buf = msg
-                .forward_bytes
-                .take()
-                .map_or_else(|| msg.data.split_off(0), |slices| slices_concat(&slices));
+            let error_buf = request_forward_bytes(&mut msg);
             CacheReply {
                 socket: msg.client_socket,
                 outcome: CacheOutcome::Error(error_buf),
@@ -166,6 +171,89 @@ async fn handle_serve_request(
     }
 
     debug!("cache serve task done");
+}
+
+/// Serve a row-limited Execute inside a block, keeping what its portal's
+/// later Executes read (ADR-076), and reply.
+async fn kept_request_handle(
+    conn: CacheConnection,
+    return_tx: Sender<CacheConnection>,
+    replenish_tx: UnboundedSender<()>,
+    mut msg: ServeRequest,
+    state_view: &CacheStateView,
+) {
+    let served = handle_kept_query(conn, return_tx, replenish_tx, &mut msg, state_view).await;
+    let outcome = match served {
+        Ok(KeptOutcome::Served(stored)) => {
+            let latency_us = msg
+                .timing
+                .worker_start_at
+                .map(|s| duration_to_us_u64(s.elapsed()))
+                .unwrap_or(0);
+            serve_metrics_record(state_view, msg.fingerprint, latency_us, 0);
+            CacheOutcome::Kept(stored, Some(msg.timing))
+        }
+        Ok(KeptOutcome::Forward) => {
+            CacheOutcome::Forward(request_forward_bytes(&mut msg), msg.timing)
+        }
+        Err(e) if matches!(e.current_context(), CacheError::ServeAbandonedInBlock) => {
+            CacheOutcome::Abandon
+        }
+        Err(e) => {
+            debug!(
+                "row-limited serve in a block fell through to origin: {}",
+                error_chain_format(e.current_context())
+            );
+            CacheOutcome::Error(request_forward_bytes(&mut msg))
+        }
+    };
+    if msg
+        .reply_tx
+        .send(CacheReply {
+            socket: msg.client_socket,
+            outcome,
+        })
+        .is_err()
+    {
+        error!("failed to send reply: no receiver");
+    }
+}
+
+/// What a request sends to origin when the cache does not answer it.
+fn request_forward_bytes(msg: &mut ServeRequest) -> BytesMut {
+    msg.forward_bytes
+        .take()
+        .map_or_else(|| msg.data.split_off(0), |slices| slices_concat(&slices))
+}
+
+/// Answer frames on stored portals from their snapshots, and reply. A
+/// failure has sent the client an error; the connection closes.
+async fn page_job_handle(
+    conn: CacheConnection,
+    return_tx: Sender<CacheConnection>,
+    replenish_tx: UnboundedSender<()>,
+    mut job: PageJob,
+) {
+    let outcome = match handle_page_request(conn, return_tx, replenish_tx, &mut job).await {
+        Ok(()) => CacheOutcome::Complete(Some(job.timing)),
+        Err(e) => {
+            warn!(
+                "stored portal page read failed; closing the connection: {}",
+                error_chain_format(e.current_context())
+            );
+            CacheOutcome::Abandon
+        }
+    };
+    if job
+        .reply_tx
+        .send(CacheReply {
+            socket: job.client_socket,
+            outcome,
+        })
+        .is_err()
+    {
+        error!("failed to send reply: no receiver");
+    }
 }
 
 /// Creates the pool channel with capacity for the elastic maximum and fills
@@ -437,6 +525,9 @@ impl ServeContext {
                 }
                 ServeJob::Explain(job) => {
                     handle_explain_request(conn, return_tx, replenish_tx, job, &state_view).await;
+                }
+                ServeJob::Page(job) => {
+                    page_job_handle(conn, return_tx, replenish_tx, job).await;
                 }
             }
             // Service-time signal for the pool controller (both job kinds).

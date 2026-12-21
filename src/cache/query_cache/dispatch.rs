@@ -33,6 +33,7 @@ use crate::cache::types::{
 };
 use crate::cache::{CacheError, CacheResult, fast_path};
 use crate::pg::Lsn;
+use crate::pg::protocol::backend::TransactionStatus;
 use crate::proxy::ClientSocket;
 use crate::query::keying_settings::KeyingSettings;
 use crate::query::resolve::PrivilegeNeeds;
@@ -96,6 +97,16 @@ impl QueryRequest {
             Some(max_rows) => self.limit.count_capped(u64::from(max_rows.get())),
             None => self.limit,
         }
+    }
+
+    /// Whether the serve keeps what the portal's later Executes read: a
+    /// row-limited Execute inside a block, whose portal outlives the Sync
+    /// (ADR-076).
+    pub(super) fn portal_keep(&self) -> bool {
+        self.pipeline
+            .as_ref()
+            .is_some_and(|p| p.execute_max_rows.is_some())
+            && self.transaction_status == TransactionStatus::InTransaction
     }
 
     /// Forward this request to origin.
@@ -638,6 +649,14 @@ impl CacheDispatch {
         mut msg: QueryRequest,
     ) -> Result<(), QueryRequest> {
         let fingerprint = target.fingerprint;
+        // A kept serve answers one portal; origin answers this one meanwhile.
+        if msg.portal_keep() {
+            self.metrics_miss_record(fingerprint);
+            if let Err(e) = msg.forward() {
+                debug!("forwarding a row-limited read in a block failed: {e}");
+            }
+            return Ok(());
+        }
         trace!("cache loading, coalesce {fingerprint}");
         fault_coalesce_enqueue_delay().await;
         let key = CoalesceKey::from_request(&msg);

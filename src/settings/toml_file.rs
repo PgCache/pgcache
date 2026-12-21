@@ -189,6 +189,10 @@ fn config_file_render(args: &CliArgs) -> ConfigResult<String> {
             "role_poll_interval",
             args.role_poll_interval.map(int_item).transpose()?,
         ),
+        (
+            "portal_snapshot_max_rows",
+            args.portal_snapshot_max_rows.map(int_item).transpose()?,
+        ),
         ("tls_cert", args.tls_cert.as_deref().map(path_item)),
         ("tls_key", args.tls_key.as_deref().map(path_item)),
         ("log_level", dynamic.log_level.as_deref().map(string_item)),

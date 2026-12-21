@@ -523,6 +523,7 @@ mod tests {
             population_workers_min: 2,
             population_workers_max: 16,
             role_poll_interval: std::time::Duration::ZERO,
+            portal_snapshot_max_rows: 1_000_000,
             tls_cert: None,
             tls_key: None,
             metrics: None,

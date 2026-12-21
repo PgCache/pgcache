@@ -391,6 +391,7 @@ impl ConnectionState {
                 statement,
                 bind_frame,
                 local_only: false,
+                stored: None,
                 parameter_values: parsed.parameter_values,
                 parameter_formats: parsed.parameter_formats,
                 result_formats: parsed.result_formats,

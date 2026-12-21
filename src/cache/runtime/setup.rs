@@ -20,6 +20,7 @@ use super::reset::cache_database_reset;
 use super::serve_pool::{serve_loop, serve_pool_bounds, serve_pool_controller};
 use crate::cache::cdc::CdcProcessorHandles;
 use crate::cache::messages::WriterNotify;
+use crate::cache::portal_snapshot::{PortalSnapshots, portal_snapshot_reaper};
 use crate::cache::query_cache::CacheDispatch;
 use crate::cache::reference_settings::{self, ReferenceSettings};
 use crate::cache::types::{CacheStateView, StreamRelations};
@@ -134,7 +135,11 @@ pub(super) fn cache_setup<'scope, 'env: 'scope, 'settings: 'scope>(
     );
     reference_settings::install(reference);
 
-    let state_view = Arc::new(CacheStateView::new(settings.dynamic.clone())?);
+    let (release_tx, release_rx) = unbounded_channel();
+    let state_view = Arc::new(CacheStateView::new(
+        settings.dynamic.clone(),
+        PortalSnapshots::new(settings.portal_snapshot_max_rows, release_tx),
+    )?);
     let stream_relations: StreamRelations =
         Arc::new(ArcSwap::from_pointee(std::collections::HashSet::new()));
 
@@ -272,6 +277,11 @@ pub(super) fn cache_setup<'scope, 'env: 'scope, 'settings: 'scope>(
         cache_cancel.clone(),
     ));
     handle.spawn(cpu_monitor(Arc::clone(&state_view), cache_cancel.clone()));
+    handle.spawn(portal_snapshot_reaper(
+        settings.cache.clone(),
+        release_rx,
+        cache_cancel.clone(),
+    ));
     handle.spawn(serve_pool_controller(
         Arc::clone(&state_view),
         settings.num_workers,

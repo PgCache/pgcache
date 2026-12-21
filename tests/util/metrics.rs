@@ -90,6 +90,14 @@ pub(crate) struct MetricsSnapshot {
     /// query reads (PGC-404).
     pub cache_mv_dirty_skipped: u64,
     pub cache_memo_hits: u64,
+    /// Portals whose results the cache stored in a snapshot (ADR-076).
+    pub cache_portal_snapshot_stored: u64,
+    /// Page requests read from portal snapshots.
+    pub cache_portal_snapshot_pages: u64,
+    /// Kept portals forwarded for holding more rows than the cap.
+    pub cache_portal_snapshot_forward_over_cap: u64,
+    /// Gauge: portal snapshot tables created.
+    pub cache_portal_snapshot_tables: u64,
     pub cache_memo_captures: u64,
     pub cache_serve_settings_applied: u64,
     pub cache_reference_only_forwards: u64,
@@ -252,6 +260,10 @@ const SAMPLES: &[Sample] = samples! {
     "pgcache_cache_mv_dirty_truncates" => cache_mv_dirty_truncates,
     "pgcache_cache_mv_dirty_skipped" => cache_mv_dirty_skipped,
     "pgcache_cache_memo_hits" => cache_memo_hits,
+    "pgcache_cache_portal_snapshot_stored" => cache_portal_snapshot_stored,
+    "pgcache_cache_portal_snapshot_pages" => cache_portal_snapshot_pages,
+    "pgcache_cache_portal_snapshot_forwards{reason=\"over_cap\"}" => cache_portal_snapshot_forward_over_cap,
+    "pgcache_cache_portal_snapshot_tables" => cache_portal_snapshot_tables,
     "pgcache_cache_memo_captures" => cache_memo_captures,
     "pgcache_cache_serve_settings_applied" => cache_serve_settings_applied,
     "pgcache_cache_reference_only_forward_total" => cache_reference_only_forwards,
@@ -329,6 +341,7 @@ const GAUGES: &[&str] = &[
     "pgcache_cache_coalesce_waiting",
     "pgcache_cache_memo_slots",
     "pgcache_cache_queries_pending",
+    "pgcache_cache_portal_snapshot_tables",
 ];
 
 /// Calculate metrics delta between two snapshots.

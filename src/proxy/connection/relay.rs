@@ -22,7 +22,7 @@ use tokio_util::{
 use tracing::{debug, error, instrument, trace, warn};
 
 use super::block_snapshot::BlockSnapshot;
-use super::cache_batch::{CacheSlot, ExtendedServing, ServingSlot};
+use super::cache_batch::{CacheSlot, Dispatched, ExtendedServing, ServingSlot};
 use super::extended_buffer::session_reply_effect;
 use super::request_transaction::RequestLanding;
 use super::session::Session;
@@ -34,6 +34,7 @@ use super::{
 };
 use crate::cache::query::SubstitutedQuery;
 use crate::catalog::SharedFunctionCatalog;
+use crate::pg::protocol::encode::SERVE_ERROR_MSG;
 #[cfg(feature = "fault-injection")]
 use crate::pg::protocol::encode::notice_response_encode;
 use crate::proxy::CacheabilityStore;
@@ -50,8 +51,8 @@ use crate::query::write::{SessionEffect, StatementEffects};
 use crate::result::ReportExt;
 use crate::{
     cache::{
-        CacheDispatchHandle, CacheMessage, CacheOutcome, CacheReply, Delivery, ProxyMessage,
-        ReplySlot,
+        CacheDispatchHandle, CacheMessage, CacheOutcome, CacheReply, Delivery, PageJob,
+        ProxyMessage, ReplySlot, StoredPortal,
         messages::{PipelineContext, slices_concat},
     },
     pg::protocol::{
@@ -68,7 +69,7 @@ use crate::{
     proxy::exchange::ExchangeQueue,
     settings::SslMode,
     telemetry::pg_version_set,
-    timing::QueryTiming,
+    timing::{QueryId, QueryTiming},
     tls::{self},
 };
 
@@ -222,7 +223,49 @@ async fn handle_connection(
                     continue;
                 };
 
-                let (msg, pipeline, serving) = slot.dispatch();
+                let (msg, pipeline, serving) = match slot.dispatch() {
+                    Dispatched::Read(msg, pipeline, serving) => (msg, pipeline, serving),
+                    Dispatched::Page(parts) => {
+                        let Some(dispatch) = dispatch_handle.current() else {
+                            // The stored rows went with the cache database.
+                            debug!("cache unavailable with stored portal pages to read; closing");
+                            let _ = socket.write_all(SERVE_ERROR_MSG).await;
+                            break;
+                        };
+                        let job = PageJob {
+                            parts,
+                            output_settings: state
+                                .session_settings
+                                .output_settings(state.in_transaction()),
+                            client_socket: socket,
+                            reply_tx: reply_slot.sender(),
+                            timing: QueryTiming::new(QueryId::new(0), Instant::now()),
+                        };
+                        dispatch.page_dispatch(job).await;
+                        match state
+                            .cache_serve_wait(
+                                &mut origin_framed_read,
+                                &mut origin_write,
+                                &reply_slot,
+                                ServingSlot::Page,
+                            )
+                            .await
+                        {
+                            Ok(returned) => {
+                                socket = returned;
+                                if state.close_requested {
+                                    debug!("closing connection after a failed stored portal page");
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                debug!("cache serve error [{}]", err);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                };
 
                 // The cache query is in hand and its slot is serving. Resolve
                 // search_path; if unknown, forward to origin instead of caching —
@@ -972,53 +1015,24 @@ impl ConnectionState {
     /// If the cache indicates error or needs forwarding, send the query to
     /// origin instead.
     pub(super) fn handle_cache_outcome(&mut self, outcome: CacheOutcome, serving: ServingSlot) {
+        if matches!(serving, ServingSlot::Page) {
+            self.page_outcome_handle(outcome);
+            return;
+        }
         trace!(
             "net: cache→proxy reply={}",
             match &outcome {
                 CacheOutcome::Complete(_) => "Complete",
+                CacheOutcome::Kept(..) => "Kept",
                 CacheOutcome::Forward(_, _) => "Forward",
                 CacheOutcome::Error(_) => "Error",
                 CacheOutcome::Abandon => "Abandon",
             }
         );
         match outcome {
-            CacheOutcome::Complete(timing) => {
-                let m = crate::metrics::handles();
-                m.query.cache_hit.increment(1);
-                if self.in_transaction() {
-                    m.txn.served.increment(1);
-                }
-                self.telemetry.cache_complete(timing);
-
-                // Cache hit: the worker wrote the full response directly to the
-                // client socket. Pop the serving cache slot so the next slot can
-                // flush. Origin saw nothing; lazy-Parse-on-forward catches up the
-                // next time we actually have to forward.
-                self.egress.cache_done();
-                match serving {
-                    ServingSlot::Simple => self.session.simple_query(false),
-                    ServingSlot::Extended(ExtendedServing {
-                        parse_statement,
-                        portal,
-                        ..
-                    }) => {
-                        // The worker answered the slot's Parse: the statement
-                        // exists, and origin has not seen it.
-                        if let Some(statement) = parse_statement {
-                            self.session.parse_accepted_locally(statement);
-                        }
-                        if let Some(portal) = portal {
-                            self.session.portal_served_locally(&portal);
-                        }
-                    }
-                }
-
-                // Advance to the next batched execute, or finish.
-                self.cache_batch_advance();
-                // The batch's Sync, outside a block, drops every portal.
-                if matches!(self.proxy_mode, ProxyMode::Read) && !self.in_transaction() {
-                    self.session.portals_clear();
-                }
+            CacheOutcome::Complete(timing) => self.cache_hit_settle(timing, serving, None),
+            CacheOutcome::Kept(stored, timing) => {
+                self.cache_hit_settle(timing, serving, Some(stored));
             }
             CacheOutcome::Error(buf) => {
                 crate::metrics::handles().query.cache_error.increment(1);
@@ -1044,6 +1058,73 @@ impl ConnectionState {
                 self.cache_reply_forward(buf, Some(timing), serving);
             }
         }
+    }
+
+    /// Settle a cache hit: the worker wrote the full response directly to
+    /// the client socket. Origin saw nothing; lazy-Parse-on-forward catches
+    /// up the next time the proxy forwards. `stored` is what the worker kept
+    /// of a portal it ran with a row limit inside a block.
+    fn cache_hit_settle(
+        &mut self,
+        timing: Option<QueryTiming>,
+        serving: ServingSlot,
+        stored: Option<StoredPortal>,
+    ) {
+        let m = crate::metrics::handles();
+        m.query.cache_hit.increment(1);
+        if self.in_transaction() {
+            m.txn.served.increment(1);
+        }
+        self.telemetry.cache_complete(timing);
+
+        // Pop the serving cache slot so the next slot can flush.
+        self.egress.cache_done();
+        match serving {
+            ServingSlot::Simple => self.session.simple_query(false),
+            ServingSlot::Page => {}
+            ServingSlot::Extended(ExtendedServing {
+                parse_statement,
+                portal,
+                ..
+            }) => {
+                // The worker answered the slot's Parse: the statement
+                // exists, and origin has not seen it.
+                if let Some(statement) = parse_statement {
+                    self.session.parse_accepted_locally(statement);
+                }
+                match (portal, stored) {
+                    (Some(portal), Some(stored)) => self.session.portal_store(&portal, stored),
+                    (Some(portal), None) => self.session.portal_served_locally(&portal),
+                    (None, _) => {}
+                }
+            }
+        }
+
+        // Advance to the next batched execute, or finish.
+        self.cache_batch_advance();
+        // The batch's Sync, outside a block, drops every portal.
+        if matches!(self.proxy_mode, ProxyMode::Read) && !self.in_transaction() {
+            self.session.portals_clear();
+        }
+    }
+
+    /// Settle the pages of stored portals. They have no fallback: a failure
+    /// has sent the client an error, and the connection closes.
+    fn page_outcome_handle(&mut self, outcome: CacheOutcome) {
+        self.egress.cache_done();
+        if let CacheOutcome::Complete(_) = outcome {
+            crate::metrics::handles().query.cache_hit.increment(1);
+            self.proxy_mode = if self.egress.cache_pending() {
+                ProxyMode::OriginDrain
+            } else if self.extended.held.is_some() {
+                ProxyMode::OriginSettle
+            } else {
+                ProxyMode::Read
+            };
+            return;
+        }
+        crate::metrics::handles().query.cache_error.increment(1);
+        self.close_requested = true;
     }
 
     /// Convert the serving `Cache` slot to an `Origin` slot in place and
@@ -1075,6 +1156,8 @@ impl ConnectionState {
                 let frames = self.batch_forward(serving, current_bytes.freeze());
                 self.origin_frames_write(frames, Some(slot));
             }
+            // Origin never held a stored portal: nothing can answer for it.
+            ServingSlot::Page => self.close_requested = true,
         }
     }
 

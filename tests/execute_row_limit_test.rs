@@ -4,8 +4,9 @@
 //! answer the first rows: it sends at most the limit, then PortalSuspended
 //! when it sent that many (as origin does, whether or not rows remain) or
 //! CommandComplete when it sent fewer. Inside a block the
-//! portal outlives the Sync and the rest could be asked for later, so origin
-//! answers. Each case is replayed against origin and through the proxy, and
+//! portal outlives the Sync and the rest could be asked for later, so the
+//! cache keeps the result and answers the later Executes from it (ADR-076).
+//! Each case is replayed against origin and through the proxy, and
 //! the two must answer alike.
 //!
 //! A response is written as its message tags, the SQLSTATE of its error and
@@ -208,10 +209,10 @@ async fn test_row_limit_is_answered_alike_from_the_memo() -> Result<(), Error> {
     Ok(())
 }
 
-/// Inside a block the portal outlives the Sync, so origin answers the
-/// row-limited Execute and the rows that follow.
+/// Inside a block the portal outlives the Sync: the cache keeps the result
+/// and answers the row-limited Execute and the rows that follow.
 #[tokio::test]
-async fn test_row_limit_inside_a_block_goes_to_origin() -> Result<(), Error> {
+async fn test_row_limit_inside_a_block_is_served_from_a_stored_portal() -> Result<(), Error> {
     let mut ctx = context().await?;
     let cases = [
         Case {
@@ -223,7 +224,7 @@ async fn test_row_limit_inside_a_block_goes_to_origin() -> Result<(), Error> {
                 vec![query("commit")?],
             ],
             expected: &["CZ", "12DsZ[1]", "DDDCZ[2,3,4]", "CZ"],
-            hits: 0,
+            hits: 2,
         },
         Case {
             label: "row limit in the same write as the begin that opens the block",
@@ -233,7 +234,7 @@ async fn test_row_limit_inside_a_block_goes_to_origin() -> Result<(), Error> {
                 vec![query("commit")?],
             ],
             expected: &["CZ", "12DsZ[1]", "DDDCZ[2,3,4]", "CZ"],
-            hits: 0,
+            hits: 2,
         },
     ];
     cases_assert(&mut ctx, &cases).await

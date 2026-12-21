@@ -282,6 +282,13 @@ impl<C> EgressQueue<C> {
         }
     }
 
+    /// Whether a cache slot waits anywhere in the queue.
+    pub(super) fn cache_pending(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot, EgressSlot::Cache { .. }))
+    }
+
     /// Pop the head `Cache` slot after its `CacheReply` was received.
     pub(super) fn cache_done(&mut self) {
         debug_assert!(

@@ -8,16 +8,21 @@
 //!    earlier Parse or Close, the client's or a Parse the proxy sent for a
 //!    statement origin lacked, or the unit uses a portal only the proxy
 //!    holds while origin owes a reply: the unit waits for it;
-//! 3. origin holds part of the group: the unit goes to origin;
-//! 4. the proxy can answer every frame itself (Close of a statement origin
+//! 3. the unit uses a portal whose result the cache stored, outside a failed
+//!    block: the Executes, Describes and Closes of stored portals at its
+//!    head are answered from the cache, and frames ahead of one go to origin
+//!    ending in a Flush of the proxy's own, the rest waiting for their
+//!    replies (ADR-076);
+//! 4. origin holds part of the group: the unit goes to origin;
+//! 5. the proxy can answer every frame itself (Close of a statement origin
 //!    does not hold, Parse and Describe from a stored description);
-//! 5. every Execute is a cacheable read in clean shape, at a Sync, and one
-//!    with a row limit is outside a transaction block: one cache slot each,
-//!    a miss sending it and the rest to origin;
-//! 6. only statements are parsed, described or closed, at a Flush: the unit
+//! 6. every Execute is a cacheable read in clean shape, at a Sync: one cache
+//!    slot each, a miss sending it and the rest to origin; one with a row
+//!    limit inside a block keeps what its portal's later frames read;
+//! 7. only statements are parsed, described or closed, at a Flush: the unit
 //!    goes to origin ending in a Sync of the proxy's own, so origin is at
 //!    rest for what the client sends next;
-//! 7. anything else goes to origin, behind the statements it needs there.
+//! 8. anything else goes to origin, behind the statements it needs there.
 
 use tokio_util::bytes::Bytes;
 use tracing::trace;
@@ -25,6 +30,7 @@ use tracing::trace;
 use super::ConnectionState;
 use super::extended_buffer::{ExecuteEntry, ExtendedBuffer, OriginFrames};
 use super::session::StatementState;
+use super::stored_portal::StoredPlan;
 use super::unit::UnitEnd;
 use crate::pg::protocol::frontend::PgFrontendMessage;
 use crate::proxy::{ProxyMode, ProxyStatus};
@@ -62,6 +68,9 @@ impl ConnectionState {
             self.proxy_mode = ProxyMode::OriginSettle;
             return;
         }
+        let StoredPlan::Plan(end) = self.unit_stored_plan(end) else {
+            return;
+        };
         self.unit_walk();
         match end {
             UnitEnd::Sync(sync) => self.unit_sync(sync),
@@ -120,7 +129,7 @@ impl ConnectionState {
 
     /// A ReadyForQuery of the proxy's own, which ends a group as origin's
     /// does.
-    fn local_ready_push(&mut self) {
+    pub(super) fn local_ready_push(&mut self) {
         self.egress.synth_push(Bytes::from_static(
             self.transaction_status.ready_for_query_message(),
         ));
@@ -162,7 +171,7 @@ impl ConnectionState {
     }
 
     /// Plan a unit that ends in a Flush.
-    fn unit_flush(&mut self, flush: Bytes) {
+    pub(super) fn unit_flush(&mut self, flush: Bytes) {
         self.deferred_close_completes_flush();
         let Some(buffer) = self.extended.buffer_take() else {
             self.origin_write_buf.push_back(flush);
@@ -210,14 +219,6 @@ impl ConnectionState {
         let Some(candidate) = &entry.candidate else {
             return false;
         };
-        // A row limit can leave the portal open with rows to come, which only
-        // origin could give. Outside a block the Sync ends the portal, and the
-        // unit uses no portal it does not bind in the same segment. A reply
-        // in flight (a pipelined BEGIN) may yet open a block.
-        if candidate.execute_max_rows.is_some() && (self.in_transaction() || !self.status_current())
-        {
-            return false;
-        }
         let settled = self
             .session
             .statement(candidate.statement)

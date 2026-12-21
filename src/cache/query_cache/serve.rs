@@ -92,7 +92,7 @@ impl CacheDispatch {
     /// statement (the serve pool replays that reply), a memo miss, or a stale
     /// snapshot (dropped by `get`).
     fn memo_serve_plan(&self, fingerprint: Fingerprint, msg: &QueryRequest) -> Option<MemoServe> {
-        if !self.state_view.memo.enabled() {
+        if !self.state_view.memo.enabled() || msg.portal_keep() {
             return None;
         }
         let (has_parse, has_bind, wants_row_description, emit_rfq, execute_max_rows) =
@@ -258,7 +258,12 @@ impl CacheDispatch {
         // `lookup_complete_at` is stamped earlier in `query_dispatch` (and
         // copied through coalesce drains), so it's already set on
         // `msg.timing` at this point.
-        let limit = msg.serve_limit();
+        let portal_keep = msg.portal_keep();
+        let limit = if portal_keep {
+            msg.limit
+        } else {
+            msg.serve_limit()
+        };
         let (emit_rfq, has_parse, has_bind, describe, forward_bytes, execute_max_rows) =
             match msg.pipeline {
                 Some(pipeline) => (
@@ -287,6 +292,7 @@ impl CacheDispatch {
             timing: msg.timing,
             limit,
             execute_max_rows,
+            portal_keep,
             emit_rfq,
             transaction_status: msg.transaction_status,
             has_parse,

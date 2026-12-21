@@ -109,6 +109,9 @@ pub(super) struct AwaitedReplies {
 /// A Sync.
 pub(super) const SYNC_MESSAGE: [u8; 5] = [b'S', 0, 0, 0, 4];
 
+/// A Flush.
+pub(super) const FLUSH_MESSAGE: [u8; 5] = [b'H', 0, 0, 0, 4];
+
 /// Extended-protocol frames bound for origin as one write, with the reply
 /// origin owes each.
 pub(super) struct OriginFrames {
@@ -274,6 +277,9 @@ impl Segment {
 pub(super) struct PortalBring {
     pub(super) parse: Bytes,
     pub(super) bind: Bytes,
+    /// The rows the client has read, which origin's run of the portal
+    /// skips; 0 runs it to its end.
+    pub(super) execute_max_rows: i32,
 }
 
 /// A statement the frames use and do not parse themselves.

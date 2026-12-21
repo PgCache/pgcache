@@ -11,6 +11,7 @@ use super::explain::ExplainJob;
 use super::messages::{CacheReply, DescribeReply, MessageSlices, PipelineContext, QueryCommand};
 use super::mv::MvServe;
 use super::output_settings::OutputSettings;
+use super::portal_snapshot::PagePart;
 use super::query::{RequestQuery, RowLimit};
 use super::reg_bucket::RegRateBucket;
 use super::reply::ReplySender;
@@ -28,6 +29,7 @@ mod coalesce;
 mod dispatch;
 mod explain;
 mod handle;
+mod page;
 mod register;
 mod serve;
 
@@ -103,6 +105,10 @@ pub struct ServeRequest {
     /// The Execute's row limit: a reply that fills it ends in
     /// PortalSuspended instead of CommandComplete.
     pub execute_max_rows: Option<NonZeroU32>,
+    /// The row-limited Execute is inside a block, where its portal outlives
+    /// the Sync: the serve keeps what the portal's later Executes read
+    /// (ADR-076), and `limit` is the query's own.
+    pub portal_keep: bool,
     /// Whether the serve path should append ReadyForQuery after this execute's
     /// response (the trailing execute of a Sync-terminated dispatch).
     pub emit_rfq: bool,
@@ -144,6 +150,18 @@ impl ServeRequest {
 pub enum ServeJob {
     Query(ServeRequest),
     Explain(ExplainJob),
+    Page(PageJob),
+}
+
+/// Frames on stored portals answered from their snapshots (ADR-076).
+pub struct PageJob {
+    pub parts: Vec<PagePart>,
+    /// The client's rendering settings now: each page renders under the
+    /// settings current when it is fetched.
+    pub output_settings: Arc<OutputSettings>,
+    pub client_socket: ClientSocket,
+    pub reply_tx: ReplySender<CacheReply>,
+    pub timing: QueryTiming,
 }
 
 impl ServeJob {
@@ -152,6 +170,7 @@ impl ServeJob {
         match self {
             ServeJob::Query(request) => &mut request.timing,
             ServeJob::Explain(job) => &mut job.timing,
+            ServeJob::Page(job) => &mut job.timing,
         }
     }
 }

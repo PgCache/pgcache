@@ -16,38 +16,63 @@ use super::extended_buffer::{
 use super::session::StatementId;
 use crate::cache::CacheMessage;
 use crate::cache::messages::{PipelineContext, slices_concat};
+use crate::cache::portal_snapshot::PagePart;
 use crate::proxy::ProxyMode;
 
-/// A cacheable read queued until it reaches the head of the egress queue.
-pub(super) struct CacheSlot {
-    msg: CacheMessage,
-    /// The frames the worker answers and what the outcome settles, for one
-    /// Execute of an extended-protocol batch. `None` for a simple Query or
-    /// `pgcache_explain`, which is its own request.
-    extended: Option<(PipelineContext, ExtendedServing)>,
+/// A request for the cache queued until it reaches the head of the egress
+/// queue.
+// A read travels by value as it did before pages existed; boxing it would add
+// an allocation per cache request.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum CacheSlot {
+    /// A cacheable read.
+    Read {
+        msg: CacheMessage,
+        /// The frames the worker answers and what the outcome settles, for
+        /// one Execute of an extended-protocol batch. `None` for a simple
+        /// Query or `pgcache_explain`, which is its own request.
+        extended: Option<(PipelineContext, ExtendedServing)>,
+    },
+    /// Frames on stored portals, answered from their snapshots (ADR-076).
+    /// Origin never held those portals, so nothing gates or forwards it.
+    Page(Vec<PagePart>),
+}
+
+/// A slot that reached the head of the egress queue, taken apart.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Dispatched {
+    /// The message for the worker, the frames it answers, and what the
+    /// outcome settles.
+    Read(CacheMessage, Option<PipelineContext>, ServingSlot),
+    Page(Vec<PagePart>),
 }
 
 impl CacheSlot {
     pub(super) fn simple(msg: CacheMessage) -> Self {
-        Self {
+        Self::Read {
             msg,
             extended: None,
         }
     }
 
     fn extended(ctx: DispatchContext) -> Self {
-        Self {
+        Self::Read {
             msg: ctx.msg,
             extended: Some((ctx.pipeline, ctx.serving)),
         }
     }
 
-    /// Split a slot that reached the head into the message for the worker,
-    /// the frames the worker answers, and what the outcome settles.
-    pub(super) fn dispatch(self) -> (CacheMessage, Option<PipelineContext>, ServingSlot) {
-        match self.extended {
-            None => (self.msg, None, ServingSlot::Simple),
-            Some((pipeline, serving)) => (self.msg, Some(pipeline), ServingSlot::Extended(serving)),
+    pub(super) fn dispatch(self) -> Dispatched {
+        match self {
+            Self::Read {
+                msg,
+                extended: None,
+            } => Dispatched::Read(msg, None, ServingSlot::Simple),
+            Self::Read {
+                msg,
+                extended: Some((pipeline, serving)),
+            } => Dispatched::Read(msg, Some(pipeline), ServingSlot::Extended(serving)),
+            Self::Page(parts) => Dispatched::Page(parts),
         }
     }
 }
@@ -58,6 +83,8 @@ impl CacheSlot {
 pub(super) enum ServingSlot {
     Simple,
     Extended(ExtendedServing),
+    /// Pages of stored portals, which have no fallback.
+    Page,
 }
 
 /// What one Execute's Parse, Describe and Bind leave to settle: a hit

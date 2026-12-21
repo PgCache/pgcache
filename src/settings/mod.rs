@@ -362,6 +362,11 @@ struct SettingsToml {
     /// (PGC-548). 0 disables the poll. Defaults to 5.
     #[serde(default)]
     role_poll_interval: Option<u64>,
+    /// Most rows a row-limited Execute's result may store in the cache
+    /// database for the pages that follow (ADR-076); a larger result goes to
+    /// origin. 0 disables storing. Defaults to 1,000,000.
+    #[serde(default)]
+    portal_snapshot_max_rows: Option<u64>,
 }
 
 /// The origin-side subset of [`Settings`] that `--check` needs. Cache-side
@@ -436,4 +441,10 @@ pub struct Settings {
     /// role_poll_interval, or env PGCACHE_ROLE_POLL_INTERVAL; defaults to
     /// 5 seconds.
     pub role_poll_interval: Duration,
+    /// Most rows a row-limited Execute's result may store in the cache
+    /// database for the pages that follow (ADR-076); a larger result goes to
+    /// origin, and 0 disables storing. Set via CLI --portal_snapshot_max_rows,
+    /// TOML portal_snapshot_max_rows, or env PGCACHE_PORTAL_SNAPSHOT_MAX_ROWS;
+    /// defaults to 1,000,000.
+    pub portal_snapshot_max_rows: u64,
 }

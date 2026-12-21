@@ -32,10 +32,11 @@ Frames accumulate in the unit untouched until the Flush arrives. Then:
 
 1. Rule 1, failed group: no.
 2. Rule 2, a name waiting on origin: no exchange is outstanding, so nothing can be waiting.
-3. The unit is read against the session. The Parse proposes statement **A**, state `Received`. The name `""` still resolves to whatever it did before. The Describe is recorded against A.
-4. Rule 3, origin holds part of the group: no, origin is at rest.
-5. Rule 4, answer locally: the Parse is of a cacheable read and the Describe is of A, but the describe cache has nothing for this SQL. No.
-6. Rule 6, statements only at a Flush: yes. The frames go to origin followed by a Sync the proxy adds in place of the client's Flush.
+3. Rule 3, a portal whose result the cache stored: the session holds none.
+4. The unit is read against the session. The Parse proposes statement **A**, state `Received`. The name `""` still resolves to whatever it did before. The Describe is recorded against A.
+5. Rule 4, origin holds part of the group: no, origin is at rest.
+6. Rule 5, answer locally: the Parse is of a cacheable read and the Describe is of A, but the describe cache has nothing for this SQL. No.
+7. Rule 7, statements only at a Flush: yes. The frames go to origin followed by a Sync the proxy adds in place of the client's Flush.
 
 The write pushes one exchange:
 
@@ -50,14 +51,14 @@ A becomes `Proposed`. The connection stops reading the client until this exchang
 
 Origin replies `1 t T Z`. Each message is matched to the head exchange by position. `1` is relayed and applies its effect: A is `Present`, and `""` now resolves to A. `t T` are relayed, kept on A, and stored in the describe cache under the SQL and the declared parameter types. `Z` belongs to the proxy's Sync and is dropped. The exchange queue is empty and origin is at rest, with its group closed. The client's group is still open: it has not sent a Sync.
 
-Had the Flush been forwarded as it was, origin would be holding an open group, and rule 3 would send unit 2 after it. That was the defect: the Execute never reached the cache.
+Had the Flush been forwarded as it was, origin would be holding an open group, and rule 4 would send unit 2 after it. That was the defect: the Execute never reached the cache.
 
 ## Cold: unit 2, `Bind Execute Sync`
 
-1. Rules 1 and 2: no.
+1. Rules 1 to 3: no.
 2. Read against the session: the Bind creates portal `""` on A with its parameter values and keeps the Bind frame. The Execute is sealed as an entry with a cache candidate: A is a cacheable read, the entry binds the portal it runs, and there is no row limit.
-3. Rule 3: origin is at rest. Rule 4: there is an Execute, so no.
-4. Rule 5, cache batch at a Sync: every Execute is certain. A is `Present`, not `Proposed`, so the statement the candidate was built from is the one origin has. One cache slot is reserved in the egress queue.
+3. Rule 4: origin is at rest. Rule 5: there is an Execute, so no.
+4. Rule 6, cache batch at a Sync: every Execute is certain. A is `Present`, not `Proposed`, so the statement the candidate was built from is the one origin has. One cache slot is reserved in the egress queue.
 
 The cache has no entry: it registers the read and answers Forward. The unit goes to origin as `Bind Execute Sync`. A is `Present`, so no Parse is sent ahead. The exchange expects `BindComplete`, `ExecuteResult` and the ReadyForQuery, all for the client. Origin's `2 D C Z` is relayed. The idle `Z` clears the portal.
 
@@ -68,14 +69,14 @@ Origin saw: `P D S`, then `B E S`. The client saw exactly what origin sends for 
 The client sends the same two writes. The cache entry is now populated.
 
 1. Read against the session: the Parse proposes statement **B**, `Received`. `""` still resolves to A.
-2. Rule 4, answer locally: the describe cache has this SQL. The connection is outside a transaction block and no reply on its way can change the status. Yes.
+2. Rule 5, answer locally: the describe cache has this SQL. The connection is outside a transaction block and no reply on its way can change the status. Yes.
 
 The proxy queues `1 t T` as a synthesized slot, copies the stored description onto B, and records the Parse as accepted locally: B is `Absent`, and `""` resolves to B instead of A. Nothing is written to origin. Origin's unnamed slot still holds A, which the session records separately from what the client's name means.
 
 ## Warm: unit 2 again
 
 1. Read against the session: portal `""` on B, one entry with a candidate.
-2. Rule 5: B is `Absent`, which is settled; only `Proposed` is not. Cache batch.
+2. Rule 6: B is `Absent`, which is settled; only `Proposed` is not. Cache batch.
 
 The cache has the entry and serves it: BindComplete, the rows, CommandComplete and ReadyForQuery go to the client from the cache. The portal is marked as one only the proxy has run. The idle ReadyForQuery clears it.
 
@@ -85,6 +86,6 @@ Origin saw nothing for either unit.
 
 - **The entry is invalidated before unit 2.** The cache answers Forward. B is `Absent`, so the Parse frame kept on B is sent ahead of the Bind on the proxy's account, its ParseComplete swallowed, and B becomes `Present`.
 - **The client pipelines unit 2 behind unit 1 on the cold path.** Unit 2 names `""` while A's Parse is unanswered. Rule 2 holds the unit until origin answers, then plans it as above.
-- **The connection is inside a transaction block.** Rule 4 does not apply, since a statement parsed in a block resolves against the block's snapshot. Unit 1 goes to origin under rule 6 each time; unit 2 is still offered to the cache.
-- **The Execute carries a row limit.** Outside a block the Sync ends the portal, so rule 5 still applies: the cache reads at most that many rows and ends with PortalSuspended when it sends that many, as origin does. Inside a block, or while a reply on its way may open one, the entry is not certain and the unit is forwarded under rule 7.
-- **Unit 1 also carries the Bind** (`Parse Bind Describe Flush`, then `Execute Sync`). Rule 6 does not apply, because a Sync would destroy the portal. Both units go to origin. Only cursor and stream APIs send this, with a row limit.
+- **The connection is inside a transaction block.** Rule 5 does not apply, since a statement parsed in a block resolves against the block's snapshot. Unit 1 goes to origin under rule 7 each time; unit 2 is still offered to the cache.
+- **The Execute carries a row limit.** Rule 6 still applies. Outside a block the Sync ends the portal: the cache reads at most that many rows and ends with PortalSuspended when it sends that many, as origin does. Inside a block the portal outlives the Sync: the cache also stores the rest of the result, the session keeps the portal as one the cache stored, and its later Executes are answered from the stored rows under rule 3 (ADR-076).
+- **Unit 1 also carries the Bind** (`Parse Bind Describe Flush`, then `Execute Sync`). Rule 7 does not apply, because a Sync would destroy the portal. Both units go to origin. Only cursor and stream APIs send this, with a row limit.
