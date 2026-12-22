@@ -1,9 +1,8 @@
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::cache::messages::PipelineDescribe;
+use crate::cache::messages::{PipelineDescribe, PortalRun};
 use crate::cache::output_settings::OutputProfile;
 use crate::cache::query::RowLimit;
 use crate::cache::query_cache::{QueryRequest, QueryType};
@@ -68,7 +67,7 @@ pub(super) struct CoalesceKey {
     pipeline_describe: PipelineDescribe,
     result_formats: ResultFormats,
     limit: RowLimit,
-    execute_max_rows: Option<NonZeroU32>,
+    portal_run: PortalRun,
     /// Waiters rendered under different settings never share bytes (PGC-287).
     profile: OutputProfile,
 }
@@ -76,17 +75,22 @@ pub(super) struct CoalesceKey {
 impl CoalesceKey {
     /// Build a CoalesceKey from a QueryRequest's pipeline context.
     pub(super) fn from_request(msg: &QueryRequest) -> CoalesceKey {
-        let (emit_rfq, has_parse, has_bind, pipeline_describe, execute_max_rows) =
-            match &msg.pipeline {
-                Some(p) => (
-                    p.emit_rfq,
-                    p.has_parse,
-                    p.has_bind,
-                    p.describe.kind(),
-                    p.execute_max_rows,
-                ),
-                None => (false, false, false, PipelineDescribe::None, None),
-            };
+        let (emit_rfq, has_parse, has_bind, pipeline_describe, portal_run) = match &msg.pipeline {
+            Some(p) => (
+                p.emit_rfq,
+                p.has_parse,
+                p.has_bind,
+                p.describe.kind(),
+                p.portal_run,
+            ),
+            None => (
+                false,
+                false,
+                false,
+                PipelineDescribe::None,
+                PortalRun::Whole,
+            ),
+        };
         CoalesceKey {
             query_type: msg.query_type,
             emit_rfq,
@@ -96,7 +100,7 @@ impl CoalesceKey {
             pipeline_describe,
             result_formats: msg.result_formats.clone(),
             limit: msg.limit,
-            execute_max_rows,
+            portal_run,
             profile: msg.output_settings.profile(),
         }
     }

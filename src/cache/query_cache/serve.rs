@@ -11,7 +11,7 @@ use super::{CacheDispatch, CoalescedClient, QueryRequest, QueryType, ServeJob, S
 use crate::cache::Generation;
 use crate::cache::fast_path::{self, MvDecision};
 use crate::cache::memo::{MemoHit, MemoKey};
-use crate::cache::messages::{CacheOutcome, CacheReply, DescribeReply, slices_concat};
+use crate::cache::messages::{CacheOutcome, CacheReply, DescribeReply, PortalRun, slices_concat};
 use crate::cache::mv::MvServe;
 use crate::cache::types::{SharedQueryShape, SharedResolvedQuery};
 use crate::cache::write_queue::WriteQueue;
@@ -110,7 +110,7 @@ impl CacheDispatch {
                         pipeline.has_bind,
                         wants_rd,
                         pipeline.emit_rfq,
-                        pipeline.execute_max_rows,
+                        pipeline.portal_run.max_rows(),
                     )
                 }
             };
@@ -264,7 +264,7 @@ impl CacheDispatch {
         } else {
             msg.serve_limit()
         };
-        let (emit_rfq, has_parse, has_bind, describe, forward_bytes, execute_max_rows) =
+        let (emit_rfq, has_parse, has_bind, describe, forward_bytes, portal_run) =
             match msg.pipeline {
                 Some(pipeline) => (
                     pipeline.emit_rfq,
@@ -272,9 +272,16 @@ impl CacheDispatch {
                     pipeline.has_bind,
                     pipeline.describe,
                     Some(pipeline.buffered_bytes),
-                    pipeline.execute_max_rows,
+                    pipeline.portal_run,
                 ),
-                None => (false, false, false, DescribeReply::None, None, None),
+                None => (
+                    false,
+                    false,
+                    false,
+                    DescribeReply::None,
+                    None,
+                    PortalRun::Whole,
+                ),
             };
 
         if let Err(SendError(job)) = self.serve_tx.send(ServeJob::Query(ServeRequest {
@@ -291,7 +298,7 @@ impl CacheDispatch {
             reply_tx: msg.reply_tx,
             timing: msg.timing,
             limit,
-            execute_max_rows,
+            portal_run,
             portal_keep,
             emit_rfq,
             transaction_status: msg.transaction_status,

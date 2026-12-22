@@ -1,10 +1,11 @@
-//! A row-limited Execute inside a transaction block (ADR-076): its portal
-//! outlives the Sync, so the serve keeps what the portal's later Executes
-//! read. The query is read for one row past the limit first; a result that
-//! fits is the whole answer, and a longer one is stored in a snapshot table
-//! and its first page read back from there. Nothing reaches the client
-//! before the result is known to be safe to answer, so every failure up to
-//! then still falls back to origin.
+//! A request whose portal outlives it (ADR-076): a row-limited Execute
+//! inside a transaction block, or a Bind that none of its unit's frames run.
+//! The serve keeps what the portal's later Executes read. For an Execute the
+//! query is read for one row past the limit first; a result that fits is the
+//! whole answer, and a longer one is stored in a snapshot table and its first
+//! page read back from there. A Bind's result is stored whole, and nothing of
+//! it is sent. Nothing reaches the client before the result is known to be
+//! safe to answer, so every failure up to then still falls back to origin.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use tokio_util::bytes::{Bytes, BytesMut};
 
 use super::pipeline_frames::{ClientWriter, PipelineFrames};
 use super::{leading_replies, row_count_bind_text, serve_query_send};
-use crate::cache::messages::DescribeReply;
+use crate::cache::messages::{DescribeReply, PortalRun};
 use crate::cache::mv::{MvServe, mv_serve_sql_into};
 use crate::cache::portal_snapshot::{
     PortalSnapshot, PortalSnapshots, SnapshotTable, StoredPortal, TableClaim,
@@ -50,7 +51,7 @@ pub(crate) enum KeptOutcome {
     Forward,
 }
 
-/// Serve a row-limited Execute inside a block, keeping what its portal's
+/// Serve a request whose portal outlives it, keeping what the portal's
 /// later Executes read. A failure after bytes reached the client is
 /// `ServeAbandonedInBlock`: the client got an error and the connection
 /// closes.
@@ -62,12 +63,11 @@ pub(crate) async fn handle_kept_query(
     state_view: &CacheStateView,
 ) -> CacheResult<KeptOutcome> {
     let mut guard = ConnectionGuard::new(conn, return_tx, replenish_tx);
-    let snapshots = Arc::clone(&state_view.portal_snapshots);
     let mut sent = false;
     let served = match guard.conn.as_mut() {
         Some(conn) => tokio::time::timeout(
             KEPT_SERVE_TIMEOUT,
-            kept_serve(conn, msg, &snapshots, &mut sent),
+            kept_serve(conn, msg, state_view, &mut sent),
         )
         .await
         .unwrap_or_else(|_| Err(CacheError::Write.into())),
@@ -94,14 +94,20 @@ pub(crate) async fn handle_kept_query(
 async fn kept_serve(
     conn: &mut CacheConnection,
     msg: &mut ServeRequest,
-    snapshots: &Arc<PortalSnapshots>,
+    state_view: &CacheStateView,
     sent: &mut bool,
 ) -> CacheResult<KeptOutcome> {
-    let max_rows = msg
-        .execute_max_rows
-        .map(|max_rows| u64::from(max_rows.get()))
-        .ok_or(CacheError::InvalidMessage)?;
-    let probe = probe_read(conn, msg, max_rows).await?;
+    let snapshots = &state_view.portal_snapshots;
+    // A Bind reads no rows yet: `None`.
+    let max_rows = match msg.portal_run {
+        PortalRun::Limit(max_rows) => Some(u64::from(max_rows.get())),
+        PortalRun::Store => None,
+        PortalRun::Whole => return Err(CacheError::InvalidMessage.into()),
+    };
+    // A Bind's probe reads no rows: it describes the result, and its
+    // parameter values fail here, before anything is sent.
+    let probe_rows = max_rows.map_or(0, |max_rows| max_rows.saturating_add(1));
+    let probe = probe_read(conn, msg, probe_rows).await?;
     let row_description = probe
         .row_description
         .clone()
@@ -113,7 +119,10 @@ async fn kept_serve(
         trailing: msg.trailing_rfq(),
     };
 
-    if !probe.overflow && probe.count <= max_rows {
+    if let Some(max_rows) = max_rows
+        && !probe.overflow
+        && probe.count <= max_rows
+    {
         let end = if probe.count == max_rows {
             Bytes::from_static(PORTAL_SUSPENDED_MSG)
         } else {
@@ -148,6 +157,7 @@ async fn kept_serve(
         }
     };
     if stored > snapshots.max_rows {
+        state_view.over_cap_mark(msg.fingerprint, msg.generation);
         crate::metrics::handles()
             .cache
             .portal_snapshot_forward_over_cap
@@ -157,12 +167,15 @@ async fn kept_serve(
         return Ok(KeptOutcome::Forward);
     }
 
-    let page_rows = stored.min(max_rows);
+    let page_rows = max_rows.map_or(0, |max_rows| stored.min(max_rows));
     let mut client = ClientWriter::new(&mut msg.client_socket, sent);
     reply.head_push(&mut client);
     let mut read = 0;
     while let Some((statement, frame)) = frames.next(conn).await? {
-        if statement != write.page {
+        let (Some(page), Some(max_rows)) = (write.page, max_rows) else {
+            continue;
+        };
+        if statement != page {
             continue;
         }
         if frame.message_type == PgBackendMessageType::DataRows {
@@ -250,13 +263,13 @@ impl Probe {
     }
 }
 
-/// Read the query for one row past the limit, described.
+/// Read at most `rows` rows of the query, described.
 async fn probe_read(
     conn: &mut CacheConnection,
     msg: &ServeRequest,
-    max_rows: u64,
+    rows: u64,
 ) -> CacheResult<Probe> {
-    let limit = msg.limit.count_capped(max_rows.saturating_add(1));
+    let limit = msg.limit.count_capped(rows);
     let prepare = serve_query_send(conn, msg, limit, true).await?;
     let select = usize::from(prepare.sent_setout) + usize::from(prepare.sent_setgen);
     let mut frames = PipelineFrames::default();
@@ -357,18 +370,19 @@ async fn snapshot_table_create(
 /// Where the write pipeline's statements are among its CommandCompletes.
 struct SnapshotWrite {
     insert: usize,
-    page: usize,
+    /// The first page's read, when there is one.
+    page: Option<usize>,
 }
 
 /// Send the result's write into `snapshot` and the read of its first
-/// `page_rows` rows, under the client's settings and one Sync: the read sees
-/// the write, and a failure leaves nothing stored.
+/// `page_rows` rows, if any, under the client's settings and one Sync: the
+/// read sees the write, and a failure leaves nothing stored.
 async fn snapshot_write_send(
     conn: &mut CacheConnection,
     msg: &ServeRequest,
     snapshot: &PortalSnapshot,
     max_rows_stored: u64,
-    page_rows: u64,
+    page_rows: Option<u64>,
 ) -> CacheResult<SnapshotWrite> {
     let table = snapshot.table();
     let limit = msg.limit.count_capped(max_rows_stored.saturating_add(1));
@@ -422,22 +436,24 @@ async fn snapshot_write_send(
             )?;
         }
     }
-    let mut page_rows_itoa = itoa::Buffer::new();
-    conn.unnamed_statement_append(
-        &table.page_sql(),
-        &[],
-        &[INT8_OID, INT8_OID, INT8_OID],
-        &[
-            Some(portal_id),
-            Some("0"),
-            Some(page_rows_itoa.format(page_rows)),
-        ],
-        &msg.result_formats,
-    )?;
+    if let Some(page_rows) = page_rows {
+        let mut page_rows_itoa = itoa::Buffer::new();
+        conn.unnamed_statement_append(
+            &table.page_sql(),
+            &[],
+            &[INT8_OID, INT8_OID, INT8_OID],
+            &[
+                Some(portal_id),
+                Some("0"),
+                Some(page_rows_itoa.format(page_rows)),
+            ],
+            &msg.result_formats,
+        )?;
+    }
     conn.pipeline_send().await?;
     Ok(SnapshotWrite {
         insert,
-        page: insert + 1,
+        page: page_rows.map(|_| insert + 1),
     })
 }
 

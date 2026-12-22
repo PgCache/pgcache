@@ -13,7 +13,7 @@ use super::extended_buffer::{
 use super::plan::ForwardEnd;
 use super::session::{Portal, Statement, StatementId, StatementState};
 use crate::cache::QueryParameters;
-use crate::cache::messages::{DescribeReply, PipelineDescribe, StatementDescription};
+use crate::cache::messages::{DescribeReply, PipelineDescribe, PortalRun, StatementDescription};
 use crate::pg::protocol::backend::TransactionStatus;
 use crate::pg::protocol::encode::CLOSE_COMPLETE_MSG;
 use crate::pg::protocol::extended::{
@@ -428,8 +428,9 @@ impl ConnectionState {
             .buffer
             .as_ref()
             .map_or(PipelineDescribe::None, |b| b.pending.describe);
+        let portal_run = execute_max_rows.map_or(PortalRun::Whole, PortalRun::Limit);
         let candidate = portal_name.as_deref().and_then(|portal_name| {
-            self.execute_cache_candidate(portal_name, describe, execute_max_rows)
+            self.execute_cache_candidate(portal_name, describe, portal_run)
         });
         let snapshot = ExecuteSnapshot {
             candidate,
@@ -481,7 +482,8 @@ impl ConnectionState {
         }
     }
 
-    /// Snapshot a cacheable-query candidate for the portal an Execute targets.
+    /// Snapshot a cacheable-query candidate for the portal an Execute targets,
+    /// or a Bind that no frame of its unit runs.
     /// Returns None when the portal/statement doesn't resolve to a cacheable
     /// SELECT bound with result formats origin serves (and, for Describe('S'),
     /// origin's description of the statement). Global cache gating is checked
@@ -490,7 +492,7 @@ impl ConnectionState {
         &mut self,
         portal_name: &str,
         describe: PipelineDescribe,
-        execute_max_rows: Option<NonZeroU32>,
+        portal_run: PortalRun,
     ) -> Option<CacheCandidate> {
         let portal = self.session.portal(portal_name)?;
         // Origin fails the Execute of a portal bound with a code that is
@@ -549,7 +551,7 @@ impl ConnectionState {
             result_formats: portal.result_formats.clone(),
             describe,
             statement,
-            execute_max_rows,
+            portal_run,
         })
     }
 

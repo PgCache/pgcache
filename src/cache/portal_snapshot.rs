@@ -27,6 +27,10 @@ static PORTAL_ID_NEXT: AtomicU64 = AtomicU64::new(1);
 /// Most portal ids deleted by one statement.
 const RELEASE_BATCH_MAX: usize = 1024;
 
+/// Reads of a query forwarded after its result outgrew the row cap, before
+/// one tries to store it again.
+pub(crate) const OVER_CAP_FORWARDS: u8 = 64;
+
 /// One result column's type: its type OID and type modifier.
 pub(crate) type ColumnType = (u32, i32);
 

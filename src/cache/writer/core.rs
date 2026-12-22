@@ -794,12 +794,14 @@ impl WriterCore {
                 v.generation = at.generation;
                 v.serving = Some(Arc::clone(&at.serving));
                 v.referenced = false;
+                v.over_cap_forwards = 0;
             })
             .or_insert_with(|| CachedQueryView {
                 state,
                 generation: at.generation,
                 serving: Some(Arc::clone(&at.serving)),
                 referenced: false,
+                over_cap_forwards: 0,
                 mv: MvMeta::new(ShapeGate::Skip, None),
             });
     }

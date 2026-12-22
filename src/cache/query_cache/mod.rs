@@ -1,4 +1,3 @@
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -8,7 +7,9 @@ use tokio_util::bytes::BytesMut;
 
 use super::coalesce_queue::CoalesceQueue;
 use super::explain::ExplainJob;
-use super::messages::{CacheReply, DescribeReply, MessageSlices, PipelineContext, QueryCommand};
+use super::messages::{
+    CacheReply, DescribeReply, MessageSlices, PipelineContext, PortalRun, QueryCommand,
+};
 use super::mv::MvServe;
 use super::output_settings::OutputSettings;
 use super::portal_snapshot::PagePart;
@@ -99,15 +100,14 @@ pub struct ServeRequest {
     pub reply_tx: ReplySender<CacheReply>,
     /// Per-query timing data
     pub timing: QueryTiming,
-    /// The LIMIT and OFFSET the serve reads: the query's own, cut to
-    /// `execute_max_rows`.
+    /// The LIMIT and OFFSET the serve reads: the query's own, cut to the
+    /// row limit of `portal_run`.
     pub limit: RowLimit,
-    /// The Execute's row limit: a reply that fills it ends in
-    /// PortalSuspended instead of CommandComplete.
-    pub execute_max_rows: Option<NonZeroU32>,
-    /// The row-limited Execute is inside a block, where its portal outlives
-    /// the Sync: the serve keeps what the portal's later Executes read
-    /// (ADR-076), and `limit` is the query's own.
+    /// How far the serve runs the portal. A reply that fills a row limit
+    /// ends in PortalSuspended instead of CommandComplete.
+    pub portal_run: PortalRun,
+    /// The portal outlives this request: the serve keeps what the portal's
+    /// later Executes read (ADR-076), and `limit` is the query's own.
     pub portal_keep: bool,
     /// Whether the serve path should append ReadyForQuery after this execute's
     /// response (the trailing execute of a Sync-terminated dispatch).

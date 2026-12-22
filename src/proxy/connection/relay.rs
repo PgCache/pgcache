@@ -22,7 +22,7 @@ use tokio_util::{
 use tracing::{debug, error, instrument, trace, warn};
 
 use super::block_snapshot::BlockSnapshot;
-use super::cache_batch::{CacheSlot, Dispatched, ExtendedServing, ServingSlot};
+use super::cache_batch::{BatchEnd, CacheSlot, Dispatched, ExtendedServing, ServingSlot};
 use super::extended_buffer::session_reply_effect;
 use super::request_transaction::RequestLanding;
 use super::session::Session;
@@ -1103,7 +1103,10 @@ impl ConnectionState {
         // Advance to the next batched execute, or finish.
         self.cache_batch_advance();
         // The batch's Sync, outside a block, drops every portal.
-        if matches!(self.proxy_mode, ProxyMode::Read) && !self.in_transaction() {
+        if matches!(self.proxy_mode, ProxyMode::Read)
+            && !self.in_transaction()
+            && self.extended.batch_end == BatchEnd::ClientSync
+        {
             self.session.portals_clear();
         }
     }

@@ -11,13 +11,36 @@ use tokio_util::bytes::{Bytes, BytesMut};
 
 use super::ConnectionState;
 use super::extended_buffer::{
-    AwaitedDescribe, AwaitedReplies, CacheCandidate, ExecuteEntry, OriginFrames, SYNC_MESSAGE,
+    AwaitedDescribe, AwaitedReplies, CacheCandidate, ExecuteEntry, FLUSH_MESSAGE, OriginFrames,
+    SYNC_MESSAGE,
 };
 use super::session::StatementId;
 use crate::cache::CacheMessage;
 use crate::cache::messages::{PipelineContext, slices_concat};
 use crate::cache::portal_snapshot::PagePart;
 use crate::proxy::ProxyMode;
+
+/// What ends a batch the cache answers, which its last slot's reply and a
+/// fallback's frames to origin end with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum BatchEnd {
+    /// The client's Sync: the last slot's reply ends in ReadyForQuery.
+    #[default]
+    ClientSync,
+    /// The client's Flush: the group goes on, and with it the portals the
+    /// batch binds.
+    ClientFlush,
+}
+
+impl BatchEnd {
+    /// The frame a fallback sends origin after the batch's frames.
+    fn frame(self) -> &'static [u8] {
+        match self {
+            Self::ClientSync => SYNC_MESSAGE.as_slice(),
+            Self::ClientFlush => FLUSH_MESSAGE.as_slice(),
+        }
+    }
+}
 
 /// A request for the cache queued until it reaches the head of the egress
 /// queue.
@@ -111,8 +134,8 @@ pub(super) struct DispatchContext {
 
 impl DispatchContext {
     /// Assemble a dispatch context from an entry and its cache candidate.
-    /// `is_last` carries the single trailing `ReadyForQuery` for the batch.
-    pub(super) fn build(entry: ExecuteEntry, candidate: CacheCandidate, is_last: bool) -> Self {
+    /// `emit_rfq` carries the single trailing `ReadyForQuery` for the batch.
+    pub(super) fn build(entry: ExecuteEntry, candidate: CacheCandidate, emit_rfq: bool) -> Self {
         let prep = entry.prep;
         let lazy_parse = (!prep.has_parse).then_some(candidate.statement);
         let pipeline = PipelineContext {
@@ -120,8 +143,8 @@ impl DispatchContext {
             describe: candidate.describe,
             has_parse: prep.has_parse,
             has_bind: prep.has_bind,
-            emit_rfq: is_last,
-            execute_max_rows: candidate.execute_max_rows,
+            emit_rfq,
+            portal_run: candidate.portal_run,
         };
         let msg = CacheMessage::QueryParameterized(
             BytesMut::new(),
@@ -151,7 +174,13 @@ impl DispatchContext {
 impl ConnectionState {
     /// Build a dispatch context per entry, queue them, and begin the first slot.
     /// The plan sends only units whose every entry has a candidate.
-    pub(super) fn cache_batch_dispatch(&mut self, entries: SmallVec<[ExecuteEntry; 1]>) {
+    pub(super) fn cache_batch_dispatch(
+        &mut self,
+        entries: SmallVec<[ExecuteEntry; 1]>,
+        end: BatchEnd,
+    ) {
+        self.extended.batch_end = end;
+        let synced = end == BatchEnd::ClientSync;
         // Common case: a single Parse/Bind/Describe/Execute. Begin it directly
         // without allocating a batch queue (the trailing-most slots empty).
         if entries.len() == 1 {
@@ -159,7 +188,7 @@ impl ConnectionState {
                 && let Some(candidate) = entry.candidate.take()
             {
                 self.extended.batch.clear();
-                self.cache_slot_begin(DispatchContext::build(entry, candidate, true));
+                self.cache_slot_begin(DispatchContext::build(entry, candidate, synced));
                 self.proxy_mode = ProxyMode::OriginDrain;
             }
             return;
@@ -172,7 +201,11 @@ impl ConnectionState {
             let Some(candidate) = entry.candidate.take() else {
                 continue;
             };
-            contexts.push_back(DispatchContext::build(entry, candidate, i == last));
+            contexts.push_back(DispatchContext::build(
+                entry,
+                candidate,
+                synced && i == last,
+            ));
         }
         if let Some(first) = contexts.pop_front() {
             self.extended.batch = contexts;
@@ -199,9 +232,9 @@ impl ConnectionState {
     }
 
     /// Forward the slot `serving` was, with `current_bytes` its frames, and
-    /// the batch entries behind it to origin as one run ended by one Sync, so
-    /// origin runs them in a single implicit transaction and sends one
-    /// ReadyForQuery. Each entry's Parse and Describe('S') become origin's
+    /// the batch entries behind it to origin as one run ended as the batch
+    /// is: by one Sync, so origin runs them in a single implicit transaction
+    /// and sends one ReadyForQuery, or by the client's Flush. Each entry's Parse and Describe('S') become origin's
     /// to answer, a statement an entry binds without parsing goes ahead of
     /// it, and origin holds every portal the run binds.
     pub(super) fn batch_forward(
@@ -234,7 +267,7 @@ impl ConnectionState {
             }
             frames.client_frames(slices_concat(&next.pipeline.buffered_bytes).freeze());
         }
-        frames.client_frames(Bytes::from_static(SYNC_MESSAGE.as_slice()));
+        frames.client_frames(Bytes::from_static(self.extended.batch_end.frame()));
         frames
     }
 }

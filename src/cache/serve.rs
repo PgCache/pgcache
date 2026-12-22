@@ -337,7 +337,7 @@ pub(super) async fn handle_cached_query(
         guard,
         broadcast,
         memo_capture,
-        execute_limit: msg.execute_max_rows.map(ExecuteLimit::new),
+        execute_limit: msg.portal_run.max_rows().map(ExecuteLimit::new),
         bytes_served: 0,
         prepare,
         include_describe,

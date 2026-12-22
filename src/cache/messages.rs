@@ -109,6 +109,28 @@ pub(crate) fn slices_concat(slices: &[Bytes]) -> BytesMut {
     out
 }
 
+/// How far a cache request runs its portal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PortalRun {
+    /// To its end: an Execute with no row limit.
+    Whole,
+    /// At most this many rows, then PortalSuspended when it sent that many.
+    Limit(NonZeroU32),
+    /// Not at all yet: a Bind with no Execute in its unit, whose result is
+    /// stored for the portal's later frames (ADR-076).
+    Store,
+}
+
+impl PortalRun {
+    /// The row limit, `None` for a run to the end or none at all.
+    pub fn max_rows(self) -> Option<NonZeroU32> {
+        match self {
+            Self::Limit(max_rows) => Some(max_rows),
+            Self::Whole | Self::Store => None,
+        }
+    }
+}
+
 /// Pipeline context for atomic extended query dispatch.
 /// Contains the raw Parse/Bind/Describe bytes buffered by the proxy,
 /// used for origin fallback on cache miss.
@@ -129,10 +151,8 @@ pub struct PipelineContext {
     /// response. True for a Sync-terminated dispatch's trailing execute; false
     /// for non-trailing executes and Flush dispatches (one Sync ⇒ one RFQ).
     pub emit_rfq: bool,
-    /// The Execute's row limit: the serve sends at most this many rows, and
-    /// PortalSuspended when it sends that many. `None` runs the portal to its
-    /// end.
-    pub execute_max_rows: Option<NonZeroU32>,
+    /// How far the serve runs the portal.
+    pub portal_run: PortalRun,
 }
 
 /// Message types for communication between proxy and cache

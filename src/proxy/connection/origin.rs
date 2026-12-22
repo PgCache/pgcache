@@ -236,10 +236,14 @@ impl ConnectionState {
             .portal_statement(name)
             .filter(|(portal, _)| portal.local_only)?;
         // A stored portal is part read: origin's runs past what the client
-        // has, on a newer snapshot than the stored rows came from.
-        let execute_max_rows = portal.stored.as_ref().map_or(0, |stored| {
-            i32::try_from(stored.position).unwrap_or(i32::MAX)
-        });
+        // has, on a newer snapshot than the stored rows came from. A row
+        // limit of 0 would run all of it, so one nothing was read of is not
+        // run at all.
+        let execute_max_rows = match &portal.stored {
+            None => Some(0),
+            Some(stored) if stored.position == 0 => None,
+            Some(stored) => Some(i32::try_from(stored.position).unwrap_or(i32::MAX)),
+        };
         Some(PortalBring {
             parse: frame_name_replace(&statement.parse_frame, 0, PORTAL_STATEMENT_NAME)?,
             bind: frame_name_replace(&portal.bind_frame, 1, PORTAL_STATEMENT_NAME)?,
@@ -248,8 +252,8 @@ impl ConnectionState {
     }
 
     /// Bring a portal the cache ran onto origin ahead of client frames that
-    /// use it: bind it there and run it to its end, as it stood for the
-    /// client when it read the frame that uses it.
+    /// use it: bind it there and run it as far as the client had read it
+    /// when it sent the frame that uses it.
     pub(super) fn origin_portal_ensure(&mut self, frames: &mut OriginFrames, need: PortalNeed) {
         let Some(bring) = need.bring else {
             return;
@@ -259,10 +263,12 @@ impl ConnectionState {
         frames.proxy_frame(Reply::CloseComplete, close.clone());
         frames.proxy_frame(Reply::ParseComplete, bring.parse);
         frames.proxy_frame(Reply::BindComplete, bring.bind);
-        frames.proxy_frame(
-            Reply::ExecuteResult,
-            execute_frame_build(&need.name, bring.execute_max_rows),
-        );
+        if let Some(max_rows) = bring.execute_max_rows {
+            frames.proxy_frame(
+                Reply::ExecuteResult,
+                execute_frame_build(&need.name, max_rows),
+            );
+        }
         frames.proxy_frame(Reply::CloseComplete, close);
         // In a failed block origin refuses the bring, and the portal stays
         // the proxy's for a rollback to a savepoint to bring back.

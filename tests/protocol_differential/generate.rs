@@ -514,7 +514,8 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
     (
         "setting and BEGIN in one group, behind a COMMIT not yet answered",
         "Q:begin | Q:commit + P:_:G1:t B:_:I0 E P:_:T0 B:_:- E S + Q:R1:0 | Q:commit | Q:R1:0",
-    ), // A portal read in pages inside a block, which the cache stores and
+    ),
+    // A portal read in pages inside a block, which the cache stores and
     // answers the later pages of.
     (
         "stored portal read a row at a time past its end",
@@ -563,6 +564,28 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
     (
         "stored portal used in a failed block",
         "Q:begin | P:s1:R4:t B:s1:I0>p1 E:1>p1 S | Q:X1:0 | E>p1 S | Q:rollback | CS:s1 S",
+    ),
+    // A portal bound in a round trip of its own, which the cache stores at
+    // the Bind and answers the pages of.
+    (
+        "cursor read in pages outside a block, stored at its Bind",
+        "P:_:R4 B:_:i0:t>p1 DP>p1 H | E:2>p1 H | E:2>p1 H | E:2>p1 H | CP>p1 S",
+    ),
+    (
+        "cursor read in pages inside a block, described between pages",
+        "Q:begin | P:_:R4 B:_:i0:t>p1 DP>p1 H | E:2>p1 H | DP>p1 E>p1 H | CP>p1 S | Q:commit",
+    ),
+    (
+        "portal bound behind its own Sync in a block, read in pages",
+        "Q:begin | P:s1:R4:t S | B:s1:I0>p1 S | E:2>p1 S | E:2>p1 S | E:2>p1 S | CP>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "cursor stored at its Bind, ended by a Sync, then run",
+        "P:_:R4 B:_:i0:t>p1 DP>p1 H | E:1>p1 H | S | E>p1 S",
+    ),
+    (
+        "portal stored at its Bind in a block, fetched with SQL before any Execute",
+        "Q:begin | P:s1:R4:t S | B:s1:I0>p1 S | Q:fetch:p1 | E>p1 S | Q:rollback | CS:s1 S",
     ),
 ];
 

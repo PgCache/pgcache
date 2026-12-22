@@ -14,7 +14,7 @@ use rootcause::Report;
 use super::generation::Generation;
 use super::join_subsumers::JoinSubsumers;
 use super::population_pool::PopulationPool;
-use super::portal_snapshot::PortalSnapshots;
+use super::portal_snapshot::{OVER_CAP_FORWARDS, PortalSnapshots};
 use super::pressure::CpuPressureCell;
 use super::privileges::PrivilegeVerdicts;
 use super::refusals::ReadRefusals;
@@ -665,6 +665,29 @@ impl CacheStateView {
         self.registration_throttled.load(Ordering::Relaxed)
             || self.disk_throttle.load(Ordering::Relaxed)
     }
+
+    /// Forward the next reads that would store `fingerprint`'s result: it
+    /// outgrew the row cap. Skipped if the entry has moved off `generation`,
+    /// whose rows the result was read from.
+    pub(crate) fn over_cap_mark(&self, fingerprint: Fingerprint, generation: Generation) {
+        if let Some(mut entry) = self.cached_queries.get_mut(&fingerprint)
+            && entry.generation == generation
+        {
+            entry.over_cap_forwards = OVER_CAP_FORWARDS;
+        }
+    }
+
+    /// Take one of the forwards `over_cap_mark` left, if any remain.
+    pub(crate) fn over_cap_forward_take(&self, fingerprint: Fingerprint) -> bool {
+        let Some(mut entry) = self.cached_queries.get_mut(&fingerprint) else {
+            return false;
+        };
+        let Some(left) = entry.over_cap_forwards.checked_sub(1) else {
+            return false;
+        };
+        entry.over_cap_forwards = left;
+        true
+    }
 }
 
 /// What a hit on a cached query must prove, derived once from its bound
@@ -738,6 +761,9 @@ pub struct CachedQueryView {
     pub(crate) serving: Option<SharedQueryServing>,
     /// CLOCK reference bit — set by dispatch on cache hit, read/cleared by writer during eviction
     pub referenced: bool,
+    /// Reads that would store their result for a portal's later pages
+    /// (ADR-076) still to forward, since one outgrew the row cap; 0 stores.
+    pub over_cap_forwards: u8,
     /// MV shape classification, runtime state, and captured output column
     /// names — all written by the writer (registration / MV build).
     pub mv: MvMeta,

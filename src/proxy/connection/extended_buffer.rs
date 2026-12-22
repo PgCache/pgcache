@@ -3,17 +3,16 @@
 //! for what it forwards.
 
 use std::collections::VecDeque;
-use std::num::NonZeroU32;
 
 use ecow::EcoString;
 use smallvec::SmallVec;
 use tokio_util::bytes::{Bytes, BytesMut};
 
-use super::cache_batch::DispatchContext;
+use super::cache_batch::{BatchEnd, DispatchContext};
 use super::session::StatementId;
 use super::unit::{Unit, UnitEnd};
 use crate::cache::QueryParameters;
-use crate::cache::messages::{DescribeReply, MessageSlices, PipelineDescribe};
+use crate::cache::messages::{DescribeReply, MessageSlices, PipelineDescribe, PortalRun};
 use crate::cache::query::DigestedQuery;
 use crate::pg::protocol::session::ResultFormats;
 use crate::proxy::exchange::{Audience, Expected, ExpectedReplies, FramesEnd, Reply};
@@ -45,8 +44,8 @@ pub(super) struct CacheCandidate {
     pub(super) describe: DescribeReply,
     /// The statement the portal binds.
     pub(super) statement: StatementId,
-    /// The Execute's row limit, `None` to run the portal to its end.
-    pub(super) execute_max_rows: Option<NonZeroU32>,
+    /// How far the serve runs the portal.
+    pub(super) portal_run: PortalRun,
 }
 
 /// A Describe('S') whose reply origin owes.
@@ -278,8 +277,8 @@ pub(super) struct PortalBring {
     pub(super) parse: Bytes,
     pub(super) bind: Bytes,
     /// The rows the client has read, which origin's run of the portal
-    /// skips; 0 runs it to its end.
-    pub(super) execute_max_rows: i32,
+    /// skips; 0 runs it to its end, and `None` runs none of it.
+    pub(super) execute_max_rows: Option<i32>,
 }
 
 /// A statement the frames use and do not parse themselves.
@@ -363,6 +362,18 @@ impl ExtendedBuffer {
             candidate: snapshot.candidate,
             effects: snapshot.effects,
         });
+    }
+
+    /// Seal the pending segment, whose Bind no frame of the unit runs, into
+    /// an entry of its own.
+    pub(super) fn bind_seal(&mut self, candidate: CacheCandidate) -> ExecuteEntry {
+        let prep = std::mem::take(&mut self.pending);
+        ExecuteEntry {
+            portal_name: prep.bind_portal.clone(),
+            prep,
+            candidate: Some(candidate),
+            effects: StatementEffects::default(),
+        }
     }
 
     /// Every segment in wire order: the sealed entries', then the trailing
@@ -470,6 +481,9 @@ pub(super) struct ExtendedPending {
     /// here. On a miss the remainder is forwarded to origin as one run.
     pub(super) batch: VecDeque<DispatchContext>,
 
+    /// What ends the batch the cache is answering.
+    pub(super) batch_end: BatchEnd,
+
     /// Count of `Close(statement)` messages handled locally (statement absent
     /// on origin, so origin has nothing to close) whose `CloseComplete` is
     /// still owed to the client. Synthesized — and the counter reset — at the
@@ -487,6 +501,7 @@ impl ExtendedPending {
             group_failed: false,
             buffer: None,
             batch: VecDeque::new(),
+            batch_end: BatchEnd::ClientSync,
             deferred_close_completes: 0,
         }
     }

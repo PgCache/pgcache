@@ -78,6 +78,7 @@ impl CacheDispatch {
                     generation: Generation::ZERO,
                     serving: None,
                     referenced: false,
+                    over_cap_forwards: 0,
                     // Writer fills this in after resolution/classification.
                     mv: MvMeta::new(ShapeGate::Skip, None),
                 },

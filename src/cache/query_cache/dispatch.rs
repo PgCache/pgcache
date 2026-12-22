@@ -15,7 +15,7 @@ use super::{CacheDispatch, QueryRequest, ServeJob};
 use crate::cache::Generation;
 use crate::cache::coalesce_queue::{CoalesceKey, CoalesceQueue, coalesce_deadline};
 use crate::cache::messages::{
-    CacheMessage, CacheOutcome, CacheReply, PipelineContext, ProxyMessage, QueryCommand,
+    CacheMessage, CacheOutcome, CacheReply, PipelineContext, PortalRun, ProxyMessage, QueryCommand,
     ResolveRequest, ResolveResult, slices_concat,
 };
 use crate::cache::mv::MvMeta;
@@ -93,20 +93,23 @@ impl QueryRequest {
     /// The LIMIT the serve reads: the query's own, cut to the Execute's row
     /// limit.
     pub(super) fn serve_limit(&self) -> RowLimit {
-        match self.pipeline.as_ref().and_then(|p| p.execute_max_rows) {
+        match self.pipeline.as_ref().and_then(|p| p.portal_run.max_rows()) {
             Some(max_rows) => self.limit.count_capped(u64::from(max_rows.get())),
             None => self.limit,
         }
     }
 
-    /// Whether the serve keeps what the portal's later Executes read: a
-    /// row-limited Execute inside a block, whose portal outlives the Sync
-    /// (ADR-076).
+    /// Whether the serve keeps what the portal's later Executes read
+    /// (ADR-076): a Bind run by none of its unit's frames, or a row-limited
+    /// Execute inside a block, whose portal outlives the Sync.
     pub(super) fn portal_keep(&self) -> bool {
-        self.pipeline
-            .as_ref()
-            .is_some_and(|p| p.execute_max_rows.is_some())
-            && self.transaction_status == TransactionStatus::InTransaction
+        match self.pipeline.as_ref().map(|p| p.portal_run) {
+            Some(PortalRun::Store) => true,
+            Some(PortalRun::Limit(_)) => {
+                self.transaction_status == TransactionStatus::InTransaction
+            }
+            Some(PortalRun::Whole) | None => false,
+        }
     }
 
     /// Forward this request to origin.
@@ -606,6 +609,18 @@ impl CacheDispatch {
         if !self.privilege_gate(&msg.effective_role, &serving.read_facts.privilege_needs) {
             return msg.forward();
         }
+        if msg.portal_keep()
+            && entry.is_some_and(|entry| entry.over_cap_forwards > 0)
+            && self.over_cap_possible(msg.limit)
+            && self.state_view.over_cap_forward_take(fingerprint)
+        {
+            crate::metrics::handles()
+                .cache
+                .portal_snapshot_forward_over_cap
+                .increment(1);
+            self.metrics_miss_record(fingerprint);
+            return msg.forward();
+        }
         self.metrics_hit_record(fingerprint);
         self.clock_reference_set(target.input.cache_policy, &fingerprint);
         self.hit_serve(
@@ -617,6 +632,15 @@ impl CacheDispatch {
             target.input.rows_needed,
         )
         .await
+    }
+
+    /// Whether a result under `limit` can outgrow the portal row cap. Queries
+    /// that differ only in LIMIT share an entry, so one that cannot must not
+    /// follow the entry's over-cap forwards.
+    fn over_cap_possible(&self, limit: RowLimit) -> bool {
+        limit
+            .count
+            .is_none_or(|count| count > self.state_view.portal_snapshots.max_rows)
     }
 
     /// The limit bump was claimed: forward this request and ask the writer to
@@ -746,6 +770,7 @@ impl CacheDispatch {
                         generation: Generation::ZERO,
                         serving: None,
                         referenced: false,
+                        over_cap_forwards: 0,
                         // Writer fills this in after resolution/classification.
                         mv: MvMeta::new(ShapeGate::Skip, None),
                     });

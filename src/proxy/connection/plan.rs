@@ -18,20 +18,26 @@
 //!    does not hold, Parse and Describe from a stored description);
 //! 6. every Execute is a cacheable read in clean shape, at a Sync: one cache
 //!    slot each, a miss sending it and the rest to origin; one with a row
-//!    limit inside a block keeps what its portal's later frames read;
+//!    limit inside a block keeps what its portal's later frames read. A Bind
+//!    of a cacheable read that no frame runs, at a Flush or at a Sync inside
+//!    a block, is one slot that stores the portal's result (ADR-076);
 //! 7. only statements are parsed, described or closed, at a Flush: the unit
 //!    goes to origin ending in a Sync of the proxy's own, so origin is at
 //!    rest for what the client sends next;
 //! 8. anything else goes to origin, behind the statements it needs there.
 
+use smallvec::smallvec;
 use tokio_util::bytes::Bytes;
 use tracing::trace;
 
 use super::ConnectionState;
+use super::cache_batch::BatchEnd;
 use super::extended_buffer::{ExecuteEntry, ExtendedBuffer, OriginFrames};
 use super::session::StatementState;
 use super::stored_portal::StoredPlan;
 use super::unit::UnitEnd;
+use crate::cache::messages::PortalRun;
+use crate::pg::protocol::backend::TransactionStatus;
 use crate::pg::protocol::frontend::PgFrontendMessage;
 use crate::proxy::{ProxyMode, ProxyStatus};
 
@@ -74,7 +80,7 @@ impl ConnectionState {
         self.unit_walk();
         match end {
             UnitEnd::Sync(sync) => self.unit_sync(sync),
-            UnitEnd::Flush(flush) => self.unit_flush(flush),
+            UnitEnd::Flush(flush) => self.unit_client_flush(flush),
             UnitEnd::Query(query) => self.simple_query_handle(query).await,
         }
     }
@@ -143,7 +149,7 @@ impl ConnectionState {
         let local_closes = self.deferred_close_completes_flush();
         let origin_group_open = !self.exchanges.at_rest();
 
-        let Some(buffer) = self.extended.buffer_take() else {
+        let Some(mut buffer) = self.extended.buffer_take() else {
             // Nothing for origin in the whole group: it has nothing to end.
             if local_closes > 0 && self.local_ready_possible() {
                 trace!("net: bare Sync → local ReadyForQuery (local closes only)");
@@ -163,11 +169,36 @@ impl ConnectionState {
         } else if self.cache_batch_eligible(&buffer) {
             let entries = buffer.entries;
             trace!("net: Sync → cache batch ({} executes)", entries.len());
-            self.cache_batch_dispatch(entries);
+            self.cache_batch_dispatch(entries, BatchEnd::ClientSync);
+        } else if let Some(entry) = self
+            .block_open()
+            .then(|| self.bind_store_entry(&mut buffer))
+            .flatten()
+        {
+            trace!("net: Sync → cache stores the result of a Bind");
+            self.cache_batch_dispatch(smallvec![entry], BatchEnd::ClientSync);
         } else {
             self.extended_buffer_forward_to_origin(buffer, ForwardEnd::Client(&sync));
             trace!("net: Sync → origin (forwarded buffer)");
         }
+    }
+
+    /// Plan a unit the client's Flush ends: the cache may store the result
+    /// of a Bind no frame of it runs, which a Flush of the proxy's own does
+    /// not allow, since the rest of its unit waits on origin's replies alone.
+    fn unit_client_flush(&mut self, flush: Bytes) {
+        if self.exchanges.at_rest()
+            && let Some(mut buffer) = self.extended.buffer_take()
+        {
+            if let Some(entry) = self.bind_store_entry(&mut buffer) {
+                self.deferred_close_completes_flush();
+                trace!("net: Flush → cache stores the result of a Bind");
+                self.cache_batch_dispatch(smallvec![entry], BatchEnd::ClientFlush);
+                return;
+            }
+            self.extended.buffer = Some(buffer);
+        }
+        self.unit_flush(flush);
     }
 
     /// Plan a unit that ends in a Flush.
@@ -208,6 +239,36 @@ impl ConnectionState {
                 .entries
                 .iter()
                 .all(|entry| self.cache_entry_certain(entry))
+    }
+
+    /// The unit's Bind as an entry of its own, when no frame of the unit runs
+    /// the portal and the cache can store its result for the frames that
+    /// will (ADR-076): one clean Bind of a cacheable read, with its Parse
+    /// and a Describe if any, and nothing only origin can answer.
+    fn bind_store_entry(&mut self, buffer: &mut ExtendedBuffer) -> Option<ExecuteEntry> {
+        let shape = buffer.entries.is_empty()
+            && buffer.pending.has_bind
+            && !buffer.forward_only
+            && buffer.portal_needs.is_empty()
+            && self.cache_dispatch_possible()
+            && self.proxy_status == ProxyStatus::Normal;
+        if !shape {
+            return None;
+        }
+        let portal = buffer.pending.bind_portal.clone()?;
+        let candidate =
+            self.execute_cache_candidate(&portal, buffer.pending.describe, PortalRun::Store)?;
+        let entry = buffer.bind_seal(candidate);
+        if self.cache_entry_certain(&entry) {
+            return Some(entry);
+        }
+        buffer.pending = entry.prep;
+        None
+    }
+
+    /// Whether origin holds the session in a block that has not failed.
+    fn block_open(&self) -> bool {
+        self.transaction_status == TransactionStatus::InTransaction
     }
 
     /// Whether the proxy can answer `entry` for origin: a cacheable read of
