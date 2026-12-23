@@ -553,10 +553,12 @@ fn frame_keys_stamp(core: &mut WriterCore, stamp: EventStamp) {
 ///
 /// Gated on `bracket_wanted`: while memoization is enabled a capture may be
 /// in flight against the current versions even when no entry exists yet, and
-/// entries captured before a runtime disable still need busting. Returns
-/// whether the relation slots were bracketed.
+/// entries captured before a runtime disable still need busting. A stored
+/// portal that leaves the rest of its result to origin stamps the relation
+/// slots too (ADR-076). Returns whether the relation slots were bracketed.
 fn memo_bracket_begin(core: &WriterCore) -> bool {
-    let memo_active = core.state_view.memo.bracket_wanted();
+    let memo_active =
+        core.state_view.memo.bracket_wanted() || core.state_view.portal_snapshots.max_rows > 0;
     if memo_active {
         for &oid in &core.frame_relation_oids {
             core.state_view

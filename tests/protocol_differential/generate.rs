@@ -221,6 +221,68 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "row-limited Execute behind a Flush",
         "P:_:R4:t B:_:I0 E:2 H | E S",
     ),
+    // A warm run has the cache hold the first nine rows of R5's twelve, so
+    // a portal read two rows a page keeps eight and origin holds the rest.
+    (
+        "long portal paged through the rows the cache kept and past them",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | E:2>p1 S | E:2>p1 S | E:2>p1 S | E:2>p1 S | E:2>p1 S | E:2>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "long portal read to its end past the rows the cache kept",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | E>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "long portal read by an Execute that ends past the rows the cache kept",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | E:9>p1 S | E>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "long portal paged in one group across the rows the cache kept",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | E:3>p1 E:3>p1 E:3>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "long portal read on without waiting for its pages",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S + E:2>p1 S + E>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "long portal closed within the rows the cache kept",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | E:2>p1 S | CP>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "long portal described, closed and bound again",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | DP>p1 S | CP>p1 S | B:s1:I1>p1 E:2>p1 S | E:2>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "long portal fetched by SQL, then paged",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | Q:fetch:p1 | E:2>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "long portal closed by SQL",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | Q:close:p1 | Q:commit | CS:s1 S",
+    ),
+    (
+        "long portal paged behind a write in its block",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | Q:W1:1 | E:2>p1 S | E>p1 S | Q:commit | CS:s1 S",
+    ),
+    (
+        "long portal in a block that fails",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | P:_:X1 S | E:2>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "long portal with a Bind that takes its name",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | B:s1:I1>p1 S | Q:rollback | CS:s1 S",
+    ),
+    (
+        "long portal run behind its commit",
+        "Q:begin | P:s1:R5:t B:s1:I0>p1 E:2>p1 S | E:2>p1 S | Q:commit + E:2>p1 S | CS:s1 S",
+    ),
+    (
+        "long unnamed portal paged in a block opened in the same write",
+        "Q:begin + P:_:R5:t B:_:I0 DP E:2 S | E:2 S | E:2 S | E:2 S | E:2 S | E S | Q:commit",
+    ),
+    (
+        "long portal bound at a Flush, then paged",
+        "Q:begin | P:_:R5:t B:_:I0>p1 DP>p1 H | E:2>p1 H | E:2>p1 H | CP>p1 S | Q:commit",
+    ),
     (
         "parameter no integer parses from",
         "P:_:R1:t B:_:x E S | P:_:R1 B:_:x E S | P:_:R1:t B:_:I0 E S",

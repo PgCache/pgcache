@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use super::CacheDispatch;
+use crate::cache::portal_snapshot::KeptQuery;
 use crate::cache::types::{ReadFacts, RlsRelations, WriteTargetMap};
 use crate::pg::Lsn;
 use crate::query::SessionKey;
@@ -49,6 +50,15 @@ impl CacheDispatchHandle {
     /// `None` if the cache is down/restarting.
     pub fn rls_relations(&self) -> Option<Arc<RlsRelations>> {
         self.rx.borrow().as_ref().map(CacheDispatch::rls_relations)
+    }
+
+    /// Count a kept read of `query` that origin finished: the client read
+    /// past the rows the cache kept (ADR-077). Nothing to count while the
+    /// cache is down.
+    pub(crate) fn growth_vote(&self, query: KeptQuery) {
+        if let Some(dispatch) = self.rx.borrow().as_ref() {
+            dispatch.growth_vote(query);
+        }
     }
 
     /// The read facts of a Ready registered query in the current generation,

@@ -22,7 +22,9 @@ use tokio_util::{
 use tracing::{debug, error, instrument, trace, warn};
 
 use super::block_snapshot::BlockSnapshot;
-use super::cache_batch::{BatchEnd, CacheSlot, Dispatched, ExtendedServing, ServingSlot};
+use super::cache_batch::{
+    BatchEnd, CacheSlot, Dispatched, ExtendedServing, PageOrigin, PageSlot, ServingSlot,
+};
 use super::extended_buffer::session_reply_effect;
 use super::request_transaction::RequestLanding;
 use super::session::Session;
@@ -225,15 +227,22 @@ async fn handle_connection(
 
                 let (msg, pipeline, serving) = match slot.dispatch() {
                     Dispatched::Read(msg, pipeline, serving) => (msg, pipeline, serving),
-                    Dispatched::Page(parts) => {
+                    Dispatched::Page(PageSlot { parts, mut origin }) => {
                         let Some(dispatch) = dispatch_handle.current() else {
                             // The stored rows went with the cache database.
+                            if let Some(origin) = origin {
+                                debug!("cache unavailable; origin answers a stored portal's page");
+                                state.page_origin_answer(*origin);
+                                continue;
+                            }
                             debug!("cache unavailable with stored portal pages to read; closing");
                             let _ = socket.write_all(SERVE_ERROR_MSG).await;
                             break;
                         };
                         let job = PageJob {
                             parts,
+                            proof: origin.as_mut().and_then(|origin| origin.proof.take()),
+                            origin_answers: origin.is_some(),
                             output_settings: state
                                 .session_settings
                                 .output_settings(state.in_transaction()),
@@ -247,7 +256,7 @@ async fn handle_connection(
                                 &mut origin_framed_read,
                                 &mut origin_write,
                                 &reply_slot,
-                                ServingSlot::Page,
+                                ServingSlot::Page(origin),
                             )
                             .await
                         {
@@ -427,6 +436,13 @@ async fn handle_connection(
 
                 let reply_tx = reply_slot.sender();
                 let timing = state.telemetry.cache_timing_dispatch(session_key);
+                // A block keeps origin's portal past the proxy's own Sync;
+                // the slot can be queued ahead of the reply that opens one.
+                let pipeline = pipeline.map(|mut pipeline| {
+                    pipeline.rest_on_origin &=
+                        state.transaction_status == TransactionStatus::InTransaction;
+                    pipeline
+                });
 
                 // Lease the owned write half to the worker for this query.
                 let proxy_msg = ProxyMessage {
@@ -686,6 +702,7 @@ impl ConnectionState {
             request_landing: RequestLanding::default(),
             name_resolution_unanswered: false,
             block_snapshot: BlockSnapshot::default(),
+            portal_probe: None,
             close_requested: false,
             proxy_mode: ProxyMode::Read,
             proxy_status: ProxyStatus::Normal,
@@ -1015,15 +1032,20 @@ impl ConnectionState {
     /// If the cache indicates error or needs forwarding, send the query to
     /// origin instead.
     pub(super) fn handle_cache_outcome(&mut self, outcome: CacheOutcome, serving: ServingSlot) {
-        if matches!(serving, ServingSlot::Page) {
-            self.page_outcome_handle(outcome);
-            return;
-        }
+        let serving = match serving {
+            ServingSlot::Page(origin) => {
+                self.page_outcome_handle(outcome, origin);
+                return;
+            }
+            serving @ (ServingSlot::Simple | ServingSlot::Extended(_)) => serving,
+        };
         trace!(
             "net: cache→proxy reply={}",
             match &outcome {
                 CacheOutcome::Complete(_) => "Complete",
                 CacheOutcome::Kept(..) => "Kept",
+                CacheOutcome::Prefix(..) => "Prefix",
+                CacheOutcome::Unproven => "Unproven",
                 CacheOutcome::Forward(_, _) => "Forward",
                 CacheOutcome::Error(_) => "Error",
                 CacheOutcome::Abandon => "Abandon",
@@ -1033,6 +1055,30 @@ impl ConnectionState {
             CacheOutcome::Complete(timing) => self.cache_hit_settle(timing, serving, None),
             CacheOutcome::Kept(stored, timing) => {
                 self.cache_hit_settle(timing, serving, Some(stored));
+            }
+            CacheOutcome::Prefix(stored, buf, timing) => match serving {
+                ServingSlot::Extended(mut extended) => match extended.portal.take() {
+                    Some(portal) => {
+                        debug!("origin holds the portal for the rows past those stored");
+                        self.prefix_settle(stored, buf.freeze(), timing, extended, portal);
+                    }
+                    None => {
+                        self.cache_reply_forward(
+                            buf,
+                            Some(timing),
+                            ServingSlot::Extended(extended),
+                        );
+                    }
+                },
+                serving @ (ServingSlot::Simple | ServingSlot::Page(_)) => {
+                    self.cache_reply_forward(buf, Some(timing), serving);
+                }
+            },
+            // Only a page is left unread, and pages are settled above.
+            CacheOutcome::Unproven => {
+                crate::metrics::handles().query.cache_error.increment(1);
+                self.egress.cache_done();
+                self.close_requested = true;
             }
             CacheOutcome::Error(buf) => {
                 crate::metrics::handles().query.cache_error.increment(1);
@@ -1081,7 +1127,7 @@ impl ConnectionState {
         self.egress.cache_done();
         match serving {
             ServingSlot::Simple => self.session.simple_query(false),
-            ServingSlot::Page => {}
+            ServingSlot::Page(_) => {}
             ServingSlot::Extended(ExtendedServing {
                 parse_statement,
                 portal,
@@ -1111,23 +1157,71 @@ impl ConnectionState {
         }
     }
 
-    /// Settle the pages of stored portals. They have no fallback: a failure
-    /// has sent the client an error, and the connection closes.
-    fn page_outcome_handle(&mut self, outcome: CacheOutcome) {
-        self.egress.cache_done();
-        if let CacheOutcome::Complete(_) = outcome {
-            crate::metrics::handles().query.cache_hit.increment(1);
-            self.proxy_mode = if self.egress.cache_pending() {
-                ProxyMode::OriginDrain
-            } else if self.extended.held.is_some() {
-                ProxyMode::OriginSettle
-            } else {
-                ProxyMode::Read
-            };
-            return;
+    /// Settle the pages of stored portals. A page left unread, with
+    /// nothing sent, is origin's to answer when origin holds the portal
+    /// too (`origin`). Any other failure has sent the client an error, and
+    /// the connection closes.
+    fn page_outcome_handle(&mut self, outcome: CacheOutcome, origin: Option<Box<PageOrigin>>) {
+        match (outcome, origin) {
+            (CacheOutcome::Complete(_), origin) => {
+                self.egress.cache_done();
+                crate::metrics::handles().query.cache_hit.increment(1);
+                if let Some(origin) = &origin {
+                    self.session.portal_proven(&origin.portal);
+                    self.page_group_end();
+                }
+                self.proxy_mode = if self.egress.cache_pending() {
+                    ProxyMode::OriginDrain
+                } else if self.extended.held.is_some() {
+                    ProxyMode::OriginSettle
+                } else {
+                    ProxyMode::Read
+                };
+            }
+            (CacheOutcome::Unproven, Some(origin)) => self.page_origin_answer(*origin),
+            (_, _) => {
+                self.egress.cache_done();
+                crate::metrics::handles().query.cache_error.increment(1);
+                self.close_requested = true;
+            }
         }
-        crate::metrics::handles().query.cache_error.increment(1);
-        self.close_requested = true;
+    }
+
+    /// A page origin could have answered was read, and its unit's end was
+    /// held for it: when the page was the last of the unit and a Sync ends
+    /// it, the proxy ends the group itself if origin holds none of it.
+    fn page_group_end(&mut self) {
+        if self.extended.unit.frames.is_empty()
+            && matches!(self.extended.held, Some(UnitEnd::Sync(_)))
+            && !self.egress.cache_pending()
+            && self.local_ready_possible()
+        {
+            self.extended.held = None;
+            self.local_ready_push();
+        }
+    }
+
+    /// Leave the frames a page slot was to answer to origin, which holds
+    /// their portal too: nothing of the page was sent. Origin skips the
+    /// rows the client has, and the frames go back to the head of their
+    /// unit, whose end was held.
+    pub(super) fn page_origin_answer(&mut self, origin: PageOrigin) {
+        self.egress.cache_done();
+        crate::metrics::handles().query.cache_miss.increment(1);
+        if origin.position == 0 {
+            self.session.portal_sent(&origin.portal);
+        } else {
+            self.session
+                .portal_rest_to_origin(&origin.portal, origin.position);
+        }
+        let mut frames = origin.frames;
+        frames.extend(self.extended.unit.frames.drain(..));
+        self.extended.unit.frames = frames;
+        self.proxy_mode = if self.extended.held.is_some() {
+            ProxyMode::OriginSettle
+        } else {
+            ProxyMode::Read
+        };
     }
 
     /// Convert the serving `Cache` slot to an `Origin` slot in place and
@@ -1159,8 +1253,8 @@ impl ConnectionState {
                 let frames = self.batch_forward(serving, current_bytes.freeze());
                 self.origin_frames_write(frames, Some(slot));
             }
-            // Origin never held a stored portal: nothing can answer for it.
-            ServingSlot::Page => self.close_requested = true,
+            // Pages are settled by their own outcome, never forwarded here.
+            ServingSlot::Page(_) => self.close_requested = true,
         }
     }
 

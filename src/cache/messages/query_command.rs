@@ -122,6 +122,10 @@ pub struct RegisterRequest {
     /// them: its LIMIT cut to its Execute's row limit when the portal ends
     /// with the read. A pinned query needs what its own LIMIT says.
     pub rows_needed: Option<u64>,
+    /// Rows the read needs instead when the query's order is total: its
+    /// serve keeps that many of a longer result and leaves the rest to
+    /// origin (ADR-077).
+    pub rows_kept: Option<u64>,
     pub keying: Arc<KeyingSettings>,
     pub started_at: Instant,
     /// Writer sends subsumption result back so the dispatch can route the held request.

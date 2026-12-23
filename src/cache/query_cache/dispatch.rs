@@ -6,7 +6,7 @@ use std::time::Instant;
 use dashmap::Entry;
 use ecow::EcoString;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::bytes::BytesMut;
 use tracing::{debug, error, info, instrument, trace};
 
@@ -20,8 +20,9 @@ use crate::cache::messages::{
 };
 use crate::cache::mv::MvMeta;
 use crate::cache::mv_shape::ShapeGate;
+use crate::cache::portal_snapshot::KeptQuery;
 use crate::cache::privileges::PrivilegeCheck;
-use crate::cache::query::{RowLimit, SubstitutedQuery};
+use crate::cache::query::{RowLimit, SubstitutedQuery, limit_is_sufficient};
 use crate::cache::reference_settings;
 use crate::cache::refusals::Refusal;
 use crate::cache::reg_bucket::RegRateBucket;
@@ -83,6 +84,16 @@ async fn fault_coalesce_enqueue_delay() {
 #[cfg(not(feature = "fault-injection"))]
 async fn fault_coalesce_enqueue_delay() {}
 
+/// Kept reads of an entry's first rows left to origin before one asks for
+/// the result whole: what admits a query, for the same reason. The cost of
+/// loading it is worth paying for a read seen that often.
+fn growth_threshold(cfg: &DynamicConfig) -> u32 {
+    match cfg.cache_policy {
+        CachePolicy::Fifo => 1,
+        CachePolicy::Clock => cfg.admission_threshold.max(1),
+    }
+}
+
 /// The per-dispatch identity and decision inputs every decision arm reads.
 struct DispatchTarget {
     fingerprint: Fingerprint,
@@ -107,6 +118,14 @@ impl QueryRequest {
         } else {
             self.serve_limit().rows_needed()
         }
+    }
+
+    /// Rows the read needs when its serve may keep only the first `kept`
+    /// rows of the result: those and one more, which tells a longer result.
+    pub(super) fn rows_needed_kept(&self, kept: u64) -> Option<u64> {
+        self.limit
+            .count_capped(kept.saturating_add(1))
+            .rows_needed()
     }
 
     /// Whether the serve keeps what the portal's later Executes read
@@ -152,6 +171,11 @@ impl CacheDispatch {
     /// stale-high value.
     pub fn settled_lsn(&self) -> Lsn {
         Lsn::from_raw(self.state_view.settled_lsn.load(Ordering::Relaxed))
+    }
+
+    /// Count a kept read of `query` that origin answered or finished.
+    pub(crate) fn growth_vote(&self, query: KeptQuery) {
+        self.state_view.growth_vote(query);
     }
 
     /// The decode-stage receive cursor for this generation — the highest WAL
@@ -240,6 +264,7 @@ impl CacheDispatch {
         serve_tx: UnboundedSender<ServeJob>,
         state_view: Arc<CacheStateView>,
         cdc_connected: Arc<AtomicBool>,
+        watermark_nudge: Arc<Notify>,
     ) -> CacheResult<Self> {
         #[cfg(feature = "fault-injection")]
         fault::init();
@@ -268,6 +293,7 @@ impl CacheDispatch {
             dynamic: settings.dynamic.clone(),
             waiting: Arc::new(CoalesceQueue::new()),
             cdc_connected,
+            watermark_nudge,
             reg_bucket,
         })
     }
@@ -336,6 +362,7 @@ impl CacheDispatch {
                     timing,
                     pipeline,
                     transaction_status,
+                    kept_rows: None,
                 };
                 self.query_dispatch_logged(request).await;
             }
@@ -371,10 +398,11 @@ impl CacheDispatch {
         let Some((session_key, fingerprint)) = self.identity_resolve(&msg, &cfg).await else {
             return msg.forward();
         };
-        let target = self.dispatch_target(fingerprint, msg.rows_needed(), &cfg);
         trace!("{fingerprint}");
 
         let mut cache_entry = self.entry_lookup_timed(fingerprint);
+        let rows_needed = self.rows_needed_route(&msg, cache_entry.as_ref(), &cfg);
+        let target = self.dispatch_target(fingerprint, rows_needed, &cfg);
         // Stamp lookup_complete uniformly across all paths so `lookup_seconds`
         // means "proxy dispatch → cache state lookup done." Path-specific
         // post-lookup work is captured by dedicated histograms
@@ -570,6 +598,59 @@ impl CacheDispatch {
         }
     }
 
+    /// Rows of the query's result the read of `msg` needs of `entry`. A read
+    /// whose serve keeps the first rows needs those, until the entry's kept
+    /// reads have been left to origin often enough: then it needs the
+    /// result whole, up to the portal row cap, and an entry short of that
+    /// is repopulated (ADR-077).
+    fn rows_needed_route(
+        &self,
+        msg: &QueryRequest,
+        entry: Option<&CachedQueryView>,
+        cfg: &DynamicConfig,
+    ) -> Option<u64> {
+        let Some(kept) = self.kept_rows(msg, entry) else {
+            return msg.rows_needed();
+        };
+        let votes = entry.map_or(0, |entry| entry.growth_votes);
+        if votes >= growth_threshold(cfg) && !self.state_view.throttled() {
+            msg.rows_needed_kept(self.state_view.portal_snapshots.max_rows)
+        } else {
+            msg.rows_needed_kept(kept)
+        }
+    }
+
+    /// Rows the serve of `msg` keeps of a longer result, leaving the rest
+    /// to origin (ADR-077). `None` keeps the whole result: the cache holds
+    /// it, within the portal row cap, and needs nothing of origin. A serve
+    /// keeps the first rows only of a result the entry holds part of, or
+    /// one that outgrew the row cap; the proxy can bind the portal on
+    /// origin, and the query's order is total, so its first rows are the
+    /// same rows there.
+    fn kept_rows(&self, msg: &QueryRequest, entry: Option<&CachedQueryView>) -> Option<u64> {
+        let entry = entry?;
+        let serving = entry.serving.as_ref()?;
+        if !serving.read_facts.order_total {
+            return None;
+        }
+        let kept = self.kept_rows_offered(msg)?;
+        let whole = limit_is_sufficient(serving.max_limit, msg.rows_needed());
+        let over_cap = entry.over_cap_forwards > 0 && self.over_cap_possible(msg.limit);
+        (!whole || over_cap).then_some(kept)
+    }
+
+    /// Rows the serve of `msg` would keep of a longer result if the query's
+    /// order is total.
+    pub(super) fn kept_rows_offered(&self, msg: &QueryRequest) -> Option<u64> {
+        let pipeline = msg.pipeline.as_ref()?;
+        if !pipeline.rest_on_origin || !msg.portal_keep() {
+            return None;
+        }
+        self.state_view
+            .portal_snapshots
+            .kept_rows(pipeline.portal_run)
+    }
+
     /// The first entry lookup, timed into `lookup_latency`.
     fn entry_lookup_timed(&self, fingerprint: Fingerprint) -> Option<CachedQueryView> {
         let lookup_start = Instant::now();
@@ -594,7 +675,7 @@ impl CacheDispatch {
         &self,
         target: &DispatchTarget,
         entry: Option<&CachedQueryView>,
-        msg: QueryRequest,
+        mut msg: QueryRequest,
     ) -> CacheResult<()> {
         let fingerprint = target.fingerprint;
         let Some((generation, serving)) =
@@ -619,10 +700,17 @@ impl CacheDispatch {
         if !self.privilege_gate(&msg.effective_role, &serving.read_facts.privilege_needs) {
             return msg.forward();
         }
+        // The entry may be another registration than the one the rows
+        // needed were worked out against.
+        let kept_rows = self.kept_rows(&msg, entry);
+        // A result that outgrew the row cap is not stored whole again for
+        // the reads the mark counts: one that can keep its first rows does,
+        // the others go to origin.
         if msg.portal_keep()
             && entry.is_some_and(|entry| entry.over_cap_forwards > 0)
             && self.over_cap_possible(msg.limit)
             && self.state_view.over_cap_forward_take(fingerprint)
+            && kept_rows.is_none()
         {
             crate::metrics::handles()
                 .cache
@@ -631,6 +719,14 @@ impl CacheDispatch {
             self.metrics_miss_record(fingerprint);
             return msg.forward();
         }
+        if msg.portal_keep()
+            && kept_rows.is_none()
+            && !limit_is_sufficient(serving.max_limit, msg.rows_needed())
+        {
+            self.metrics_miss_record(fingerprint);
+            return msg.forward();
+        }
+        msg.kept_rows = kept_rows;
         self.metrics_hit_record(fingerprint);
         self.clock_reference_set(target.input.cache_policy, &fingerprint);
         self.hit_serve(
@@ -781,6 +877,7 @@ impl CacheDispatch {
                         serving: None,
                         referenced: false,
                         over_cap_forwards: 0,
+                        growth_votes: 0,
                         // Writer fills this in after resolution/classification.
                         mv: MvMeta::new(ShapeGate::Skip, None),
                     });

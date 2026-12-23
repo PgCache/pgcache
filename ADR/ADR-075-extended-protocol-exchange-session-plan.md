@@ -36,7 +36,7 @@ SQL names the same statements and portals as the protocol, so a statement's clas
 ## Consequences
 
 ### Positive
-- The harness reports no divergence over 284 client-shape scripts and 4,000 generated ones.
+- The harness reports no divergence over its client shapes and its generated scripts.
 - Reads prepared and executed across a Flush are served from the cache.
 - Pipelined clients get each reply on the request that asked for it.
 - A row-limited Execute whose group ends at a Sync outside a transaction block is answered by the cache, its first rows then PortalSuspended as origin sends them: the Sync ends the portal. Inside a block the cache also stores the rest and answers the portal's later Executes (ADR-076). Behind a Flush it goes to origin, as do a portal used twice and a wrong result-format count.

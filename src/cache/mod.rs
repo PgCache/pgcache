@@ -60,6 +60,8 @@ mod generation;
 #[cfg(feature = "proxy")]
 mod join_subsumers;
 #[cfg(feature = "proxy")]
+pub(crate) mod keepalive_exchange;
+#[cfg(feature = "proxy")]
 pub(crate) mod memo;
 #[cfg(feature = "proxy")]
 pub(crate) mod messages;
@@ -71,6 +73,8 @@ pub(crate) mod output_settings;
 #[cfg(feature = "proxy")]
 mod population_pool;
 #[cfg(feature = "proxy")]
+pub(crate) mod portal_proof;
+#[cfg(feature = "proxy")]
 pub(crate) mod portal_snapshot;
 #[cfg(feature = "proxy")]
 pub(crate) mod pressure;
@@ -79,6 +83,8 @@ pub(crate) mod privileges;
 pub mod query;
 #[cfg(feature = "proxy")]
 mod query_cache;
+#[cfg(feature = "proxy")]
+pub(crate) mod recent_commits;
 #[cfg(feature = "proxy")]
 pub(crate) mod reference_settings;
 #[cfg(feature = "proxy")]
@@ -121,9 +127,11 @@ pub use mv::{
 };
 pub use mv_shape::{ShapeGate, shape_classify};
 #[cfg(feature = "proxy")]
-pub use portal_snapshot::{PortalSnapshot, PortalTake, StoredPortal};
+pub use portal_snapshot::{KeptQuery, PortalSnapshot, PortalTake, StoredPortal};
 #[cfg(feature = "proxy")]
-pub use query_cache::{CacheDispatchHandle, CacheDispatchPublisher, CacheDispatchUpdater, PageJob};
+pub use query_cache::{
+    CacheDispatchHandle, CacheDispatchPublisher, CacheDispatchUpdater, PageJob, PageProof,
+};
 #[cfg(feature = "proxy")]
 pub use reply::{Delivery, ReplySender, ReplySlot};
 #[cfg(feature = "proxy")]

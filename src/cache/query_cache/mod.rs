@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use ecow::EcoString;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::bytes::BytesMut;
 
@@ -12,7 +13,8 @@ use super::messages::{
 };
 use super::mv::MvServe;
 use super::output_settings::OutputSettings;
-use super::portal_snapshot::PagePart;
+use super::portal_proof::{OriginRead, ReadStamp};
+use super::portal_snapshot::{KeptQuery, PagePart};
 use super::query::{RequestQuery, RowLimit};
 use super::reg_bucket::RegRateBucket;
 use super::reply::ReplySender;
@@ -75,6 +77,8 @@ pub struct QueryRequest {
     pub pipeline: Option<PipelineContext>,
     /// The client's transaction status for the trailing ReadyForQuery.
     pub transaction_status: TransactionStatus,
+    /// Set by the dispatch of a hit: see [`ServeRequest::kept_rows`].
+    pub kept_rows: Option<u64>,
 }
 
 /// Request sent to cache serve for executing cached queries.
@@ -109,6 +113,10 @@ pub struct ServeRequest {
     /// The portal outlives this request: the serve keeps what the portal's
     /// later Executes read (ADR-076), and `limit` is the query's own.
     pub portal_keep: bool,
+    /// Most rows the serve keeps of the result when it may leave the rest
+    /// to origin; a longer result keeps this many and sends nothing
+    /// (ADR-077). `None` keeps the whole result.
+    pub kept_rows: Option<u64>,
     /// Whether the serve path should append ReadyForQuery after this execute's
     /// response (the trailing execute of a Sync-terminated dispatch).
     pub emit_rfq: bool,
@@ -156,12 +164,25 @@ pub enum ServeJob {
 /// Frames on stored portals answered from their snapshots (ADR-076).
 pub struct PageJob {
     pub parts: Vec<PagePart>,
+    /// Set for the first page of a portal origin holds too: the page is
+    /// read only once its rows are known to be origin's (ADR-077).
+    pub proof: Option<PageProof>,
+    /// Origin holds the page's portal too and answers if the page is not
+    /// read: a page that cannot be read is handed back with nothing sent.
+    pub origin_answers: bool,
     /// The client's rendering settings now: each page renders under the
     /// settings current when it is fetched.
     pub output_settings: Arc<OutputSettings>,
     pub client_socket: ClientSocket,
     pub reply_tx: ReplySender<CacheReply>,
     pub timing: QueryTiming,
+}
+
+/// What tells whether a stored portal's rows are the first rows of origin's.
+pub struct PageProof {
+    pub query: KeptQuery,
+    pub stamp: ReadStamp,
+    pub read: OriginRead,
 }
 
 impl ServeJob {
@@ -188,6 +209,9 @@ pub struct CacheDispatch {
     /// CDC-liveness flag (set by the CDC thread). While CDC is down, queries are
     /// forwarded to origin rather than served from cache, to avoid stale reads.
     cdc_connected: Arc<AtomicBool>,
+    /// Prompts the CDC thread for a keepalive from origin's sender: what a
+    /// first page waits on to learn where the stream stands (ADR-077).
+    watermark_nudge: Arc<Notify>,
     /// PGC-277 prototype: caps the new-registration admit rate.
     reg_bucket: Arc<RegRateBucket>,
 }

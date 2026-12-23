@@ -7,15 +7,22 @@
 //! frames ahead go to origin ending in a Flush of the proxy's own, and the
 //! rest waits for their replies, so an error among them skips the stored
 //! portal's frames as origin would skip them.
+//!
+//! A portal whose first rows the cache stored is origin's too (ADR-077).
+//! The stored rows answer its Executes that end within them, the first
+//! only once the rows are known to be origin's; any other Execute, and its
+//! Close, go to origin, which first skips the rows the client has.
 
+use ecow::EcoString;
 use smallvec::SmallVec;
 use tokio_util::bytes::{Bytes, BytesMut};
 use tracing::trace;
 
 use super::ConnectionState;
-use super::cache_batch::CacheSlot;
+use super::cache_batch::{CacheSlot, PageOrigin, PageSlot};
 use super::extended_buffer::{FLUSH_MESSAGE, OriginFrames};
 use super::unit::{PortalUse, UnitEnd, frame_portal_use, frames_stored_use};
+use crate::cache::PageProof;
 use crate::cache::portal_snapshot::{PagePart, PageRows};
 use crate::pg::protocol::backend::TransactionStatus;
 use crate::pg::protocol::encode::{
@@ -31,6 +38,18 @@ pub(super) enum StoredPlan {
     Plan(UnitEnd),
     /// The unit is answered, or held until what is ahead of it is.
     Taken,
+}
+
+/// The frames at a unit's head that stored rows answer.
+#[derive(Default)]
+struct StoredRun {
+    /// How many frames.
+    len: usize,
+    parts: Vec<PagePart>,
+    /// The one portal the frames name, when origin holds it too and rows
+    /// are to be read: how far the client had read it, and what tells
+    /// whether its rows are origin's, for its first page.
+    origin: Option<(EcoString, u64, Option<PageProof>)>,
 }
 
 /// The CommandComplete of a read that returned `rows` rows.
@@ -54,7 +73,7 @@ impl ConnectionState {
             }
             let at = frames_stored_use(
                 self.extended.unit.frames.iter().map(|frame| &frame[..]),
-                |name| self.session.portal_stored(name).is_some(),
+                |name, frame| self.stored_frame_answerable(name, frame),
             );
             match at {
                 None => return StoredPlan::Plan(end),
@@ -90,18 +109,27 @@ impl ConnectionState {
     fn stored_run_answer(&mut self, end: UnitEnd) -> Option<UnitEnd> {
         self.deferred_close_completes_flush();
         let mut frames = std::mem::take(&mut self.extended.unit.frames);
-        let run = frames
-            .iter()
-            .take_while(|frame| self.stored_frame_named(frame).is_some())
-            .count();
-        let rest: SmallVec<[Bytes; 6]> = frames.drain(run..).collect();
-        let mut parts = Vec::with_capacity(run);
-        for frame in &frames {
-            if let Some(part) = self.stored_frame_answer(frame) {
-                parts.push(part);
-            }
+        let StoredRun { len, parts, origin } = self.stored_run_build(&frames);
+        let rest: SmallVec<[Bytes; 6]> = frames.drain(len..).collect();
+        trace!("net: {len} frames on stored portals answered from the cache");
+
+        if let Some((portal, position, proof)) = origin {
+            // Origin answers the run if the page is not read, so the
+            // unit's end waits for the page.
+            self.egress.cache_push(CacheSlot::Page(PageSlot {
+                parts,
+                origin: Some(Box::new(PageOrigin {
+                    portal,
+                    position,
+                    frames,
+                    proof,
+                })),
+            }));
+            self.proxy_mode = ProxyMode::OriginDrain;
+            self.extended.unit.frames = rest;
+            self.extended.held = Some(end);
+            return None;
         }
-        trace!("net: {run} frames on stored portals answered from the cache");
 
         match end {
             UnitEnd::Sync(sync) if rest.is_empty() => {
@@ -128,6 +156,95 @@ impl ConnectionState {
                 Some(end)
             }
         }
+    }
+
+    /// Answer the frames at the head of `frames` that stored rows answer.
+    /// The first page of a portal origin holds too is a run of that
+    /// portal's frames alone, ended by the page's Execute.
+    fn stored_run_build(&mut self, frames: &[Bytes]) -> StoredRun {
+        let mut run = StoredRun::default();
+        // The portal the run's frames name while they name one alone, and
+        // how far the client had read it.
+        let mut sole: Option<(&str, u64)> = None;
+        let mut proof = None;
+        for frame in frames {
+            let Some((name, position)) = self
+                .stored_frame_named(frame)
+                .filter(|name| self.stored_frame_answerable(name, frame))
+                .and_then(|name| Some((name, self.session.portal_stored(name)?.position)))
+            else {
+                break;
+            };
+            let same = sole.is_some_and(|(portal, _)| portal == name);
+            let first = self.stored_first_page_proof(name, frame);
+            if first.is_some() && run.len > 0 && !same {
+                break;
+            }
+            if run.len == 0 {
+                sole = Some((name, position));
+            } else if !same {
+                sole = None;
+            }
+            if let Some(part) = self.stored_frame_answer(frame) {
+                run.parts.push(part);
+            }
+            run.len += 1;
+            if first.is_some() {
+                proof = first;
+                break;
+            }
+        }
+        let pages = run
+            .parts
+            .iter()
+            .any(|part| matches!(part, PagePart::Rows(_)));
+        run.origin = sole
+            .filter(|(name, _)| {
+                pages
+                    && self
+                        .session
+                        .portal_stored(name)
+                        .is_some_and(|stored| stored.origin.is_some())
+            })
+            .map(|(name, position)| (name.into(), position, proof));
+        run
+    }
+
+    /// Whether the proxy answers `frame` on the stored portal `name`. Of a
+    /// portal origin holds too it answers a Describe, and an Execute that
+    /// ends within the stored rows.
+    fn stored_frame_answerable(&self, name: &str, frame: &[u8]) -> bool {
+        let Some(stored) = self.session.portal_stored(name) else {
+            return false;
+        };
+        let Some(rest) = &stored.origin else {
+            return true;
+        };
+        match frame.first() {
+            Some(b'D') => true,
+            Some(b'E') => {
+                let max_rows = parse_execute_message(frame).map_or(0, |parsed| parsed.max_rows);
+                rest.read.is_some() && stored.answers(max_rows)
+            }
+            _ => false,
+        }
+    }
+
+    /// What tells whether the stored rows of the portal `name` are
+    /// origin's, when `frame` is the first Execute of them.
+    fn stored_first_page_proof(&self, name: &str, frame: &[u8]) -> Option<PageProof> {
+        if frame.first() != Some(&b'E') {
+            return None;
+        }
+        let rest = self.session.portal_stored(name)?.origin.as_ref()?;
+        if rest.proven {
+            return None;
+        }
+        Some(PageProof {
+            query: rest.query,
+            stamp: rest.stamp.clone(),
+            read: rest.read.clone()?,
+        })
     }
 
     /// The stored portal an Execute, a portal Describe or a portal Close
@@ -180,7 +297,10 @@ impl ConnectionState {
     /// page request was queued.
     fn stored_parts_push(&mut self, parts: Vec<PagePart>) -> bool {
         if parts.iter().any(|part| matches!(part, PagePart::Rows(_))) {
-            self.egress.cache_push(CacheSlot::Page(parts));
+            self.egress.cache_push(CacheSlot::Page(PageSlot {
+                parts,
+                origin: None,
+            }));
             self.proxy_mode = ProxyMode::OriginDrain;
             return true;
         }

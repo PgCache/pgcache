@@ -38,6 +38,31 @@ impl OriginSnapshot {
         ))
     }
 
+    /// Read a snapshot from the text form of `pg_snapshot`,
+    /// `xmin:xmax:xip,...`.
+    pub(crate) fn text_parse(text: &str) -> Option<Self> {
+        let mut fields = text.split(':');
+        let xmin = fields.next()?.parse().ok()?;
+        let xmax = fields.next()?.parse().ok()?;
+        let xip = fields
+            .next()?
+            .split(',')
+            .filter(|xid| !xid.is_empty())
+            .map(|xid| xid.parse().ok())
+            .collect::<Option<Vec<u64>>>()?;
+        fields.next().is_none().then(|| Self::new(xmin, xmax, xip))
+    }
+
+    /// The first xid not yet assigned when the snapshot was taken.
+    pub(crate) fn xmax(&self) -> u64 {
+        self.xmax
+    }
+
+    /// The transactions in progress when the snapshot was taken, ascending.
+    pub(crate) fn in_progress(&self) -> &[u64] {
+        &self.xip
+    }
+
     /// Whether the committed top-level transaction `xid` (32-bit, as pgoutput
     /// sends it) is visible to this snapshot.
     pub(crate) fn sees(&self, xid: u32) -> bool {
@@ -63,6 +88,21 @@ impl OriginSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_text_parse_reads_the_pg_snapshot_form() {
+        assert_eq!(
+            OriginSnapshot::text_parse("100:110:105,102"),
+            Some(OriginSnapshot::new(100, 110, vec![102, 105]))
+        );
+        assert_eq!(
+            OriginSnapshot::text_parse("100:100:"),
+            Some(OriginSnapshot::new(100, 100, vec![]))
+        );
+        for text in ["", "100", "100:110", "100:x:", "100:110:1:2", "100:110:a"] {
+            assert_eq!(OriginSnapshot::text_parse(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn test_sees_follows_xmin_xmax_and_xip() {

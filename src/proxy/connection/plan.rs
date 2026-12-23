@@ -7,12 +7,15 @@
 //! 2. a statement name in the unit is waiting on origin's answer to an
 //!    earlier Parse or Close, the client's or a Parse the proxy sent for a
 //!    statement origin lacked, or the unit uses a portal only the proxy
-//!    holds while origin owes a reply: the unit waits for it;
+//!    holds while origin owes a reply, or origin has yet to say where it
+//!    stood when it bound a portal the cache stored the first rows of: the
+//!    unit waits for it;
 //! 3. the unit uses a portal whose result the cache stored, outside a failed
 //!    block: the Executes, Describes and Closes of stored portals at its
 //!    head are answered from the cache, and frames ahead of one go to origin
 //!    ending in a Flush of the proxy's own, the rest waiting for their
-//!    replies (ADR-076);
+//!    replies (ADR-076). Of a portal origin holds too, only the Executes
+//!    that end within the stored rows are answered so (ADR-077);
 //! 4. origin holds part of the group: the unit goes to origin;
 //! 5. the proxy can answer every frame itself (Close of a statement origin
 //!    does not hold, Parse and Describe from a stored description);
@@ -20,7 +23,9 @@
 //!    slot each, a miss sending it and the rest to origin; one with a row
 //!    limit inside a block keeps what its portal's later frames read. A Bind
 //!    of a cacheable read that no frame runs, at a Flush or at a Sync inside
-//!    a block, is one slot that stores the portal's result (ADR-076);
+//!    a block, is one slot that stores the portal's result (ADR-076). A
+//!    slot that stored the first rows of a longer result sends its Bind to
+//!    origin and holds its Execute as a unit of its own (ADR-077);
 //! 7. only statements are parsed, described or closed, at a Flush: the unit
 //!    goes to origin ending in a Sync of the proxy's own, so origin is at
 //!    rest for what the client sends next;

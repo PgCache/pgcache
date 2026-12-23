@@ -260,21 +260,49 @@ async fn test_row_limit_above_the_row_count_loads_the_whole_result() -> Result<(
     Ok(())
 }
 
-/// Inside a block a row-limited Execute leaves its portal open, and the
-/// portal can be read to its end: the cache loads every row.
-#[tokio::test]
-async fn test_row_limit_inside_a_block_loads_the_whole_result() -> Result<(), Error> {
-    let mut ctx = context_unread(8).await?;
-    let request: Request = vec![
+/// `sql` from row 1, run for two rows inside a block.
+fn read_in_block(sql: &str) -> Result<Request, Error> {
+    Ok(vec![
         query_message_build("begin")?,
-        parse()?,
+        parse_message_build("", sql, &[23])?,
         bind(b"1")?,
         execute(2)?,
         sync_message_build()?,
         query_message_build("rollback")?,
-    ];
-    request_warm(&mut ctx, &request).await?;
+    ])
+}
+
+/// Inside a block a row-limited Execute leaves its portal open, and the
+/// portal can be read to its end. Over a total order the cache keeps four
+/// pages of the result and leaves the rest to origin, so it loads those
+/// rows and the one more that tells a longer result (ADR-077).
+#[tokio::test]
+async fn test_row_limit_inside_a_block_caps_what_the_cache_loads_at_the_rows_kept()
+-> Result<(), Error> {
+    let mut ctx = context_unread(20).await?;
+    request_warm(&mut ctx, &read_in_block(READ)?).await?;
+    assert_eq!(cached_ids(&ctx).await?, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    Ok(())
+}
+
+/// A result within the rows kept is loaded whole.
+#[tokio::test]
+async fn test_row_limit_inside_a_block_loads_the_whole_result() -> Result<(), Error> {
+    let mut ctx = context_unread(8).await?;
+    request_warm(&mut ctx, &read_in_block(READ)?).await?;
     assert_eq!(cached_ids(&ctx).await?, [1, 2, 3, 4, 5, 6, 7, 8]);
+    Ok(())
+}
+
+/// Over an order that may leave rows tied the cache answers the whole
+/// portal, so it loads every row.
+#[tokio::test]
+async fn test_row_limit_inside_a_block_over_tied_rows_loads_the_whole_result() -> Result<(), Error>
+{
+    let mut ctx = context_unread(20).await?;
+    let read = "select id from rl_items where id >= $1 order by name";
+    request_warm(&mut ctx, &read_in_block(read)?).await?;
+    assert_eq!(cached_ids(&ctx).await?.len(), 20);
     Ok(())
 }
 

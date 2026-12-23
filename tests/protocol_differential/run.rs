@@ -131,6 +131,7 @@ impl Values {
                     Sql::NameById
                     | Sql::QuantityById
                     | Sql::IdsFrom
+                    | Sql::IdsLong
                     | Sql::Arithmetic
                     | Sql::Touch
                     | Sql::Invalid
@@ -498,6 +499,13 @@ pub(crate) enum ReadAfterWrite {
     On,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeptPortals {
+    pub(crate) partial: u64,
+    pub(crate) pages: u64,
+    pub(crate) handovers: u64,
+}
+
 /// One origin and one proxy to replay scripts against.
 pub(crate) struct Harness {
     ctx: TestContext,
@@ -573,6 +581,7 @@ impl Harness {
                     Sql::NameById
                     | Sql::QuantityById
                     | Sql::IdsFrom
+                    | Sql::IdsLong
                     | Sql::Arithmetic
                     | Sql::Touch
                     | Sql::Invalid
@@ -601,9 +610,57 @@ impl Harness {
                 }
                 client.messages_send(&bytes).await?;
             }
+            self.long_read_warm(&mut client, values).await?;
             self.ctx.cache_settle().await?;
         }
         Ok(())
+    }
+
+    /// Have `client` read slot 0's `IdsLong` as a cursor does, a page of it
+    /// in a block: the cache loads the rows a serve keeps of it and one
+    /// more, and holds the result in part (ADR-077).
+    async fn long_read_warm(
+        &mut self,
+        client: &mut WireClient,
+        values: Values,
+    ) -> Result<(), Error> {
+        let messages = [
+            Message::Parse {
+                name: Name::Unnamed,
+                sql: Sql::IdsLong,
+                typed: true,
+            },
+            Message::Bind {
+                name: Name::Unnamed,
+                portal: Portal::P1,
+                parameter: Parameter::IntText(0),
+                result_formats: Vec::new(),
+            },
+            Message::Execute {
+                portal: Portal::P1,
+                max_rows: Sql::KEPT_PAGE,
+            },
+            Message::Sync,
+        ];
+        let mut bytes = Vec::new();
+        for message in &messages {
+            bytes.push(values.message_encode(message)?);
+        }
+        client.query("begin").await?;
+        client.messages_send(&bytes).await?;
+        client.query("commit").await?;
+        Ok(())
+    }
+
+    /// Portals stored in part, pages answered from stored portals, and
+    /// portals origin took over, so far.
+    pub(crate) async fn kept_portals(&mut self) -> Result<KeptPortals, Error> {
+        let metrics = self.ctx.metrics().await?;
+        Ok(KeptPortals {
+            partial: metrics.cache_portal_snapshot_partial,
+            pages: metrics.cache_portal_snapshot_pages,
+            handovers: metrics.cache_portal_snapshot_handovers,
+        })
     }
 
     /// What origin's backend `pid` holds once it should be at rest, or

@@ -51,6 +51,11 @@ pub(super) enum ProbeKind {
     /// An empty query: origin drops an unnamed statement the client no
     /// longer has.
     UnnamedRelease,
+    /// `SELECT pg_current_snapshot()` ahead of the Bind of a portal the
+    /// cache stored the first rows of (ADR-077).
+    PortalSnapshot,
+    /// `SELECT pg_current_wal_insert_lsn()` behind that Bind.
+    PortalLsn,
 }
 
 /// The columns of a probe's one `DataRow`; `None` is SQL NULL.

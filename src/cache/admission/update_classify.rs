@@ -211,7 +211,7 @@ fn window_is_row_level(select: Select<'_>) -> bool {
 }
 
 /// The column an ORDER BY item ranks by, through an output name or position.
-fn order_key<'s>(
+pub(super) fn order_key<'s>(
     bound: &'s ResolvedQuery,
     clause: OrderBy<'s>,
     select: Select<'s>,

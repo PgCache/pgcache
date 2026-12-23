@@ -229,26 +229,47 @@ impl ConnectionState {
     }
 
     /// What brings the portal called `name` onto origin, when the cache ran
-    /// it and origin never saw its Bind.
+    /// it and origin never saw its Bind, or puts origin's own where the
+    /// client has read to, when the cache answered its first rows.
     pub(super) fn portal_bring(&self, name: &str) -> Option<PortalBring> {
         let (portal, statement) = self
             .session
             .portal_statement(name)
-            .filter(|(portal, _)| portal.local_only)?;
+            .filter(|(portal, _)| portal.proxy_answered())?;
         // A stored portal is part read: origin's runs past what the client
-        // has, on a newer snapshot than the stored rows came from. A row
-        // limit of 0 would run all of it, so one nothing was read of is not
-        // run at all.
+        // has. A row limit of 0 would run all of it, so one nothing was
+        // read of is not run at all.
         let execute_max_rows = match &portal.stored {
             None => Some(0),
             Some(stored) if stored.position == 0 => None,
             Some(stored) => Some(i32::try_from(stored.position).unwrap_or(i32::MAX)),
         };
+        // One only the proxy holds is bound now, on a newer snapshot than
+        // the stored rows came from.
+        let make = if portal.local_only {
+            Some((
+                frame_name_replace(&statement.parse_frame, 0, PORTAL_STATEMENT_NAME)?,
+                frame_name_replace(&portal.bind_frame, 1, PORTAL_STATEMENT_NAME)?,
+            ))
+        } else {
+            None
+        };
         Some(PortalBring {
-            parse: frame_name_replace(&statement.parse_frame, 0, PORTAL_STATEMENT_NAME)?,
-            bind: frame_name_replace(&portal.bind_frame, 1, PORTAL_STATEMENT_NAME)?,
+            make,
             execute_max_rows,
+            read_past: None,
         })
+    }
+
+    /// As [`portal_bring`](Self::portal_bring), for an Execute: one that
+    /// brings a portal origin holds reads past the rows the cache kept.
+    pub(super) fn portal_bring_read(&self, name: &str) -> Option<PortalBring> {
+        let mut bring = self.portal_bring(name)?;
+        bring.read_past = self
+            .session
+            .portal_stored(name)
+            .and_then(|stored| Some(stored.origin.as_ref()?.query));
+        Some(bring)
     }
 
     /// Bring a portal the cache ran onto origin ahead of client frames that
@@ -260,20 +281,34 @@ impl ConnectionState {
         };
         // A Bind that failed on an earlier connection use leaves the name.
         let close = statement_close_frame_build(PORTAL_STATEMENT_NAME);
-        frames.proxy_frame(Reply::CloseComplete, close.clone());
-        frames.proxy_frame(Reply::ParseComplete, bring.parse);
-        frames.proxy_frame(Reply::BindComplete, bring.bind);
+        let made = bring.make.is_some();
+        if let Some((parse, bind)) = bring.make {
+            frames.proxy_frame(Reply::CloseComplete, close.clone());
+            frames.proxy_frame(Reply::ParseComplete, parse);
+            frames.proxy_frame(Reply::BindComplete, bind);
+        }
         if let Some(max_rows) = bring.execute_max_rows {
             frames.proxy_frame(
                 Reply::ExecuteResult,
                 execute_frame_build(&need.name, max_rows),
             );
         }
-        frames.proxy_frame(Reply::CloseComplete, close);
+        if made {
+            frames.proxy_frame(Reply::CloseComplete, close);
+        }
         // In a failed block origin refuses the bring, and the portal stays
         // the proxy's for a rollback to a savepoint to bring back.
         if self.transaction_status != TransactionStatus::Failed {
             self.session.portal_sent(&need.name);
+            if !made {
+                crate::metrics::handles()
+                    .cache
+                    .portal_snapshot_handovers
+                    .increment(1);
+            }
+            if let Some(query) = bring.read_past {
+                self.dispatch_handle.growth_vote(query);
+            }
         }
     }
 

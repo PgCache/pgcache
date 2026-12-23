@@ -15,10 +15,12 @@ use super::extended_buffer::{
     SYNC_MESSAGE,
 };
 use super::session::StatementId;
-use crate::cache::CacheMessage;
+use super::unit::UnitEnd;
 use crate::cache::messages::{PipelineContext, slices_concat};
 use crate::cache::portal_snapshot::PagePart;
+use crate::cache::{CacheMessage, PageProof, StoredPortal};
 use crate::proxy::ProxyMode;
+use crate::timing::QueryTiming;
 
 /// What ends a batch the cache answers, which its last slot's reply and a
 /// fallback's frames to origin end with.
@@ -57,8 +59,30 @@ pub(super) enum CacheSlot {
         extended: Option<(PipelineContext, ExtendedServing)>,
     },
     /// Frames on stored portals, answered from their snapshots (ADR-076).
-    /// Origin never held those portals, so nothing gates or forwards it.
-    Page(Vec<PagePart>),
+    Page(PageSlot),
+}
+
+/// The answer to a run of frames on stored portals.
+pub(super) struct PageSlot {
+    pub(super) parts: Vec<PagePart>,
+    /// Set when origin can answer the run instead. Without it nothing
+    /// gates or forwards the slot: origin never held its portals. Boxed:
+    /// most slots have none, and the slot rides in the connection's future.
+    pub(super) origin: Option<Box<PageOrigin>>,
+}
+
+/// The one portal a page slot's frames name, which origin holds too for
+/// the rows past those the cache stored (ADR-077): origin answers the
+/// frames if the cache does not read the page.
+pub(super) struct PageOrigin {
+    pub(super) portal: EcoString,
+    /// Rows the client had been sent when the frames arrived.
+    pub(super) position: u64,
+    /// The slot's frames as the client sent them.
+    pub(super) frames: SmallVec<[Bytes; 6]>,
+    /// Set for the portal's first page, which is read only once its rows
+    /// are known to be origin's.
+    pub(super) proof: Option<PageProof>,
 }
 
 /// A slot that reached the head of the egress queue, taken apart.
@@ -67,7 +91,7 @@ pub(super) enum Dispatched {
     /// The message for the worker, the frames it answers, and what the
     /// outcome settles.
     Read(CacheMessage, Option<PipelineContext>, ServingSlot),
-    Page(Vec<PagePart>),
+    Page(PageSlot),
 }
 
 impl CacheSlot {
@@ -95,7 +119,7 @@ impl CacheSlot {
                 msg,
                 extended: Some((pipeline, serving)),
             } => Dispatched::Read(msg, Some(pipeline), ServingSlot::Extended(serving)),
-            Self::Page(parts) => Dispatched::Page(parts),
+            Self::Page(slot) => Dispatched::Page(slot),
         }
     }
 }
@@ -106,8 +130,9 @@ impl CacheSlot {
 pub(super) enum ServingSlot {
     Simple,
     Extended(ExtendedServing),
-    /// Pages of stored portals, which have no fallback.
-    Page,
+    /// Pages of stored portals, which only origin holding their portal too
+    /// can answer instead.
+    Page(Option<Box<PageOrigin>>),
 }
 
 /// What one Execute's Parse, Describe and Bind leave to settle: a hit
@@ -135,7 +160,15 @@ pub(super) struct DispatchContext {
 impl DispatchContext {
     /// Assemble a dispatch context from an entry and its cache candidate.
     /// `emit_rfq` carries the single trailing `ReadyForQuery` for the batch.
-    pub(super) fn build(entry: ExecuteEntry, candidate: CacheCandidate, emit_rfq: bool) -> Self {
+    /// `rest_on_origin` says origin can be sent the entry's Bind to hold
+    /// the portal for the rows past those the cache keeps, if the slot is
+    /// dispatched inside a block.
+    pub(super) fn build(
+        entry: ExecuteEntry,
+        candidate: CacheCandidate,
+        emit_rfq: bool,
+        rest_on_origin: bool,
+    ) -> Self {
         let prep = entry.prep;
         let lazy_parse = (!prep.has_parse).then_some(candidate.statement);
         let pipeline = PipelineContext {
@@ -145,6 +178,7 @@ impl DispatchContext {
             has_bind: prep.has_bind,
             emit_rfq,
             portal_run: candidate.portal_run,
+            rest_on_origin,
         };
         let msg = CacheMessage::QueryParameterized(
             BytesMut::new(),
@@ -171,6 +205,30 @@ impl DispatchContext {
     }
 }
 
+/// Split a slot's frames ahead of the Execute they end with, if they end
+/// with one.
+fn frames_execute_split(frames: Bytes) -> (Bytes, Option<Bytes>) {
+    let mut at = 0;
+    let mut last = None;
+    while let Some(len) = frames
+        .get(at + 1..at + 5)
+        .and_then(|len| len.first_chunk::<4>())
+        .and_then(|len| usize::try_from(u32::from_be_bytes(*len)).ok())
+    {
+        if frames.len() < at + 1 + len {
+            break;
+        }
+        last = Some(at);
+        at += 1 + len;
+    }
+    match last {
+        Some(start) if frames.get(start) == Some(&b'E') => {
+            (frames.slice(..start), Some(frames.slice(start..)))
+        }
+        Some(_) | None => (frames, None),
+    }
+}
+
 impl ConnectionState {
     /// Build a dispatch context per entry, queue them, and begin the first slot.
     /// The plan sends only units whose every entry has a candidate.
@@ -188,7 +246,9 @@ impl ConnectionState {
                 && let Some(candidate) = entry.candidate.take()
             {
                 self.extended.batch.clear();
-                self.cache_slot_begin(DispatchContext::build(entry, candidate, synced));
+                // Origin can hold the portal for the rest of a long result
+                // when the slot is the whole batch, inside a block (ADR-077).
+                self.cache_slot_begin(DispatchContext::build(entry, candidate, synced, true));
                 self.proxy_mode = ProxyMode::OriginDrain;
             }
             return;
@@ -205,6 +265,7 @@ impl ConnectionState {
                 entry,
                 candidate,
                 synced && i == last,
+                false,
             ));
         }
         if let Some(first) = contexts.pop_front() {
@@ -229,6 +290,53 @@ impl ConnectionState {
         } else {
             self.proxy_mode = ProxyMode::Read;
         }
+    }
+
+    /// The cache stored the first rows of the slot's result and sent
+    /// nothing: have origin hold the portal for the rest (ADR-077). The
+    /// slot's frames up to its Bind go to origin with a probe either side,
+    /// and its Execute waits for their answers as a unit of its own, which
+    /// the stored rows answer once they are known to be origin's.
+    pub(super) fn prefix_settle(
+        &mut self,
+        stored: StoredPortal,
+        frames: Bytes,
+        timing: QueryTiming,
+        serving: ExtendedServing,
+        portal: EcoString,
+    ) {
+        self.telemetry.origin_forward(Some(timing));
+        let slot = self
+            .egress
+            .cache_to_origin()
+            .unwrap_or_else(|| self.egress.origin_open());
+        let (head, execute) = frames_execute_split(frames);
+        let mut awaited = AwaitedReplies::default();
+        awaited.parses.extend(serving.parse_statement);
+        awaited.describes.extend(serving.describe);
+        let mut origin = OriginFrames::new(awaited);
+        if let Some(statement) = serving.lazy_parse {
+            self.origin_statement_ensure(&mut origin, statement);
+        }
+        origin.client_frames(head);
+        self.session.portal_store_origin(&portal, stored);
+        self.portal_probe_begin(portal);
+        match (execute, self.extended.batch_end) {
+            // A Bind alone at the client's Sync: the Sync ends it.
+            (None, BatchEnd::ClientSync) => {
+                origin.client_frames(Bytes::from_static(SYNC_MESSAGE.as_slice()));
+                self.proxy_mode = ProxyMode::Read;
+            }
+            (execute, end) => {
+                origin.proxy_sync();
+                self.extended.unit.frames = execute.into_iter().collect();
+                self.extended.held = (end == BatchEnd::ClientSync)
+                    .then(|| UnitEnd::Sync(Bytes::from_static(SYNC_MESSAGE.as_slice())));
+                self.proxy_mode = ProxyMode::OriginSettle;
+            }
+        }
+        self.origin_frames_write(origin, Some(slot));
+        self.portal_probe_end();
     }
 
     /// Forward the slot `serving` was, with `current_bytes` its frames, and

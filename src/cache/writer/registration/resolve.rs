@@ -12,9 +12,9 @@ use rootcause::Report;
 
 use super::{QueryResolution, WriterRegistration};
 use crate::cache::admission::{
-    AdmissionDepth, AdmissionQuery, CanonicalResolution, base_query_prepare, population_max_limit,
-    query_admission_analyze, query_decorrelate_checked, query_pushdown, query_resolve_canonical,
-    shape_gate_classify,
+    AdmissionDepth, AdmissionQuery, CanonicalResolution, base_query_prepare, order_total,
+    population_max_limit, query_admission_analyze, query_decorrelate_checked, query_pushdown,
+    query_resolve_canonical, shape_gate_classify,
 };
 use crate::cache::messages::RegisterRequest;
 use crate::cache::mv::{query_has_join, query_has_window};
@@ -517,7 +517,11 @@ impl WriterRegistration {
             return Err(CacheError::AliasStale.into());
         }
         let bound = query_pushdown(bound);
-        let user_max_limit = read_max_limit(&bound, user_max_limit, request.rows_needed);
+        let rows_needed = match request.rows_kept {
+            Some(rows) if order_total(&bound, &self.aggregate_functions) => Some(rows),
+            Some(_) | None => request.rows_needed,
+        };
+        let user_max_limit = read_max_limit(&bound, user_max_limit, rows_needed);
 
         bound
             .enum_order_dependence_check()
@@ -584,7 +588,7 @@ impl WriterRegistration {
             .record(uq_start.elapsed().as_secs_f64());
 
         let population = decorrelated.unwrap_or_else(|| Arc::clone(&bound));
-        let read_facts = Arc::new(ReadFacts::build(&bound));
+        let read_facts = Arc::new(ReadFacts::build(&bound, &self.aggregate_functions));
         Ok(QueryResolution {
             serve_shape,
             relation_oids,

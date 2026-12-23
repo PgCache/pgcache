@@ -251,8 +251,11 @@ impl WriterCdc {
                 self.commit_mark_handle(core, lsn, queued).await?;
                 None
             }
-            CdcCommand::KeepAliveMark { lsn } => {
+            CdcCommand::KeepAliveMark { lsn, answers } => {
                 self.keepalive_mark_handle(core, lsn).await?;
+                if let Some(ticket) = answers {
+                    core.state_view.keepalives.answer(ticket);
+                }
                 None
             }
         };
@@ -864,6 +867,7 @@ impl WriterCdc {
             commit_lsn: lsn,
             xid: core.frame_xid,
         });
+        core.state_view.recent_commits.record(core.frame_xid, lsn);
         core.batch_frames += 1;
         core.batch_last_lsn = lsn;
         core.frame_open = false;

@@ -48,6 +48,11 @@ pub(crate) enum Sql {
     IdByName,
     /// A read of several rows, for an Execute that stops part way.
     IdsFrom,
+    /// A read of more rows than a serve keeps of a portal read two rows a
+    /// page (ADR-077), for a cursor that pages past them. Written into
+    /// shapes only: drawn by the generator it would change the script every
+    /// seed names.
+    IdsLong,
     /// A read of no table, which the cache is never asked for.
     Arithmetic,
     /// A write that leaves its row as it was, so a script replays alike on
@@ -66,11 +71,12 @@ pub(crate) enum Sql {
 }
 
 impl Sql {
-    pub(crate) const ALL: [Sql; 10] = [
+    pub(crate) const ALL: [Sql; 11] = [
         Sql::NameById,
         Sql::QuantityById,
         Sql::IdByName,
         Sql::IdsFrom,
+        Sql::IdsLong,
         Sql::Arithmetic,
         Sql::Touch,
         Sql::Invalid,
@@ -85,6 +91,7 @@ impl Sql {
             Sql::QuantityById => "select quantity from items where id = $1",
             Sql::IdByName => "select id from items where name = $1",
             Sql::IdsFrom => "select id from items where id >= $1 order by id limit 3",
+            Sql::IdsLong => "select id from items where id >= $1 order by id limit 12",
             Sql::Arithmetic => "select $1::int4 + 1",
             Sql::Touch => "update items set quantity = quantity where id = $1",
             Sql::Invalid => "select missing from items where id = $1",
@@ -100,6 +107,7 @@ impl Sql {
             Sql::QuantityById => "R2",
             Sql::IdByName => "R3",
             Sql::IdsFrom => "R4",
+            Sql::IdsLong => "R5",
             Sql::Arithmetic => "U1",
             Sql::Touch => "W1",
             Sql::Invalid => "X1",
@@ -116,6 +124,7 @@ impl Sql {
             Sql::NameById
             | Sql::QuantityById
             | Sql::IdsFrom
+            | Sql::IdsLong
             | Sql::Arithmetic
             | Sql::Touch
             | Sql::Invalid
@@ -131,6 +140,7 @@ impl Sql {
             Sql::QuantityById
             | Sql::IdByName
             | Sql::IdsFrom
+            | Sql::IdsLong
             | Sql::Arithmetic
             | Sql::Touch
             | Sql::Invalid
@@ -140,13 +150,19 @@ impl Sql {
         }
     }
 
-    /// Whether a warm script has the read cached beforehand.
+    /// Whether a warm script has the read cached beforehand. `IdsLong` is
+    /// read by a cursor in a block instead, which leaves the cache its first
+    /// rows only: see [`Sql::KEPT_PAGE`].
     pub(crate) fn warmed(self) -> bool {
         matches!(
             self,
             Sql::NameById | Sql::QuantityById | Sql::IdByName | Sql::IdsFrom
         )
     }
+
+    /// The row limit a warm script's cursor reads `IdsLong` with, and the
+    /// shapes over it page by: four such pages are fewer rows than it has.
+    pub(crate) const KEPT_PAGE: u32 = 2;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

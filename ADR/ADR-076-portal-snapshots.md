@@ -1,7 +1,7 @@
 # ADR-076: Portal snapshots in the cache database
 
 ## Status
-Accepted. Amends ADR-075 (row-limited Executes).
+Accepted. Amends ADR-075 (row-limited Executes). Results the cache holds part of, or over the row cap, amended by ADR-077.
 
 ## Context
 An Execute with a row limit returns at most that many rows and leaves its portal open with the rest. Outside a transaction block the Sync ends the portal, so the cache answers the first rows and nothing more is ever asked for. Inside a block the portal outlives the Sync, and the client comes back for the next rows in later messages: pgjdbc with a fetch size, asyncpg cursors. A cursor may also bind its portal in a round trip of its own, ahead of a Flush (node-postgres) or of its own Sync in a block (tokio-postgres `bind`), so origin answers the Bind before any Execute exists. Those Executes go to origin, because a cache serve runs the query on a pooled cache-database connection, relays it and returns the connection: nothing is left to give the rest from.

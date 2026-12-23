@@ -2,9 +2,11 @@
 //! transaction block, or a Bind that none of its unit's frames run, is
 //! answered from the cache, which keeps the rest of the portal's result in a
 //! snapshot table and answers the portal's later Executes, Describes and
-//! Closes from it. Each case is replayed against
-//! origin and through the proxy, and the two must answer alike, command
-//! tags included.
+//! Closes from it. Of a result the cache holds only the first rows of, or
+//! one over the portal row cap, over a total order inside a block, the cache
+//! stores the first rows and origin holds the portal for the rest (ADR-077).
+//! Each case is replayed against origin and through the proxy, and the two
+//! must answer alike, command tags included.
 //!
 //! A response is written as its message tags, the SQLSTATE of its error,
 //! the first column of its rows and its command tags: `DDs[1,2]` is two
@@ -13,6 +15,8 @@
 #![cfg(feature = "fault-injection")]
 
 use std::io::Error;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::util::{
@@ -27,6 +31,8 @@ mod util;
 const RAW_ON: (&str, &str) = ("PGCACHE_FAULT_READ_YOUR_WRITES_OFF", "0");
 const READ: &str = "select id from sp_items where id >= $1 order by id";
 const READ_DESCENDING: &str = "select id from sp_items where id >= $1 order by id desc";
+/// Rows with the same name would tie, so the order is not known to be total.
+const READ_BY_NAME: &str = "select id from sp_items where id >= $1 order by name";
 const ROWS: i32 = 10;
 
 /// Must match `cache::writer::core::fault::WRITER_DIE_SENTINEL`.
@@ -79,8 +85,12 @@ fn cursor_close() -> Result<Request, Error> {
 
 /// Open the portal `p1` over `READ` from row 1 and read its first `max_rows`.
 fn open(max_rows: u32) -> Result<Request, Error> {
+    open_sql(READ, max_rows)
+}
+
+fn open_sql(sql: &str, max_rows: u32) -> Result<Request, Error> {
     Ok(vec![
-        parse("s1", READ)?,
+        parse("s1", sql)?,
         bind("p1", "s1", b"1")?,
         execute("p1", max_rows)?,
         sync()?,
@@ -156,9 +166,18 @@ async fn reply_read(client: &mut WireClient, request: &Request) -> Result<WireRe
     }
 }
 
-/// A context whose cache holds `READ` and `READ_DESCENDING`, over rows 1 to
-/// `ROWS`.
+/// A context whose cache holds `READ` and `READ_DESCENDING` whole, over rows
+/// 1 to `ROWS`.
 async fn context(args: &[&str], env: &[(&str, &str)]) -> Result<TestContext, Error> {
+    let mut ctx = context_cold(args, env).await?;
+    for sql in [READ, READ_DESCENDING] {
+        read_warm(&mut ctx, sql).await?;
+    }
+    Ok(ctx)
+}
+
+/// A context over rows 1 to `ROWS` whose cache holds no query.
+async fn context_cold(args: &[&str], env: &[(&str, &str)]) -> Result<TestContext, Error> {
     let mut env = env.to_vec();
     env.push(RAW_ON);
     let mut ctx = TestContext::setup_fault_args(args, &env).await?;
@@ -169,10 +188,39 @@ async fn context(args: &[&str], env: &[(&str, &str)]) -> Result<TestContext, Err
     ))
     .await?;
     ctx.cache_settle().await?;
-    for sql in [READ, READ_DESCENDING] {
-        read_warm(&mut ctx, sql).await?;
-    }
     Ok(ctx)
+}
+
+/// A context whose cache holds the first nine rows of `READ` and not the
+/// tenth: the query is first read by a cursor in a block, two rows a page,
+/// and loaded as far as the eight rows a serve keeps and one more.
+async fn context_kept(args: &[&str], env: &[(&str, &str)]) -> Result<TestContext, Error> {
+    let mut ctx = context_cold(args, env).await?;
+    read_warm_kept(&mut ctx, &in_block(vec![open(2)?], "commit")?).await?;
+    Ok(ctx)
+}
+
+/// As [`context_kept`], under a portal row cap of the eight rows kept: the
+/// entry holds all the cap allows, so no read of it loads more.
+async fn context_kept_at_the_cap(env: &[(&str, &str)]) -> Result<TestContext, Error> {
+    context_kept(&["--portal_snapshot_max_rows", "8"], env).await
+}
+
+/// Replay `steps`, a cursor read in a block, until the cache answers its
+/// first page from the first rows of a longer result.
+async fn read_warm_kept(ctx: &mut TestContext, steps: &[Step]) -> Result<(), Error> {
+    for _ in 0..40 {
+        let before = ctx.metrics().await?;
+        replay(ctx.cache_port, steps).await?;
+        let after = ctx.metrics().await?;
+        if after.cache_portal_snapshot_partial > before.cache_portal_snapshot_partial {
+            return Ok(());
+        }
+        ctx.cache_settle().await?;
+    }
+    Err(Error::other(
+        "the cache never kept the first rows of the read",
+    ))
 }
 
 /// Read `sql` outside a block until the cache answers it.
@@ -452,18 +500,24 @@ async fn test_stored_portal_that_fits_the_first_page_keeps_no_snapshot() -> Resu
     Ok(())
 }
 
-/// A portal holding more rows than the cap goes to origin, which answers
-/// its first page and the rest.
+/// A portal holding more rows than the cap, over a query whose order
+/// leaves rows tied, goes to origin, which answers its first page and the
+/// rest.
 #[tokio::test]
 async fn test_stored_portal_over_the_cap_goes_to_origin() -> Result<(), Error> {
     let mut ctx = context(&["--portal_snapshot_max_rows", "4"], &[]).await?;
+    read_warm(&mut ctx, READ_BY_NAME).await?;
     let cases = [Case {
         label: "eight rows behind the first page, over a cap of four",
-        steps: in_block(vec![open(2)?, vec![execute("p1", 0)?, sync()?]], "commit")?,
-        expected: &["12DDsZ[1,2] ", "DDDDDDDDCZ[3,4,5,6,7,8,9,10] SELECT 8"],
+        steps: in_block(
+            vec![open_sql(READ_BY_NAME, 2)?, vec![execute("p1", 0)?, sync()?]],
+            "commit",
+        )?,
+        expected: &["12DDsZ[1,10] ", "DDDDDDDDCZ[2,3,4,5,6,7,8,9] SELECT 8"],
     }];
     let delta = cases_assert(&mut ctx, &cases).await?;
     assert_eq!(delta.cache_portal_snapshot_stored, 0, "nothing was stored");
+    assert_eq!(delta.cache_portal_snapshot_partial, 0, "nor any part of it");
     assert!(
         delta.cache_portal_snapshot_forward_over_cap >= 1,
         "the portal went to origin over the cap"
@@ -495,16 +549,8 @@ async fn test_stored_portal_rows_are_deleted_when_the_portal_ends() -> Result<()
     snapshot_rows_released(&ctx).await
 }
 
-/// A stored portal whose cache restarted under it cannot be read: the
-/// client gets an error and the connection closes, as when origin goes.
-#[tokio::test]
-async fn test_stored_portal_after_a_cache_restart_closes_the_connection() -> Result<(), Error> {
-    let mut ctx = context(&[], &[("PGCACHE_FAULT_WRITER_DIE", "1")]).await?;
-    let mut client = WireClient::connect(ctx.cache_port).await?;
-    client.query("begin").await?;
-    client.messages_write(&open(2)?).await?;
-    assert_eq!(render(&client.response_read().await?), "12DDsZ[1,2] ");
-
+/// Restart the cache under the portals `ctx` holds.
+async fn cache_restart(ctx: &mut TestContext) -> Result<(), Error> {
     ctx.origin
         .simple_query(&format!(
             "INSERT INTO sp_items VALUES (999, '{WRITER_DIE_SENTINEL}')"
@@ -519,6 +565,21 @@ async fn test_stored_portal_after_a_cache_restart_closes_the_connection() -> Res
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    Ok(())
+}
+
+/// A stored portal whose cache restarted under it cannot be read: the
+/// client gets an error and the connection closes, as when origin goes.
+#[tokio::test]
+async fn test_stored_portal_after_a_cache_restart_closes_the_connection() -> Result<(), Error> {
+    let mut ctx = context(&[], &[("PGCACHE_FAULT_WRITER_DIE", "1")]).await?;
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    client.query("begin").await?;
+    // The cache holds the whole result, and alone holds the portal.
+    client.messages_write(&open(2)?).await?;
+    assert_eq!(render(&client.response_read().await?), "12DDsZ[1,2] ");
+
+    cache_restart(&mut ctx).await?;
 
     client.messages_write(&[execute("p1", 2)?, sync()?]).await?;
     let error = client.message_read().await?;
@@ -526,6 +587,36 @@ async fn test_stored_portal_after_a_cache_restart_closes_the_connection() -> Res
     assert!(
         client.message_read().await.is_err(),
         "the connection closes after the failed page"
+    );
+    Ok(())
+}
+
+/// A portal origin holds too goes on from origin when the cache restarts
+/// under it: origin skips the rows the client has read.
+#[tokio::test]
+async fn test_long_portal_after_a_cache_restart_goes_on_from_origin() -> Result<(), Error> {
+    let mut ctx = context_kept_at_the_cap(&[("PGCACHE_FAULT_WRITER_DIE", "1")]).await?;
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    client.query("begin").await?;
+    client.messages_write(&open(2)?).await?;
+    assert_eq!(render(&client.response_read().await?), "12DDsZ[1,2] ");
+    let before = ctx.metrics().await?;
+
+    cache_restart(&mut ctx).await?;
+
+    client.messages_write(&[execute("p1", 2)?, sync()?]).await?;
+    assert_eq!(render(&client.response_read().await?), "DDsZ[3,4] ");
+    client.messages_write(&[execute("p1", 0)?, sync()?]).await?;
+    assert_eq!(
+        render(&client.response_read().await?),
+        "DDDDDDCZ[5,6,7,8,9,10] SELECT 6"
+    );
+    client.query("commit").await?;
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(delta.cache_portal_snapshot_pages, 0, "no page is read");
+    assert_eq!(
+        delta.cache_portal_snapshot_handovers, 1,
+        "origin takes over"
     );
     Ok(())
 }
@@ -924,4 +1015,620 @@ async fn test_stored_portal_pages_follow_a_settings_change() -> Result<(), Error
         "the later pages are read from the snapshot"
     );
     Ok(())
+}
+
+/// Reads of a ten-row result two rows a page: through it, past the eight
+/// rows a serve keeps of a longer result, and by every other frame a portal
+/// takes.
+fn long_portal_cases() -> Result<Vec<Case>, Error> {
+    let page = || -> Result<Request, Error> { Ok(vec![execute("p1", 2)?, sync()?]) };
+    Ok(vec![
+        Case {
+            label: "pages through the kept rows and past them",
+            steps: in_block(
+                vec![open(2)?, page()?, page()?, page()?, page()?, page()?],
+                "commit",
+            )?,
+            expected: &[
+                "12DDsZ[1,2] ",
+                "DDsZ[3,4] ",
+                "DDsZ[5,6] ",
+                "DDsZ[7,8] ",
+                "DDsZ[9,10] ",
+                "CZ SELECT 0",
+            ],
+        },
+        Case {
+            label: "an Execute that ends past the kept rows",
+            steps: in_block(
+                vec![
+                    open(2)?,
+                    vec![execute("p1", 7)?, sync()?],
+                    vec![execute("p1", 0)?, sync()?],
+                ],
+                "commit",
+            )?,
+            expected: &[
+                "12DDsZ[1,2] ",
+                "DDDDDDDsZ[3,4,5,6,7,8,9] ",
+                "DCZ[10] SELECT 1",
+            ],
+        },
+        Case {
+            label: "the rest in one Execute",
+            steps: in_block(vec![open(2)?, vec![execute("p1", 0)?, sync()?]], "commit")?,
+            expected: &["12DDsZ[1,2] ", "DDDDDDDDCZ[3,4,5,6,7,8,9,10] SELECT 8"],
+        },
+        Case {
+            label: "described, closed and bound again",
+            steps: in_block(
+                vec![
+                    open(2)?,
+                    vec![describe_message_build(b'P', "p1")?, sync()?],
+                    vec![close_message_build(b'P', "p1")?, sync()?],
+                    vec![bind("p1", "s1", b"4")?, execute("p1", 2)?, sync()?],
+                    page()?,
+                ],
+                "commit",
+            )?,
+            expected: &["12DDsZ[1,2] ", "TZ ", "3Z ", "2DDsZ[4,5] ", "DDsZ[6,7] "],
+        },
+        Case {
+            label: "pages in one unit, across the kept rows",
+            steps: in_block(
+                vec![
+                    open(2)?,
+                    vec![
+                        execute("p1", 3)?,
+                        execute("p1", 3)?,
+                        execute("p1", 3)?,
+                        sync()?,
+                    ],
+                ],
+                "commit",
+            )?,
+            expected: &["12DDsZ[1,2] ", "DDDsDDDsDDCZ[3,4,5,6,7,8,9,10] SELECT 2"],
+        },
+        Case {
+            label: "SQL FETCH from the portal",
+            steps: in_block(vec![open(2)?, query("fetch 2 from p1")?, page()?], "commit")?,
+            expected: &["12DDsZ[1,2] ", "TDDCZ[3,4] FETCH 2", "DDsZ[5,6] "],
+        },
+        Case {
+            label: "a failed block",
+            steps: in_block(vec![open(2)?, query("select 1/0")?, page()?], "rollback")?,
+            expected: &["12DDsZ[1,2] ", "EZ(22012) ", "EZ(25P02) "],
+        },
+        Case {
+            label: "a Bind reusing the portal's name",
+            steps: in_block(
+                vec![open(2)?, vec![bind("p1", "s1", b"5")?, sync()?]],
+                "rollback",
+            )?,
+            expected: &["12DDsZ[1,2] ", "EZ(42P03) "],
+        },
+    ])
+}
+
+/// A result the cache holds only the first rows of is origin's past the
+/// rows a serve keeps (four pages of the first Execute's row limit): the
+/// cache answers the Executes that end within the kept rows, origin every
+/// other frame, and the client reads one result, as from origin alone
+/// (ADR-077).
+#[tokio::test]
+async fn test_long_portal_is_answered_from_kept_rows_then_by_origin() -> Result<(), Error> {
+    let mut ctx = context_kept_at_the_cap(&[]).await?;
+    let cases = long_portal_cases()?;
+    let delta = cases_assert(&mut ctx, &cases).await?;
+    assert_eq!(
+        delta.cache_portal_snapshot_partial,
+        u64::try_from(cases.len()).map_err(Error::other)?,
+        "each case keeps the first rows of its result"
+    );
+    assert_eq!(
+        delta.cache_portal_snapshot_forward_unproven
+            + delta.cache_portal_snapshot_forward_unsettled,
+        0,
+        "every first page is answered by the cache"
+    );
+    assert!(
+        delta.cache_portal_snapshot_pages >= 12,
+        "pages within the kept rows are read from the cache: {}",
+        delta.cache_portal_snapshot_pages
+    );
+    assert_eq!(
+        delta.cache_portal_snapshot_handovers, 5,
+        "origin takes over where a case reads past the kept rows or uses SQL"
+    );
+    snapshot_rows_released(&ctx).await
+}
+
+/// A result the cache holds whole, within the portal row cap, is stored
+/// whole however long it is: the cache answers every page of it and needs
+/// nothing of origin, which holds no portal (ADR-076).
+#[tokio::test]
+async fn test_long_portal_the_cache_holds_whole_is_answered_by_the_cache() -> Result<(), Error> {
+    let mut ctx = context(&[], &[]).await?;
+    let cases = long_portal_cases()?;
+    let delta = cases_assert(&mut ctx, &cases).await?;
+    assert_eq!(
+        delta.cache_portal_snapshot_partial, 0,
+        "no case leaves rows to origin"
+    );
+    assert_eq!(
+        delta.cache_portal_snapshot_stored,
+        u64::try_from(cases.len()).map_err(Error::other)? + 1,
+        "each case stores its result whole, and the one bound again both"
+    );
+    assert_eq!(
+        delta.cache_portal_snapshot_handovers
+            + delta.cache_portal_snapshot_forward_unproven
+            + delta.cache_portal_snapshot_forward_unsettled,
+        0,
+        "origin holds no portal to take over or to prove rows against"
+    );
+    snapshot_rows_released(&ctx).await
+}
+
+/// A result the cache holds whole and the portal row cap does not is
+/// origin's past the rows kept too, once a read has found it over the cap:
+/// that read goes to origin, and the next ones keep its first rows. Here by
+/// portals bound in a round trip of their own inside a block.
+#[tokio::test]
+async fn test_long_portal_over_the_cap_is_answered_from_kept_rows_then_by_origin()
+-> Result<(), Error> {
+    let mut ctx = context(&["--portal_snapshot_max_rows", "4"], &[]).await?;
+    let cases = [
+        Case {
+            label: "bound at a Flush",
+            steps: in_block(
+                vec![
+                    cursor_open(b"1")?,
+                    cursor_read(2)?,
+                    cursor_read(2)?,
+                    cursor_read(2)?,
+                    cursor_close()?,
+                ],
+                "commit",
+            )?,
+            expected: &["12T ", "DDs[1,2] ", "DDs[3,4] ", "DDs[5,6] ", "3Z "],
+        },
+        Case {
+            label: "bound at a Sync",
+            steps: in_block(
+                vec![
+                    vec![parse("s1", READ)?, bind("p1", "s1", b"1")?, sync()?],
+                    vec![execute("p1", 3)?, sync()?],
+                    vec![execute("p1", 3)?, sync()?],
+                    vec![execute("p1", 0)?, sync()?],
+                ],
+                "commit",
+            )?,
+            expected: &[
+                "12Z ",
+                "DDDsZ[1,2,3] ",
+                "DDDsZ[4,5,6] ",
+                "DDDDCZ[7,8,9,10] SELECT 4",
+            ],
+        },
+        Case {
+            label: "read whole by its first Execute",
+            steps: in_block(
+                vec![
+                    vec![parse("s1", READ)?, bind("p1", "s1", b"1")?, sync()?],
+                    vec![execute("p1", 0)?, sync()?],
+                ],
+                "commit",
+            )?,
+            expected: &["12Z ", "DDDDDDDDDDCZ[1,2,3,4,5,6,7,8,9,10] SELECT 10"],
+        },
+    ];
+    let delta = cases_assert(&mut ctx, &cases).await?;
+    assert_eq!(
+        delta.cache_portal_snapshot_forward_over_cap, 1,
+        "the first portal finds the result over the cap and goes to origin"
+    );
+    assert_eq!(
+        delta.cache_portal_snapshot_partial, 2,
+        "the others keep four rows"
+    );
+    assert_eq!(
+        delta.cache_portal_snapshot_forward_unproven
+            + delta.cache_portal_snapshot_forward_unsettled,
+        0,
+        "every first page within the kept rows is answered by the cache"
+    );
+    snapshot_rows_released(&ctx).await
+}
+
+/// A change origin's portal sees and the cache has yet to apply leaves the
+/// kept rows behind origin's: origin answers the portal from its first
+/// page, and the client never reads the stale rows.
+#[tokio::test]
+async fn test_long_portal_behind_origin_is_answered_by_origin() -> Result<(), Error> {
+    let mut ctx = context_kept_at_the_cap(&[("PGCACHE_FAULT_CDC_APPLY_LAG_MS", "600")]).await?;
+    ctx.origin
+        .simple_query("DELETE FROM sp_items WHERE id = 1")
+        .await
+        .map_err(Error::other)?;
+    let before = ctx.metrics().await?;
+    let steps = in_block(
+        vec![
+            open(2)?,
+            vec![execute("p1", 2)?, sync()?],
+            vec![execute("p1", 0)?, sync()?],
+        ],
+        "commit",
+    )?;
+    let proxy = replay(ctx.cache_port, &steps).await?;
+    assert_eq!(
+        proxy.get(1..4).unwrap_or_default(),
+        ["12DDsZ[2,3] ", "DDsZ[4,5] ", "DDDDDCZ[6,7,8,9,10] SELECT 5"],
+        "the portal reads origin's rows"
+    );
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(
+        delta.cache_portal_snapshot_partial, 1,
+        "the cache kept rows"
+    );
+    assert_eq!(
+        delta.cache_portal_snapshot_forward_unproven
+            + delta.cache_portal_snapshot_forward_unsettled,
+        1,
+        "and left the first page to origin"
+    );
+    assert_eq!(delta.cache_portal_snapshot_pages, 0, "no page is read");
+    snapshot_rows_released(&ctx).await
+}
+
+/// An entry whose first rows could not be shown to be origin's is loaded
+/// whole: the cache then answers the next cursor alone, behind origin or
+/// not. The cursors here close within the kept rows, so none reads past
+/// them.
+#[tokio::test]
+async fn test_long_portal_left_to_origin_unproven_loads_the_result_whole() -> Result<(), Error> {
+    let mut ctx = context_kept(&[], &[("PGCACHE_FAULT_CDC_APPLY_LAG_MS", "600")]).await?;
+    ctx.origin
+        .simple_query("DELETE FROM sp_items WHERE id = 1")
+        .await
+        .map_err(Error::other)?;
+    read_until_stored_whole(&mut ctx, &read_two_rows()?).await?;
+    let whole = reads_delta(&mut ctx, &read_two_rows()?, 2).await?;
+    assert_eq!(whole.cache_portal_snapshot_stored, 2);
+    assert_eq!(
+        whole.cache_portal_snapshot_partial
+            + whole.cache_portal_snapshot_forward_unproven
+            + whole.cache_portal_snapshot_forward_unsettled,
+        0,
+        "a result the cache holds whole is proven against nothing"
+    );
+    snapshot_rows_released(&ctx).await
+}
+
+/// Replay `steps`, a cursor read in a block, until the cache stores its
+/// result whole. Every replay answers as origin does.
+async fn read_until_stored_whole(ctx: &mut TestContext, steps: &[Step]) -> Result<(), Error> {
+    let origin = replay(ctx.dbs.origin.db_port(), steps).await?;
+    for _ in 0..40 {
+        let before = ctx.metrics().await?;
+        assert_eq!(replay(ctx.cache_port, steps).await?, origin);
+        let after = ctx.metrics().await?;
+        if after.cache_portal_snapshot_stored > before.cache_portal_snapshot_stored {
+            return Ok(());
+        }
+        ctx.cache_settle().await?;
+    }
+    Err(Error::other("the cache never stored the result whole"))
+}
+
+/// A cursor read `times` over, counting what the cache did.
+async fn reads_delta(
+    ctx: &mut TestContext,
+    steps: &[Step],
+    times: usize,
+) -> Result<MetricsSnapshot, Error> {
+    let origin = replay(ctx.dbs.origin.db_port(), steps).await?;
+    let before = ctx.metrics().await?;
+    for _ in 0..times {
+        assert_eq!(replay(ctx.cache_port, steps).await?, origin);
+    }
+    Ok(metrics_delta(&before, &ctx.metrics().await?))
+}
+
+/// A cursor read to the end of a ten-row result, two rows first.
+fn read_to_the_end() -> Result<Vec<Step>, Error> {
+    in_block(vec![open(2)?, vec![execute("p1", 0)?, sync()?]], "commit")
+}
+
+/// A cursor closed two rows into its result.
+fn read_two_rows() -> Result<Vec<Step>, Error> {
+    in_block(
+        vec![open(2)?, vec![close_message_build(b'P', "p1")?, sync()?]],
+        "commit",
+    )
+}
+
+/// An entry that holds the first rows of a result is loaded whole once a
+/// cursor reads past the rows kept of it: the next cursor's result is
+/// stored whole, and origin holds no portal for it. A cursor closed within
+/// the kept rows asks for no more.
+#[tokio::test]
+async fn test_long_portal_read_past_the_kept_rows_loads_the_result_whole() -> Result<(), Error> {
+    let mut ctx = context_kept(&[], &[]).await?;
+
+    let closed = reads_delta(&mut ctx, &read_two_rows()?, 3).await?;
+    assert_eq!(
+        closed.cache_portal_snapshot_partial, 3,
+        "a cursor closed early leaves the entry its first rows"
+    );
+
+    let past = reads_delta(&mut ctx, &read_to_the_end()?, 1).await?;
+    assert_eq!(past.cache_portal_snapshot_partial, 1);
+    assert_eq!(past.cache_portal_snapshot_handovers, 1);
+
+    let before = ctx.metrics().await?;
+    read_until_stored_whole(&mut ctx, &read_to_the_end()?).await?;
+    let grown = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(
+        grown.cache_portal_snapshot_partial, 0,
+        "no read after the one past the kept rows keeps the first rows"
+    );
+
+    let whole = reads_delta(&mut ctx, &read_to_the_end()?, 3).await?;
+    assert_eq!(whole.cache_portal_snapshot_stored, 3);
+    assert_eq!(
+        whole.cache_portal_snapshot_partial + whole.cache_portal_snapshot_handovers,
+        0,
+        "origin holds no portal for a result the cache holds whole"
+    );
+    snapshot_rows_released(&ctx).await
+}
+
+/// The reads left to origin before an entry is loaded whole are as many as
+/// admit a query.
+#[tokio::test]
+async fn test_long_portal_is_loaded_whole_at_the_admission_threshold() -> Result<(), Error> {
+    let mut ctx = context_kept(&["--admission_threshold", "3"], &[]).await?;
+
+    let past = reads_delta(&mut ctx, &read_to_the_end()?, 3).await?;
+    assert_eq!(
+        past.cache_portal_snapshot_partial, 3,
+        "the entry keeps its first rows until three reads have gone past them"
+    );
+
+    let before = ctx.metrics().await?;
+    read_until_stored_whole(&mut ctx, &read_to_the_end()?).await?;
+    let grown = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(
+        grown.cache_portal_snapshot_partial, 0,
+        "the fourth asks for the result whole"
+    );
+    Ok(())
+}
+
+/// An entry under a portal row cap its result is over holds all the cap
+/// allows: reads past the rows kept load no more, and each keeps the first
+/// rows.
+#[tokio::test]
+async fn test_long_portal_over_the_cap_is_not_loaded_whole() -> Result<(), Error> {
+    let mut ctx = context_kept_at_the_cap(&[]).await?;
+    let past = reads_delta(&mut ctx, &read_to_the_end()?, 4).await?;
+    assert_eq!(past.cache_portal_snapshot_partial, 4);
+    assert_eq!(past.cache_portal_snapshot_handovers, 4);
+    assert_eq!(past.cache_portal_snapshot_stored, 0);
+    Ok(())
+}
+
+/// A write another session has yet to commit leaves WAL on origin that the
+/// stream cannot deliver: whether the kept rows are origin's cannot be told,
+/// and origin answers the portal from its first page.
+#[tokio::test]
+async fn test_long_portal_beside_an_open_write_is_answered_by_origin() -> Result<(), Error> {
+    let mut ctx = context_kept_at_the_cap(&[]).await?;
+    ctx.query("CREATE TABLE sp_other (id int primary key)", &[])
+        .await?;
+    ctx.cache_settle().await?;
+    let settled = reads_delta(&mut ctx, &read_to_the_end()?, 1).await?;
+    assert_eq!(
+        settled.cache_portal_snapshot_forward_unsettled, 0,
+        "with no write open the cache answers the first page"
+    );
+
+    let writer = ctx.origin_connect().await?;
+    writer
+        .batch_execute("BEGIN; INSERT INTO sp_other VALUES (1)")
+        .await
+        .map_err(Error::other)?;
+    let open = reads_delta(&mut ctx, &read_to_the_end()?, 1).await?;
+    writer
+        .batch_execute("ROLLBACK")
+        .await
+        .map_err(Error::other)?;
+    assert_eq!(open.cache_portal_snapshot_partial, 1, "the cache kept rows");
+    assert_eq!(
+        open.cache_portal_snapshot_forward_unsettled, 1,
+        "and left the first page to origin"
+    );
+    assert_eq!(open.cache_portal_snapshot_pages, 0, "no page is read");
+    Ok(())
+}
+
+/// A long portal read beside transfers that keep the sum of a column: the
+/// rows the cache kept and the rows origin answers behind them are the rows
+/// of one snapshot, so every read of the whole result sums alike.
+#[tokio::test]
+async fn test_long_portal_beside_writes_reads_one_snapshot() -> Result<(), Error> {
+    // Twenty rows are kept of forty, and the cap lets the entry hold no more.
+    let delta = transfers_read_beside(&["--portal_snapshot_max_rows", "20"], true).await?;
+    assert!(
+        delta.cache_portal_snapshot_partial > 0,
+        "reads kept the first rows of their results"
+    );
+    Ok(())
+}
+
+/// The same reads of a result the cache holds whole: each is one snapshot
+/// of the cache's, and none leaves rows to origin.
+#[tokio::test]
+async fn test_whole_portal_beside_writes_reads_one_snapshot() -> Result<(), Error> {
+    let delta = transfers_read_beside(&[], false).await?;
+    assert!(
+        delta.cache_portal_snapshot_stored > 0,
+        "reads stored their results whole"
+    );
+    assert_eq!(
+        delta.cache_portal_snapshot_partial, 0,
+        "none left rows to origin"
+    );
+    Ok(())
+}
+
+/// Read forty balances by cursor, five a page, sixty times over, beside
+/// transfers between them; `kept` has the cache hold only the first rows.
+async fn transfers_read_beside(args: &[&str], kept: bool) -> Result<MetricsSnapshot, Error> {
+    const ACCOUNTS: i32 = 40;
+    const BALANCE: i64 = 100;
+    const READS: u64 = 60;
+    const READ_BALANCES: &str = "select balance from sp_accounts where id >= $1 order by id";
+    let mut ctx = context_cold(args, &[]).await?;
+    ctx.query(
+        "CREATE TABLE sp_accounts (id int primary key, balance int not null)",
+        &[],
+    )
+    .await?;
+    ctx.simple_query(&format!(
+        "INSERT INTO sp_accounts SELECT n, {BALANCE} FROM generate_series(1, {ACCOUNTS}) n"
+    ))
+    .await?;
+    ctx.cache_settle().await?;
+    if kept {
+        let first = in_block(vec![open_sql(READ_BALANCES, 5)?], "commit")?;
+        read_warm_kept(&mut ctx, &first).await?;
+    } else {
+        read_warm(&mut ctx, READ_BALANCES).await?;
+    }
+
+    let writer = ctx.origin_connect().await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    // Bursts of transfers between the rows the cache keeps and the rows
+    // behind them, with gaps a read's proof can settle in.
+    let transfers = tokio::spawn(async move {
+        let mut transfer = 0;
+        while !stopped.load(Ordering::Relaxed) {
+            let from = transfer % ACCOUNTS + 1;
+            let to = (transfer * 7 + 23) % ACCOUNTS + 1;
+            writer
+                .batch_execute(&format!(
+                    "BEGIN; \
+                     UPDATE sp_accounts SET balance = balance - 1 WHERE id = {from}; \
+                     UPDATE sp_accounts SET balance = balance + 1 WHERE id = {to}; \
+                     COMMIT"
+                ))
+                .await
+                .map_err(Error::other)?;
+            transfer += 1;
+            if transfer % 4 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        Ok::<_, Error>(transfer)
+    });
+
+    let before = ctx.metrics().await?;
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    for read in 0..READS {
+        client.query("begin").await?;
+        client
+            .messages_write(&[
+                parse("", READ_BALANCES)?,
+                bind("p1", "", b"1")?,
+                execute("p1", 5)?,
+                sync()?,
+            ])
+            .await?;
+        let mut balances = Vec::new();
+        loop {
+            let page = client.response_read().await?;
+            assert_eq!(page.error_sqlstate(), None, "read {read} fails");
+            balances.extend(page.first_column_values());
+            if page.tags().contains(&'C') {
+                break;
+            }
+            client.messages_write(&[execute("p1", 5)?, sync()?]).await?;
+        }
+        client.query("commit").await?;
+        let sum = balances
+            .iter()
+            .map(|balance| balance.as_deref().unwrap_or_default().parse::<i64>())
+            .sum::<Result<i64, _>>()
+            .map_err(Error::other)?;
+        assert_eq!(
+            balances.len(),
+            usize::try_from(ACCOUNTS).map_err(Error::other)?,
+            "read {read} returns every account once"
+        );
+        assert_eq!(
+            sum,
+            BALANCE * i64::from(ACCOUNTS),
+            "read {read} mixes the rows of two snapshots: {balances:?}"
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    let transferred = transfers.await.map_err(Error::other)??;
+    assert!(transferred > 0, "transfers ran beside the reads");
+
+    Ok(metrics_delta(&before, &ctx.metrics().await?))
+}
+
+/// Origin can refuse to hold the rest of a long result, here for a lock it
+/// cannot take: the client reads origin's answer to the unit, and none of
+/// the rows the cache kept.
+#[tokio::test]
+async fn test_long_portal_origin_refuses_is_answered_as_origin() -> Result<(), Error> {
+    let mut ctx = context_kept_at_the_cap(&[]).await?;
+    let locker = ctx.origin_connect().await?;
+    let before = ctx.metrics().await?;
+    let mut answers = Vec::new();
+    for port in [ctx.dbs.origin.db_port(), ctx.cache_port] {
+        let mut client = WireClient::connect(port).await?;
+        let mut answer = Vec::new();
+        // Parsed outside the block, where the statement's lock on the
+        // table goes at the Sync.
+        client
+            .messages_write(&[parse("s1", READ)?, sync()?])
+            .await?;
+        answer.push(render(&client.response_read().await?));
+        client.query("begin").await?;
+        locker
+            .batch_execute("BEGIN; LOCK TABLE sp_items IN ACCESS EXCLUSIVE MODE")
+            .await
+            .map_err(Error::other)?;
+        client.query("set local lock_timeout = '200ms'").await?;
+        client
+            .messages_write(&[bind("p1", "s1", b"1")?, execute("p1", 2)?, sync()?])
+            .await?;
+        answer.push(render(&client.response_read().await?));
+        client.messages_write(&[execute("p1", 2)?, sync()?]).await?;
+        answer.push(render(&client.response_read().await?));
+        client.query("rollback").await?;
+        locker
+            .batch_execute("ROLLBACK")
+            .await
+            .map_err(Error::other)?;
+        answers.push(answer);
+    }
+    assert_eq!(
+        answers.first().map(Vec::as_slice),
+        Some(["1Z ", "EZ(55P03) ", "IZ "].map(String::from).as_slice()),
+        "origin refuses the Bind"
+    );
+    assert_eq!(answers.first(), answers.get(1), "the proxy answers alike");
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(
+        delta.cache_portal_snapshot_partial, 1,
+        "the cache had kept the first rows"
+    );
+    assert_eq!(delta.cache_portal_snapshot_pages, 0, "and answered none");
+    snapshot_rows_released(&ctx).await
 }

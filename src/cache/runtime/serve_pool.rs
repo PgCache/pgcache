@@ -15,7 +15,8 @@ use crate::cache::explain::handle_explain_request;
 use crate::cache::messages::{CacheOutcome, CacheReply, slices_concat};
 use crate::cache::query_cache::{PageJob, ServeJob, ServeRequest};
 use crate::cache::serve::{
-    CoalescedOutcome, KeptOutcome, handle_cached_query, handle_kept_query, handle_page_request,
+    CoalescedOutcome, KeptOutcome, PageOutcome, handle_cached_query, handle_kept_query,
+    handle_page_request,
 };
 use crate::cache::serve_pool_state::ServePool;
 use crate::cache::types::CacheStateView;
@@ -193,6 +194,9 @@ async fn kept_request_handle(
             serve_metrics_record(state_view, msg.fingerprint, latency_us, 0);
             CacheOutcome::Kept(stored, Some(msg.timing))
         }
+        Ok(KeptOutcome::Prefix(stored)) => {
+            CacheOutcome::Prefix(stored, request_forward_bytes(&mut msg), msg.timing)
+        }
         Ok(KeptOutcome::Forward) => {
             CacheOutcome::Forward(request_forward_bytes(&mut msg), msg.timing)
         }
@@ -235,7 +239,8 @@ async fn page_job_handle(
     mut job: PageJob,
 ) {
     let outcome = match handle_page_request(conn, return_tx, replenish_tx, &mut job).await {
-        Ok(()) => CacheOutcome::Complete(Some(job.timing)),
+        Ok(PageOutcome::Read) => CacheOutcome::Complete(Some(job.timing)),
+        Ok(PageOutcome::Unread) => CacheOutcome::Unproven,
         Err(e) => {
             warn!(
                 "stored portal page read failed; closing the connection: {}",

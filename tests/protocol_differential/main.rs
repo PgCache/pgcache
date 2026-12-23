@@ -97,6 +97,44 @@ async fn test_client_shapes_answer_as_origin() -> Result<(), Error> {
     scripts_check("client_shapes", ReadAfterWrite::Off, client_shapes("")?).await
 }
 
+/// The long-portal shapes are written for the route they take: on a warm
+/// run the cache stores the first rows of their results, answers pages from
+/// them, and origin takes over the portals read past them (ADR-077).
+#[tokio::test]
+async fn test_long_portal_shapes_are_answered_from_kept_rows_then_by_origin() -> Result<(), Error> {
+    let mut harness = Harness::setup(ReadAfterWrite::Off).await?;
+    let before = harness.kept_portals().await?;
+    let mut shapes = 0;
+    for (label, flights) in CLIENT_SHAPES
+        .iter()
+        .filter(|(label, _)| label.starts_with("long "))
+    {
+        let script = format!("warm x1: {flights}")
+            .parse::<Script>()
+            .map_err(Error::other)?;
+        if let Some(divergence) = harness.script_run(&script).await? {
+            panic!("{label}: {divergence}\n{script}");
+        }
+        shapes += 1;
+    }
+    let after = harness.kept_portals().await?;
+    // A shape whose read arrives while its entry is still loading goes to
+    // origin whole, so not every one is stored in part on every run.
+    assert!(
+        after.partial - before.partial >= shapes / 2,
+        "few results were stored in part: {before:?} to {after:?} over {shapes} shapes"
+    );
+    assert!(
+        after.pages > before.pages,
+        "no page was answered from kept rows: {before:?} to {after:?}"
+    );
+    assert!(
+        after.handovers > before.handovers,
+        "origin took over no portal: {before:?} to {after:?}"
+    );
+    Ok(())
+}
+
 /// The client shapes once a write on the connection is answered: the gate's
 /// probe is in flight, or answered, as the shape arrives.
 #[tokio::test]

@@ -163,6 +163,7 @@ pub(super) fn cdc_run(
 
             // Forward all queries to origin while disconnected.
             cdc_connected.store(false, Ordering::Relaxed);
+            handles.keepalives.wake();
             let Some(reconnected) = cdc_reconnect(settings, &handles, &cancel, saved_lsn).await?
             else {
                 return Ok(());

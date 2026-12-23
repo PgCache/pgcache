@@ -8,6 +8,7 @@ use smallvec::SmallVec;
 use tokio_util::bytes::Bytes;
 
 use super::ConnectionState;
+use super::session::Portal;
 use crate::pg::protocol::frontend::PgFrontendMessage;
 
 /// The frames gathered since the client's last flush point, in arrival order.
@@ -113,16 +114,16 @@ fn frames_portal_bring<'a>(
 }
 
 /// Where `frames` first use a portal the cache stored, `stored` saying
-/// which names those are. Behind the frames' own Bind or Close a name means
-/// what that left.
+/// which frames on which names the stored rows answer. Behind the frames'
+/// own Bind or Close a name means what that left.
 pub(super) fn frames_stored_use<'a>(
     frames: impl IntoIterator<Item = &'a [u8]>,
-    stored: impl Fn(&str) -> bool,
+    stored: impl Fn(&str, &[u8]) -> bool,
 ) -> Option<usize> {
     let mut settled: SmallVec<[&str; 2]> = SmallVec::new();
     for (at, frame) in frames.into_iter().enumerate() {
         match frame_portal_use(frame) {
-            Some(PortalUse::Uses(name)) if !settled.contains(&name) && stored(name) => {
+            Some(PortalUse::Uses(name)) if !settled.contains(&name) && stored(name, frame) => {
                 return Some(at);
             }
             Some(PortalUse::Binds(name) | PortalUse::Closes(name)) => settled.push(name),
@@ -134,10 +135,11 @@ pub(super) fn frames_stored_use<'a>(
 
 impl ConnectionState {
     /// Whether what the unit names is origin's to settle: a statement whose
-    /// Parse or Close is unanswered, or a portal only the proxy holds, which
-    /// a reply still on its way may show origin's transaction dropped.
+    /// Parse or Close is unanswered, a portal the proxy answers for, which
+    /// a reply still on its way may show origin's transaction dropped, or
+    /// any portal while the probes around a Bind are unanswered.
     pub(super) fn unit_speculative(&self) -> bool {
-        self.unit_statement_in_flight() || self.unit_portal_local()
+        self.portal_probe.is_some() || self.unit_statement_in_flight() || self.unit_portal_local()
     }
 
     /// Whether the unit uses a portal the cache ran: it would be brought
@@ -150,7 +152,7 @@ impl ConnectionState {
                 |name| {
                     self.session
                         .portal(name)
-                        .is_some_and(|portal| portal.local_only)
+                        .is_some_and(Portal::proxy_answered)
                 },
             )
     }
@@ -280,7 +282,7 @@ mod tests {
         };
         let parse = frame(b'P', b"s1\0select 1\0\0\0");
         let stored_use = |frames: &[Vec<u8>]| {
-            frames_stored_use(frames.iter().map(Vec::as_slice), |name| name == "p1")
+            frames_stored_use(frames.iter().map(Vec::as_slice), |name, _| name == "p1")
         };
 
         assert_eq!(stored_use(&[named(b'E', b"", "p1")]), Some(0));

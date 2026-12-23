@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ecow::EcoString;
 
 use super::update_classify::{
-    limit_order_keys_collect, limit_window_columns_collect, pg_batchable_classify,
+    limit_order_keys_collect, limit_window_columns_collect, order_key, pg_batchable_classify,
     predicate_columns_collect, update_eval_strategy_classify,
 };
 use super::{AdmissionAnalysis, TableAdmission};
@@ -31,7 +31,9 @@ use crate::query::decorrelate::query_decorrelate;
 use crate::query::join_region::JoinRegion;
 use crate::query::literal_settings::LiteralSettings;
 use crate::query::resolve::ResolveResult;
-use crate::query::resolve::{QueryBranch, ResolvedQuery, query_tree_resolve};
+use crate::query::resolve::{
+    ColumnBinding, QueryBranch, ResolvedQuery, SlotId, query_tree_resolve,
+};
 use crate::query::transform::{
     LiteralCanonOutcome, PgEvalTemplate, query_literals_canonicalise, query_predicate_pushdown,
 };
@@ -82,6 +84,47 @@ pub fn population_max_limit(
                     .all(|clause| population.order_by_source(*select, clause).is_some())
         })
         .and(user_max_limit)
+}
+
+/// Whether the query's ORDER BY puts its rows in one order wherever it runs:
+/// a plain projection over base tables joined inner whose ORDER BY names
+/// every primary-key column of every table reference, so no two rows tie.
+/// The first rows read from the cache are then the first rows origin's own
+/// run returns (ADR-076).
+pub fn order_total(bound: &ResolvedQuery, aggregate_functions: &HashSet<EcoString>) -> bool {
+    let Some(select) = bound
+        .select()
+        .filter(|select| select_cappable(*select, aggregate_functions))
+    else {
+        return false;
+    };
+    let bindings = bound.bindings();
+    let keys: Vec<ColumnBinding> = bound
+        .tree()
+        .root()
+        .order_by()
+        .filter_map(|clause| order_key(bound, clause, select))
+        .collect();
+    let ranked = |slot: SlotId, column: &EcoString| {
+        keys.iter().any(|key| {
+            key.slot == slot
+                && bindings
+                    .binding_column(key)
+                    .is_some_and(|ranked| ranked.name == *column)
+        })
+    };
+    select.direct_tables().into_iter().all(|table| {
+        bindings
+            .source(table.id())
+            .and_then(|slot| Some((slot, bindings.slot(slot)?.table())))
+            .is_some_and(|(slot, metadata)| {
+                !metadata.primary_key_columns.is_empty()
+                    && metadata
+                        .primary_key_columns
+                        .iter()
+                        .all(|column| ranked(slot, column))
+            })
+    })
 }
 
 /// Whether a branch's top N maps to a bounded set of each table's rows: a
@@ -498,6 +541,40 @@ mod tests {
                 ShapeGate::Recompute,
                 "{sql}"
             );
+        }
+    }
+
+    /// A total order needs every primary-key column of every table
+    /// reference among the ORDER BY's plain columns, over a shape whose rows
+    /// are its tables' rows.
+    #[test]
+    fn test_order_total() {
+        let tables = catalog();
+        let aggregate_functions = HashSet::from([EcoString::from("count")]);
+        #[rustfmt::skip]
+        let cases = [
+            ("SELECT x FROM a ORDER BY id", true),
+            ("SELECT x FROM a ORDER BY x, id DESC", true),
+            ("SELECT id AS k, x FROM a ORDER BY k", true),
+            ("SELECT id, x FROM a ORDER BY 1", true),
+            ("SELECT * FROM a ORDER BY 1", true),
+            ("SELECT a.x FROM a JOIN b ON b.x = a.id ORDER BY a.id, b.id", true),
+            ("SELECT s.x FROM a s JOIN a t ON t.x = s.id ORDER BY s.id, t.id", true),
+            ("SELECT x FROM a WHERE x IN (SELECT y FROM b) ORDER BY id", true),
+            ("SELECT x FROM a", false),
+            ("SELECT x FROM a ORDER BY x", false),
+            ("SELECT x FROM a ORDER BY id + 0", false),
+            ("SELECT a.x FROM a JOIN b ON b.x = a.id ORDER BY a.id", false),
+            ("SELECT s.x FROM a s JOIN a t ON t.x = s.id ORDER BY s.id", false),
+            ("SELECT a.x FROM a LEFT JOIN b ON b.x = a.id ORDER BY a.id, b.id", false),
+            ("SELECT DISTINCT id FROM a ORDER BY id", false),
+            ("SELECT id, count(*) FROM a GROUP BY id ORDER BY id", false),
+            ("SELECT id FROM (SELECT id FROM a) d ORDER BY id", false),
+            ("SELECT id FROM a UNION SELECT id FROM b ORDER BY id", false),
+        ];
+        for (sql, expected) in cases {
+            let bound = ResolvedQuery::parse_resolve(sql, &tables, &["public"]).expect("resolve");
+            assert_eq!(order_total(&bound, &aggregate_functions), expected, "{sql}");
         }
     }
 

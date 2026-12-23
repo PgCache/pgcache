@@ -160,7 +160,14 @@ pub(crate) enum CdcCommand {
     /// observed position. Carries `wal_end`. Allows the writer's
     /// `last_received_lsn` watermark to advance during idle periods
     /// (no published-table transactions) so the gauge remains current.
-    KeepAliveMark { lsn: Lsn },
+    ///
+    /// `answers` is set on a keepalive origin's sender sent in reply to a
+    /// request: the highest ticket of the [`KeepaliveExchange`] the request
+    /// covered. Such a mark is sent whether or not it advances, for the
+    /// writer to publish once it has handled it.
+    ///
+    /// [`KeepaliveExchange`]: crate::cache::keepalive_exchange::KeepaliveExchange
+    KeepAliveMark { lsn: Lsn, answers: Option<u64> },
 }
 
 #[cfg(test)]

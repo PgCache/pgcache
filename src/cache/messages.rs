@@ -153,6 +153,10 @@ pub struct PipelineContext {
     pub emit_rfq: bool,
     /// How far the serve runs the portal.
     pub portal_run: PortalRun,
+    /// The proxy can have origin hold the portal too, so a serve that keeps
+    /// the portal may keep the first rows of a long result and leave the
+    /// rest to origin (ADR-077).
+    pub rest_on_origin: bool,
 }
 
 /// Message types for communication between proxy and cache
@@ -214,6 +218,14 @@ pub enum CacheOutcome {
     /// As `Complete`, for a row-limited Execute inside a block: what the
     /// portal's later frames are answered from (ADR-076).
     Kept(StoredPortal, Option<QueryTiming>),
+    /// Nothing was sent. The serve kept the first rows of a longer result:
+    /// origin is to hold the portal for the rest, bound from the request's
+    /// frames, which the bytes are (ADR-077).
+    Prefix(StoredPortal, BytesMut, QueryTiming),
+    /// A page of a stored portal was not read and nothing was sent: its
+    /// rows are not known to be the first rows of origin's portal, which
+    /// answers instead (ADR-077).
+    Unproven,
     /// Query should be forwarded to origin (cache miss or not cacheable).
     /// Contains buffered bytes for origin (or just execute_data if no pipeline),
     /// plus the per-query timing struct so the proxy can continue stamping

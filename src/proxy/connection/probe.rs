@@ -1,11 +1,13 @@
 //! Origin probes: queries the proxy injects on a connection's origin socket
 //! for its own bookkeeping, whose responses are swallowed rather than relayed.
 //!
-//! Three probes exist — the session-settings sample (PGC-287: one
+//! Five probes exist — the session-settings sample (PGC-287: one
 //! `current_setting` column per tracked setting, covering the pre-PG18
 //! search_path discovery of ADR-006 and the isolation default of ADR-054),
-//! `SHOW transaction_isolation` for a block whose level is unknown (ADR-054)
-//! and `SELECT pg_current_wal_insert_lsn()` (ADR-048). Each is an exchange of
+//! `SHOW transaction_isolation` for a block whose level is unknown (ADR-054),
+//! `SELECT pg_current_wal_insert_lsn()` (ADR-048), and the snapshot and WAL
+//! position either side of the Bind of a portal origin holds for the rows
+//! past those the cache stored (ADR-077). Each is an exchange of
 //! its own on the origin socket, so its reply is recognised by position
 //! however many client requests are in flight around it (see
 //! `proxy::exchange`). A probe is injected at an origin `ReadyForQuery`,
@@ -29,21 +31,24 @@
 
 use std::sync::LazyLock;
 
+use ecow::EcoString;
 use postgres_types::PgLsn;
 use tokio_util::bytes::Bytes;
 use tracing::debug;
 
-use super::ConnectionState;
-use crate::pg::Lsn;
+use super::{ConnectionState, PortalProbe};
+use crate::cache::portal_proof::OriginRead;
 use crate::pg::protocol::{
     backend::{PgBackendMessage, PgBackendMessageType, TransactionStatus, data_row_columns},
     frontend::ProbeQuery,
 };
+use crate::pg::{Lsn, OriginSnapshot};
 use crate::proxy::exchange::{ProbeKind, ProbeResult};
 use crate::proxy::session_settings::SETTINGS_PROBE_SQL;
 
 const SETTINGS_PROBE: ProbeQuery = ProbeQuery::new(SETTINGS_PROBE_SQL);
 const WAL_INSERT_LSN_PROBE: ProbeQuery = ProbeQuery::new("SELECT pg_current_wal_insert_lsn()");
+const SNAPSHOT_PROBE: ProbeQuery = ProbeQuery::new("SELECT pg_current_snapshot()");
 /// `SHOW`, not `current_setting`: a `SELECT` would take the block's snapshot
 /// and so refuse a `SET TRANSACTION` the client has yet to send.
 const BLOCK_ISOLATION_PROBE: ProbeQuery = ProbeQuery::new("SHOW transaction_isolation");
@@ -153,6 +158,38 @@ impl ConnectionState {
         }
     }
 
+    /// Write the snapshot probe that goes ahead of the Bind of `portal`,
+    /// which origin is to hold for the rows past those the cache stored.
+    pub(super) fn portal_probe_begin(&mut self, portal: EcoString) {
+        self.portal_probe = Some(PortalProbe {
+            portal,
+            before: None,
+        });
+        self.probe_query_send(ProbeKind::PortalSnapshot, &SNAPSHOT_PROBE);
+    }
+
+    /// Write the WAL position probe that goes behind that Bind.
+    pub(super) fn portal_probe_end(&mut self) {
+        self.probe_query_send(ProbeKind::PortalLsn, &WAL_INSERT_LSN_PROBE);
+    }
+
+    /// Both probes around a portal's Bind are answered: record what they
+    /// read with the stored rows. A probe origin refused, or a portal gone
+    /// since, leaves the portal to origin.
+    fn portal_probe_settle(&mut self, after: Option<Lsn>) {
+        let Some(probe) = self.portal_probe.take() else {
+            return;
+        };
+        let read = probe
+            .before
+            .zip(after)
+            .map(|(before, after)| OriginRead { before, after });
+        if !self.session.portal_origin_read(&probe.portal, read) {
+            debug!("portal probes unanswered; origin answers the portal");
+            self.session.portal_sent(&probe.portal);
+        }
+    }
+
     /// Whether a probe in flight decides how a queued cached read is keyed
     /// or whether it may be served at all: the read waits for its reply.
     pub(super) fn read_probe_pending(&self) -> bool {
@@ -229,6 +266,23 @@ impl ConnectionState {
             }
             (ProbeKind::BlockIsolation, row) => self.block_isolation_sample_apply(row, status),
             (ProbeKind::UnnamedRelease, _) => {}
+            (ProbeKind::PortalSnapshot, row) => {
+                let snapshot = row
+                    .as_ref()
+                    .and_then(|columns| columns.first()?.as_deref())
+                    .and_then(OriginSnapshot::text_parse);
+                if let Some(probe) = &mut self.portal_probe {
+                    probe.before = snapshot;
+                }
+            }
+            (ProbeKind::PortalLsn, row) => {
+                let after = row
+                    .as_ref()
+                    .and_then(|columns| columns.first()?.as_deref())
+                    .and_then(|value| value.parse::<PgLsn>().ok())
+                    .map(Lsn::from);
+                self.portal_probe_settle(after);
+            }
             (kind, None) => debug!(?kind, "probe returned no row"),
         }
     }

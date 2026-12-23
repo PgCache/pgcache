@@ -11,12 +11,15 @@ use hdrhistogram::Histogram;
 use iddqd::{BiHashItem, BiHashMap, IdHashMap, bi_upcast};
 use rootcause::Report;
 
+use super::admission::order_total;
 use super::generation::Generation;
 use super::join_subsumers::JoinSubsumers;
+use super::keepalive_exchange::KeepaliveExchange;
 use super::population_pool::PopulationPool;
-use super::portal_snapshot::{OVER_CAP_FORWARDS, PortalSnapshots};
+use super::portal_snapshot::{KeptQuery, OVER_CAP_FORWARDS, PortalSnapshots};
 use super::pressure::CpuPressureCell;
 use super::privileges::PrivilegeVerdicts;
+use super::recent_commits::RecentCommits;
 use super::refusals::ReadRefusals;
 use super::reg_gate::RegGate;
 use super::serve_pool_state::ServePool;
@@ -611,6 +614,13 @@ pub struct CacheStateView {
     /// The tables row-limited results are stored in for later pages
     /// (ADR-076). Per generation: the cache database is recreated with it.
     pub(crate) portal_snapshots: Arc<PortalSnapshots>,
+    /// The origin commits the stream delivered last: what a read checks an
+    /// origin snapshot against before it relies on origin for the rest of a
+    /// result (ADR-076).
+    pub(crate) recent_commits: RecentCommits,
+    /// Keepalives asked of origin's sender by readers waiting on
+    /// `settled_lsn`, and the answers the writer has handled (ADR-077).
+    pub(crate) keepalives: Arc<KeepaliveExchange>,
 }
 
 impl std::fmt::Debug for CacheStateView {
@@ -666,6 +676,8 @@ impl CacheStateView {
             refusals: ReadRefusals::default(),
             latency_template,
             portal_snapshots: Arc::new(portal_snapshots),
+            recent_commits: RecentCommits::new(),
+            keepalives: Arc::new(KeepaliveExchange::default()),
         })
     }
 
@@ -686,6 +698,18 @@ impl CacheStateView {
             && entry.generation == generation
         {
             entry.over_cap_forwards = OVER_CAP_FORWARDS;
+        }
+    }
+
+    /// Count a kept read of `query` that origin answered or finished for
+    /// want of the rest of its result: see
+    /// [`CachedQueryView::growth_votes`]. Skipped if the entry has moved
+    /// off the generation whose rows the read was of.
+    pub(crate) fn growth_vote(&self, query: KeptQuery) {
+        if let Some(mut entry) = self.cached_queries.get_mut(&query.fingerprint)
+            && entry.generation == query.generation
+        {
+            entry.growth_votes = entry.growth_votes.saturating_add(1);
         }
     }
 
@@ -714,15 +738,19 @@ pub(crate) struct ReadFacts {
     /// its per-reference ranges on each, for the read-after-write gate
     /// (PGC-512, PGC-542).
     pub(crate) relations: ReadRelations,
+    /// The query's ORDER BY leaves no two rows tied (`order_total`), so its
+    /// first rows are the same rows wherever it runs (ADR-076).
+    pub(crate) order_total: bool,
 }
 
 impl ReadFacts {
-    pub(crate) fn build(bound: &ResolvedQuery) -> Self {
+    pub(crate) fn build(bound: &ResolvedQuery, aggregate_functions: &HashSet<EcoString>) -> Self {
         let privilege_needs = Arc::clone(bound.privilege_needs());
         let relations = ReadRelations::build(bound, &privilege_needs.relations);
         Self {
             privilege_needs,
             relations,
+            order_total: order_total(bound, aggregate_functions),
         }
     }
 }
@@ -776,6 +804,13 @@ pub struct CachedQueryView {
     /// Reads that would store their result for a portal's later pages
     /// (ADR-076) still to forward, since one outgrew the row cap; 0 stores.
     pub over_cap_forwards: u8,
+    /// Kept reads of the entry's first rows that origin answered or
+    /// finished (ADR-077): the rows could not be shown to be origin's, or
+    /// the client read past them. At the admission threshold the next such
+    /// read asks for the result whole, up to the portal row cap, and an
+    /// entry short of that is repopulated; a result that fits is then
+    /// stored whole, with no need of origin.
+    pub growth_votes: u32,
     /// MV shape classification, runtime state, and captured output column
     /// names — all written by the writer (registration / MV build).
     pub mv: MvMeta,

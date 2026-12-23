@@ -795,6 +795,7 @@ impl WriterCore {
                 v.serving = Some(Arc::clone(&at.serving));
                 v.referenced = false;
                 v.over_cap_forwards = 0;
+                v.growth_votes = 0;
             })
             .or_insert_with(|| CachedQueryView {
                 state,
@@ -802,6 +803,7 @@ impl WriterCore {
                 serving: Some(Arc::clone(&at.serving)),
                 referenced: false,
                 over_cap_forwards: 0,
+                growth_votes: 0,
                 mv: MvMeta::new(ShapeGate::Skip, None),
             });
     }

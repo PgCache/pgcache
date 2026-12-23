@@ -33,7 +33,7 @@ use super::runtime::serve_pool::ConnectionGuard;
 pub(super) use coalesce::CoalescedOutcome;
 use coalesce::{BroadcastState, broadcast_setup, push_and_broadcast};
 pub(super) use kept::{KeptOutcome, handle_kept_query};
-pub(super) use page::handle_page_request;
+pub(super) use page::{PageOutcome, handle_page_request};
 use relay::{ExecuteLimit, Relay, ServeClient, ServeDiagnostics};
 use response_state::ServeResponseState;
 

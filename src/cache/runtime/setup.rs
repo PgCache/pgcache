@@ -201,13 +201,17 @@ pub(super) fn cache_setup<'scope, 'env: 'scope, 'settings: 'scope>(
         stream_relations: Arc::clone(&stream_relations),
         watermark_nudge: Arc::clone(&watermark_nudge),
         received_lsn: Arc::clone(&state_view.received_lsn),
+        keepalives: Arc::clone(&state_view.keepalives),
     };
     let cancel_cdc = cache_cancel.clone();
     let cdc_connected_cdc = Arc::clone(&cdc_connected);
+    let keepalives_cdc = Arc::clone(&state_view.keepalives);
     let cdc_handle = match thread::Builder::new()
         .name("cdc worker".to_owned())
         .spawn_scoped(scope, move || {
             let result = cdc_run(settings, cdc_handles, cancel_cdc, cdc_connected_cdc);
+            // No answer comes to a first page still waiting on the stream.
+            keepalives_cdc.close();
             if let Err(ref e) = result {
                 error!(
                     "cdc thread exiting with error: {}",
@@ -235,6 +239,7 @@ pub(super) fn cache_setup<'scope, 'env: 'scope, 'settings: 'scope>(
             serve_tx,
             Arc::clone(&state_view),
             cdc_connected,
+            watermark_nudge,
         )
         .await
         .attach_loc("creating query cache")?;

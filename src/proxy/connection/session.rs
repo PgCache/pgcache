@@ -19,6 +19,7 @@ use smallvec::SmallVec;
 use tokio_util::bytes::Bytes;
 
 use crate::cache::StoredPortal;
+use crate::cache::portal_proof::OriginRead;
 use crate::oid::TypeOid;
 use crate::pg::protocol::ByteString;
 use crate::pg::protocol::session::{ResultFormats, StatementType};
@@ -120,6 +121,14 @@ impl Statement {
     }
 }
 
+impl Portal {
+    /// Whether the proxy answers frames of the portal: the cache ran it,
+    /// or stored rows of it.
+    pub(super) fn proxy_answered(&self) -> bool {
+        self.local_only || self.stored.is_some()
+    }
+}
+
 /// A portal: a statement bound to parameter values.
 #[derive(Debug)]
 pub(super) struct Portal {
@@ -130,8 +139,9 @@ pub(super) struct Portal {
     /// The cache ran the portal and origin never saw its Bind.
     pub(super) local_only: bool,
     /// What the cache kept of a portal it ran with a row limit inside a
-    /// block, which answers its later frames (ADR-076). Only on a
-    /// `local_only` portal.
+    /// block, which answers its later frames (ADR-076): on a `local_only`
+    /// portal, or on one origin holds too for the rows past those kept
+    /// (ADR-077).
     pub(super) stored: Option<StoredPortal>,
     pub(super) parameter_values: Vec<Option<Bytes>>,
     /// 0 = text, 1 = binary.
@@ -221,9 +231,9 @@ impl Session {
         self.portals.get(name)
     }
 
-    /// Whether the cache ran a portal the session still holds.
+    /// Whether the session holds a portal the proxy answers frames of.
     pub(super) fn portal_local_any(&self) -> bool {
-        self.portals.values().any(|portal| portal.local_only)
+        self.portals.values().any(Portal::proxy_answered)
     }
 
     /// What the cache kept of the portal called `name`, if it kept it.
@@ -552,6 +562,58 @@ impl Session {
         if let Some(portal) = self.portals.get_mut(name) {
             portal.local_only = true;
             portal.stored = Some(stored);
+        }
+    }
+
+    /// The cache kept the first rows of the portal called `name`, and
+    /// origin is sent its Bind to hold the rest (ADR-077).
+    pub(super) fn portal_store_origin(&mut self, name: &str, stored: StoredPortal) {
+        if let Some(portal) = self.portals.get_mut(name) {
+            portal.local_only = false;
+            portal.stored = Some(stored);
+        }
+    }
+
+    /// Record what origin reported around its Bind of the portal called
+    /// `name`. Returns whether the portal's stored rows can now be told
+    /// from origin's.
+    pub(super) fn portal_origin_read(&mut self, name: &str, read: Option<OriginRead>) -> bool {
+        let rest = self
+            .portals
+            .get_mut(name)
+            .and_then(|portal| portal.stored.as_mut()?.origin.as_mut());
+        match (rest, read) {
+            (Some(rest), Some(read)) => {
+                rest.read = Some(read);
+                true
+            }
+            (Some(_) | None, _) => false,
+        }
+    }
+
+    /// The stored rows of the portal called `name` are known to be the
+    /// first rows of origin's.
+    pub(super) fn portal_proven(&mut self, name: &str) {
+        if let Some(rest) = self
+            .portals
+            .get_mut(name)
+            .and_then(|portal| portal.stored.as_mut()?.origin.as_mut())
+        {
+            rest.proven = true;
+        }
+    }
+
+    /// Leave every row of the portal called `name` past `position` to
+    /// origin, the client having been sent that many.
+    pub(super) fn portal_rest_to_origin(&mut self, name: &str, position: u64) {
+        if let Some(stored) = self
+            .portals
+            .get_mut(name)
+            .and_then(|portal| portal.stored.as_mut())
+        {
+            stored.position = position;
+            stored.rows = position;
+            stored.snapshot = None;
         }
     }
 

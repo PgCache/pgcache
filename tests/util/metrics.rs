@@ -96,6 +96,15 @@ pub(crate) struct MetricsSnapshot {
     pub cache_portal_snapshot_pages: u64,
     /// Kept portals forwarded for holding more rows than the cap.
     pub cache_portal_snapshot_forward_over_cap: u64,
+    /// First pages left to origin: the stored rows could not be told from
+    /// origin's (ADR-077).
+    pub cache_portal_snapshot_forward_unproven: u64,
+    /// First pages left to origin: the stream did not settle in time.
+    pub cache_portal_snapshot_forward_unsettled: u64,
+    /// Results whose first rows were stored, the rest left to origin.
+    pub cache_portal_snapshot_partial: u64,
+    /// Portals read past their stored rows.
+    pub cache_portal_snapshot_handovers: u64,
     /// Gauge: portal snapshot tables created.
     pub cache_portal_snapshot_tables: u64,
     pub cache_memo_captures: u64,
@@ -263,6 +272,10 @@ const SAMPLES: &[Sample] = samples! {
     "pgcache_cache_portal_snapshot_stored" => cache_portal_snapshot_stored,
     "pgcache_cache_portal_snapshot_pages" => cache_portal_snapshot_pages,
     "pgcache_cache_portal_snapshot_forwards{reason=\"over_cap\"}" => cache_portal_snapshot_forward_over_cap,
+    "pgcache_cache_portal_snapshot_forwards{reason=\"unproven\"}" => cache_portal_snapshot_forward_unproven,
+    "pgcache_cache_portal_snapshot_forwards{reason=\"unsettled\"}" => cache_portal_snapshot_forward_unsettled,
+    "pgcache_cache_portal_snapshot_partial" => cache_portal_snapshot_partial,
+    "pgcache_cache_portal_snapshot_handovers" => cache_portal_snapshot_handovers,
     "pgcache_cache_portal_snapshot_tables" => cache_portal_snapshot_tables,
     "pgcache_cache_memo_captures" => cache_memo_captures,
     "pgcache_cache_serve_settings_applied" => cache_serve_settings_applied,

@@ -59,7 +59,7 @@ impl CacheDispatch {
     pub(super) async fn hit_serve(
         &self,
         fingerprint: Fingerprint,
-        msg: QueryRequest,
+        mut msg: QueryRequest,
         bound: SharedResolvedQuery,
         serve_shape: SharedQueryShape,
         generation: Generation,
@@ -70,7 +70,16 @@ impl CacheDispatch {
         }
         // No memo: hand off to the serve pool. `mv_dispatch_decide` picks the MV fast
         // path vs source-row fallthrough and, on a dirty MV, schedules a rebuild.
+        // A result kept in part is read from source rows; the materialized
+        // result answers only when it holds all of it.
+        let rows_needed = match msg.kept_rows {
+            Some(_) => msg.rows_needed(),
+            None => rows_needed,
+        };
         let mv = self.mv_dispatch_decide(fingerprint, rows_needed);
+        if matches!(mv, MvServe::Mv(_)) {
+            msg.kept_rows = None;
+        }
         self.pool_serve(fingerprint, msg, bound, serve_shape, generation, mv)
     }
 
@@ -300,6 +309,7 @@ impl CacheDispatch {
             limit,
             portal_run,
             portal_keep,
+            kept_rows: msg.kept_rows.filter(|_| portal_keep),
             emit_rfq,
             transaction_status: msg.transaction_status,
             has_parse,

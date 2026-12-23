@@ -20,8 +20,9 @@ mod update_classify;
 #[cfg(feature = "proxy")]
 pub(crate) use analyze::shape_gate_classify;
 pub use analyze::{
-    AdmissionDepth, AdmissionQuery, CanonicalResolution, base_query_prepare, population_max_limit,
-    query_admission_analyze, query_decorrelate_checked, query_pushdown, query_resolve_canonical,
+    AdmissionDepth, AdmissionQuery, CanonicalResolution, base_query_prepare, order_total,
+    population_max_limit, query_admission_analyze, query_decorrelate_checked, query_pushdown,
+    query_resolve_canonical,
 };
 pub use subsume::{
     SubsumptionCover, SubsumptionReference, subsumption_covered, subsumption_pending_parent,

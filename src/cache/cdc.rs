@@ -26,6 +26,7 @@ use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, trace};
 
+use crate::cache::keepalive_exchange::KeepaliveExchange;
 use crate::cache::reference_settings;
 use crate::oid::Oid;
 use crate::pg::Lsn;
@@ -101,6 +102,7 @@ pub(super) struct CdcProcessorHandles {
     pub(super) stream_relations: StreamRelations,
     pub(super) watermark_nudge: Arc<Notify>,
     pub(super) received_lsn: Arc<AtomicU64>,
+    pub(super) keepalives: Arc<KeepaliveExchange>,
 }
 
 pub(super) struct CdcProcessor {
@@ -137,6 +139,15 @@ pub(super) struct CdcProcessor {
     /// Shared publication of `last_received_lsn` for the read-after-write
     /// gate's forward attribution (PGC-440); see `CacheStateView::received_lsn`.
     received_lsn_shared: Arc<AtomicU64>,
+    keepalives: Arc<KeepaliveExchange>,
+    /// The highest keepalive ticket the last reply-requested status update
+    /// covered, until the keepalive that answers it arrives.
+    answer_pending: Option<u64>,
+    /// The highest ticket a mark sent to the writer has answered.
+    answer_sent: u64,
+    /// Between a Begin and its Commit. A keepalive in there answers no
+    /// ticket: the writer publishes one only between source transactions.
+    transaction_open: bool,
 }
 
 impl CdcProcessor {
@@ -153,6 +164,7 @@ impl CdcProcessor {
             stream_relations,
             watermark_nudge,
             received_lsn: received_lsn_shared,
+            keepalives,
         } = handles;
         let origin_cdc_client = connect_replication(&settings.replication, "CDC replication")
             .await
@@ -185,6 +197,10 @@ impl CdcProcessor {
             keep_alive_sent_count: 0,
             watermark_nudge,
             received_lsn_shared,
+            keepalives,
+            answer_pending: None,
+            answer_sent: 0,
+            transaction_open: false,
         })
     }
 
@@ -270,6 +286,9 @@ impl CdcProcessor {
                     // is fine — it advances the watermark for every snapshot
                     // <= wal_end.
                     nudge.set(watermark_nudge.notified());
+                    // Read after re-arming: a ticket taken since is nudged
+                    // for again. The sender's next keepalive answers these.
+                    self.answer_pending = Some(self.keepalives.requested());
                     if let Err(e) = self.send_standby_status_update(stream.as_mut(), true).await {
                         error!(
                             "Error sending reply-requested keep-alive: {}",
@@ -430,10 +449,23 @@ impl CdcProcessor {
             wal_end, reply_requested
         );
 
+        // A ticket waits on this keepalive reaching the writer, advance or not.
+        let answers = if self.transaction_open {
+            None
+        } else {
+            self.answer_pending
+                .take()
+                .filter(|ticket| *ticket > self.answer_sent)
+        };
+        if let Some(ticket) = answers {
+            self.answer_sent = ticket;
+        }
+        let advances = wal_end > self.last_decoded_lsn;
+
         // Advance our position to the decoder's read cursor. All WAL up to this point
         // has been processed by the logical decoder — any pending output is buffered
         // server-side and will be re-decoded on reconnect.
-        if wal_end > self.last_decoded_lsn {
+        if advances {
             self.last_received_lsn = wal_end;
             self.last_decoded_lsn = wal_end;
             self.received_lsn_shared
@@ -443,11 +475,15 @@ impl CdcProcessor {
                 .cdc
                 .received_lsn
                 .set(wal_end.get() as f64);
-
-            // Forward a keep-alive mark to the writer so its applied-LSN
-            // watermark can advance during idle periods (no published-table
-            // transactions).
-            self.writer_send(CdcCommand::KeepAliveMark { lsn: wal_end })?;
+        }
+        // Forward a keep-alive mark to the writer so its applied-LSN
+        // watermark can advance during idle periods (no published-table
+        // transactions).
+        if advances || answers.is_some() {
+            self.writer_send(CdcCommand::KeepAliveMark {
+                lsn: wal_end,
+                answers,
+            })?;
         }
 
         if reply_requested {
@@ -504,7 +540,8 @@ impl CdcProcessor {
     /// Forwards a `Begin` marker so the writer enters a source-transaction
     /// frame explicitly. The watermark does not advance here (only at
     /// `CommitMark`/`KeepAliveMark`); this is purely the frame delimiter.
-    async fn process_begin(&self, body: &BeginBody) -> Result<(), CdcEventError> {
+    async fn process_begin(&mut self, body: &BeginBody) -> Result<(), CdcEventError> {
+        self.transaction_open = true;
         self.writer_send(CdcCommand::Begin { xid: body.xid() })
     }
 
@@ -515,7 +552,12 @@ impl CdcProcessor {
     /// guaranteeing the watermark is transaction-aligned: by the time the
     /// writer processes the mark, every mutation enqueued earlier in this
     /// transaction has been applied (mpsc preserves order).
-    async fn process_commit(&self, body: &CommitBody) -> Result<(), CdcEventError> {
+    async fn process_commit(&mut self, body: &CommitBody) -> Result<(), CdcEventError> {
+        self.transaction_open = false;
+        // A keepalive inside the transaction answered nothing: ask again.
+        if self.answer_pending.is_some() {
+            self.watermark_nudge.notify_one();
+        }
         self.writer_send(CdcCommand::CommitMark {
             lsn: Lsn::from_raw(body.end_lsn()),
         })

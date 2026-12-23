@@ -531,14 +531,22 @@ fn cdc_keepalive_run_coalesce(
     first: CdcCommand,
     cdc_rx: &mut UnboundedReceiver<CdcCommand>,
 ) -> (CdcCommand, Option<CdcCommand>) {
-    let CdcCommand::KeepAliveMark { mut lsn } = first else {
+    let CdcCommand::KeepAliveMark {
+        mut lsn,
+        mut answers,
+    } = first
+    else {
         return (first, None);
     };
     let mut absorbed = 0u64;
     let trailing = loop {
         match cdc_rx.try_recv() {
-            Ok(CdcCommand::KeepAliveMark { lsn: next }) => {
+            Ok(CdcCommand::KeepAliveMark {
+                lsn: next,
+                answers: next_answers,
+            }) => {
                 lsn = lsn.max(next);
+                answers = answers.max(next_answers);
                 absorbed += 1;
             }
             Ok(other) => break Some(other),
@@ -551,7 +559,7 @@ fn cdc_keepalive_run_coalesce(
             .keepalive_marks_coalesced
             .increment(absorbed);
     }
-    (CdcCommand::KeepAliveMark { lsn }, trailing)
+    (CdcCommand::KeepAliveMark { lsn, answers }, trailing)
 }
 
 #[cfg(test)]
@@ -564,6 +572,7 @@ mod tests {
     fn mark(lsn: u64) -> CdcCommand {
         CdcCommand::KeepAliveMark {
             lsn: Lsn::from_raw(lsn),
+            answers: None,
         }
     }
 
@@ -576,12 +585,31 @@ mod tests {
         tx.send(mark(9)).expect("queue mark after begin");
 
         let (first, trailing) = cdc_keepalive_run_coalesce(mark(3), &mut rx);
-        assert!(matches!(first, CdcCommand::KeepAliveMark { lsn } if lsn == Lsn::from_raw(7)));
+        assert!(matches!(first, CdcCommand::KeepAliveMark { lsn, .. } if lsn == Lsn::from_raw(7)));
         assert!(matches!(trailing, Some(CdcCommand::Begin { xid: 42 })));
         // The mark after the run is left for the next iteration, in order.
         assert!(
-            matches!(rx.try_recv(), Ok(CdcCommand::KeepAliveMark { lsn }) if lsn == Lsn::from_raw(9))
+            matches!(rx.try_recv(), Ok(CdcCommand::KeepAliveMark { lsn, .. }) if lsn == Lsn::from_raw(9))
         );
+    }
+
+    /// A collapsed run answers the highest ticket any of its marks did.
+    #[test]
+    fn test_keepalive_run_keeps_the_highest_ticket_answered() {
+        let answering = |lsn: u64, ticket: u64| CdcCommand::KeepAliveMark {
+            lsn: Lsn::from_raw(lsn),
+            answers: Some(ticket),
+        };
+        let (tx, mut rx) = unbounded_channel();
+        tx.send(answering(4, 6)).expect("queue mark");
+        tx.send(mark(5)).expect("queue mark");
+        tx.send(answering(5, 2)).expect("queue mark");
+        let (first, trailing) = cdc_keepalive_run_coalesce(mark(3), &mut rx);
+        assert!(matches!(
+            first,
+            CdcCommand::KeepAliveMark { lsn, answers: Some(6) } if lsn == Lsn::from_raw(5)
+        ));
+        assert!(trailing.is_none());
     }
 
     #[test]
@@ -589,7 +617,7 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         tx.send(mark(2)).expect("queue mark");
         let (first, trailing) = cdc_keepalive_run_coalesce(mark(1), &mut rx);
-        assert!(matches!(first, CdcCommand::KeepAliveMark { lsn } if lsn == Lsn::from_raw(2)));
+        assert!(matches!(first, CdcCommand::KeepAliveMark { lsn, .. } if lsn == Lsn::from_raw(2)));
         assert!(trailing.is_none());
         assert!(rx.try_recv().is_err());
     }

@@ -17,7 +17,11 @@ use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+use crate::cache::generation::Generation;
+use crate::cache::messages::PortalRun;
+use crate::cache::portal_proof::{OriginRead, ReadStamp};
 use crate::pg::protocol::session::ResultFormats;
+use crate::query::Fingerprint;
 use crate::settings::PgSettings;
 
 /// Process-wide, so no id is used twice across cache restarts: a portal from
@@ -30,6 +34,13 @@ const RELEASE_BATCH_MAX: usize = 1024;
 /// Reads of a query forwarded after its result outgrew the row cap, before
 /// one tries to store it again.
 pub(crate) const OVER_CAP_FORWARDS: u8 = 64;
+
+/// Pages of its first Execute's row limit a serve keeps of a result it
+/// leaves the rest of to origin.
+const KEPT_PAGES: u64 = 4;
+
+/// Rows kept of such a result when no frame of the Bind's unit ran it.
+const KEPT_ROWS_UNPAGED: u64 = 1000;
 
 /// One result column's type: its type OID and type modifier.
 pub(crate) type ColumnType = (u32, i32);
@@ -186,6 +197,24 @@ impl PortalSnapshots {
         }
     }
 
+    /// Rows a serve keeps of a result it leaves the rest of to origin
+    /// (ADR-077); `None` when that is less than the portal's first page.
+    pub(crate) fn kept_rows(&self, run: PortalRun) -> Option<u64> {
+        let (rows, page) = match run {
+            PortalRun::Limit(max_rows) => {
+                let page = u64::from(max_rows.get());
+                (page.saturating_mul(KEPT_PAGES), page)
+            }
+            PortalRun::Store | PortalRun::Whole => (KEPT_ROWS_UNPAGED, 1),
+        };
+        // Origin skips the kept rows a client has read with one Execute,
+        // whose row limit is an `i32`.
+        let rows = rows
+            .min(self.max_rows)
+            .min(u64::from(i32::MAX.unsigned_abs()));
+        (rows >= page).then_some(rows)
+    }
+
     /// Find or claim the table for results of `column_types`.
     pub(crate) fn table_claim(self: &Arc<Self>, column_types: &[ColumnType]) -> TableClaim {
         let key = row_type_key(column_types);
@@ -258,12 +287,35 @@ impl Drop for PortalSnapshot {
 pub struct StoredPortal {
     /// The portal's RowDescription, under its result formats.
     pub row_description: Bytes,
-    /// How many rows the result has.
+    /// How many rows are stored: the whole result, or its first rows when
+    /// `origin` is set.
     pub rows: u64,
     /// How many of them the client has been sent.
     pub position: u64,
     /// Where the rows not yet sent are; `None` once there are none.
     pub snapshot: Option<Arc<PortalSnapshot>>,
+    /// The result is longer than the stored rows, and origin holds the
+    /// portal for the rest (ADR-077).
+    pub origin: Option<OriginRest>,
+}
+
+/// The cache entry a stored portal's rows were read from, as it stood then.
+#[derive(Debug, Clone, Copy)]
+pub struct KeptQuery {
+    pub(crate) fingerprint: Fingerprint,
+    pub(crate) generation: Generation,
+}
+
+/// Origin's portal over a result the cache stored the first rows of.
+#[derive(Debug)]
+pub struct OriginRest {
+    pub query: KeptQuery,
+    /// What the serve noted before it read the stored rows.
+    pub stamp: ReadStamp,
+    /// What origin reported around its Bind, once it has.
+    pub read: Option<OriginRead>,
+    /// The stored rows are known to be the first rows of origin's portal.
+    pub proven: bool,
 }
 
 /// The rows one Execute of a stored portal takes.
@@ -280,6 +332,19 @@ pub struct PortalTake {
 }
 
 impl StoredPortal {
+    /// Whether the stored rows answer an Execute with row limit `max_rows`:
+    /// always when they are the whole result, else while the Execute ends
+    /// within them.
+    pub fn answers(&self, max_rows: i32) -> bool {
+        if self.origin.is_none() {
+            return true;
+        }
+        u64::try_from(max_rows)
+            .ok()
+            .filter(|limit| *limit > 0)
+            .is_some_and(|limit| self.position.saturating_add(limit) <= self.rows)
+    }
+
     /// Take the rows an Execute with row limit `max_rows` returns (0 or
     /// less for every row left), and drop the snapshot once none are left.
     pub fn execute_take(&mut self, max_rows: i32) -> PortalTake {
@@ -392,6 +457,8 @@ async fn reaper_connect(cache: &PgSettings) -> Option<Client> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
@@ -445,7 +512,59 @@ mod tests {
             rows,
             position,
             snapshot: None,
+            origin: None,
         }
+    }
+
+    /// A result origin holds the rest of is answered from the stored rows
+    /// only by an Execute that ends within them.
+    #[test]
+    fn test_answers_within_the_stored_rows_of_a_longer_result() {
+        let mut portal = stored(8, 0);
+        assert!(portal.answers(0), "the whole result is stored");
+        assert!(portal.answers(100));
+
+        portal.origin = Some(OriginRest {
+            query: KeptQuery {
+                fingerprint: Fingerprint::from_raw(1),
+                generation: Generation::from_raw(1),
+            },
+            stamp: ReadStamp::empty(),
+            read: None,
+            proven: true,
+        });
+        assert!(portal.answers(8));
+        assert!(!portal.answers(9));
+        assert!(
+            !portal.answers(0),
+            "an Execute for every row runs past them"
+        );
+        portal.position = 6;
+        assert!(portal.answers(2));
+        assert!(!portal.answers(3));
+        portal.position = 8;
+        assert!(!portal.answers(1));
+    }
+
+    #[test]
+    fn test_kept_rows_are_four_pages_within_the_row_cap() {
+        let (release_tx, _release_rx) = unbounded_channel();
+        let snapshots = PortalSnapshots::new(500, release_tx);
+        let limit = |rows: u32| PortalRun::Limit(NonZeroU32::new(rows).expect("row limit"));
+        assert_eq!(snapshots.kept_rows(limit(10)), Some(40));
+        assert_eq!(snapshots.kept_rows(limit(125)), Some(500));
+        assert_eq!(snapshots.kept_rows(limit(500)), Some(500));
+        assert_eq!(snapshots.kept_rows(limit(501)), None, "less than a page");
+        assert_eq!(snapshots.kept_rows(PortalRun::Store), Some(500));
+
+        let (release_tx, _release_rx) = unbounded_channel();
+        let snapshots = PortalSnapshots::new(100_000, release_tx);
+        assert_eq!(snapshots.kept_rows(PortalRun::Store), Some(1000));
+
+        let (release_tx, _release_rx) = unbounded_channel();
+        let snapshots = PortalSnapshots::new(0, release_tx);
+        assert_eq!(snapshots.kept_rows(limit(10)), None);
+        assert_eq!(snapshots.kept_rows(PortalRun::Store), None);
     }
 
     fn take_parts(portal: &mut StoredPortal, max_rows: i32) -> (u64, u64, bool) {
@@ -486,6 +605,7 @@ mod tests {
             rows: 3,
             position: 1,
             snapshot: Some(Arc::new(snapshots.snapshot_open(table))),
+            origin: None,
         };
         drop(portal.execute_take(1));
         assert!(portal.snapshot.is_some());

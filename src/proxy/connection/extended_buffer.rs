@@ -11,9 +11,9 @@ use tokio_util::bytes::{Bytes, BytesMut};
 use super::cache_batch::{BatchEnd, DispatchContext};
 use super::session::StatementId;
 use super::unit::{Unit, UnitEnd};
-use crate::cache::QueryParameters;
 use crate::cache::messages::{DescribeReply, MessageSlices, PipelineDescribe, PortalRun};
 use crate::cache::query::DigestedQuery;
+use crate::cache::{KeptQuery, QueryParameters};
 use crate::pg::protocol::session::ResultFormats;
 use crate::proxy::exchange::{Audience, Expected, ExpectedReplies, FramesEnd, Reply};
 use crate::query::write::{SessionEffect, StatementEffects};
@@ -271,14 +271,19 @@ impl Segment {
     }
 }
 
-/// The Parse and Bind that make a portal the cache ran, under the proxy's own
-/// statement name.
+/// What puts origin's portal where the client has read to.
 pub(super) struct PortalBring {
-    pub(super) parse: Bytes,
-    pub(super) bind: Bytes,
+    /// The Parse and Bind that make a portal the cache ran, under the
+    /// proxy's own statement name. `None` when origin holds the portal
+    /// already, for the rows past those the cache stored (ADR-077).
+    pub(super) make: Option<(Bytes, Bytes)>,
     /// The rows the client has read, which origin's run of the portal
     /// skips; 0 runs it to its end, and `None` runs none of it.
     pub(super) execute_max_rows: Option<i32>,
+    /// Set when an Execute brings a portal origin holds for the rows past
+    /// those the cache kept: the entry the kept rows were read from, which
+    /// the read counts against (ADR-077).
+    pub(super) read_past: Option<KeptQuery>,
 }
 
 /// A statement the frames use and do not parse themselves.

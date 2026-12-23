@@ -242,6 +242,12 @@ pub mod names {
     /// Row-limited Executes inside a block sent to origin instead of stored,
     /// by reason.
     pub const CACHE_PORTAL_SNAPSHOT_FORWARDS: &str = "pgcache.cache.portal_snapshot.forwards";
+    /// Results whose first rows were stored and whose rest was left to a
+    /// portal on origin (ADR-077).
+    pub const CACHE_PORTAL_SNAPSHOT_PARTIAL: &str = "pgcache.cache.portal_snapshot.partial";
+    /// Portals read past their stored rows, which origin answered from
+    /// there on.
+    pub const CACHE_PORTAL_SNAPSHOT_HANDOVERS: &str = "pgcache.cache.portal_snapshot.handovers";
     /// Snapshot tables in the cache database.
     pub const CACHE_PORTAL_SNAPSHOT_TABLES: &str = "pgcache.cache.portal_snapshot.tables";
     /// Memo entries dropped as stale (CDC-evicted via the seqlock). Entries
@@ -805,6 +811,10 @@ pub struct CacheHandles {
     pub portal_snapshot_forward_over_cap: Counter,
     pub portal_snapshot_forward_table_pending: Counter,
     pub portal_snapshot_forward_table_failed: Counter,
+    pub portal_snapshot_forward_unproven: Counter,
+    pub portal_snapshot_forward_unsettled: Counter,
+    pub portal_snapshot_partial: Counter,
+    pub portal_snapshot_handovers: Counter,
     pub portal_snapshot_tables: Gauge,
     pub memo_entries: Gauge,
     pub memo_bytes: Gauge,
@@ -859,8 +869,10 @@ impl CacheHandles {
             CACHE_MEMO_REFUSED, CACHE_MEMO_REPLACEMENTS, CACHE_MEMO_SLOTS,
             CACHE_MEMORY_BUDGET_BYTES, CACHE_MEMORY_USED_BYTES, CACHE_MV_BUILDS_SUPPRESSED,
             CACHE_MV_FALLTHROUGH, CACHE_MV_HITS, CACHE_POOL_AVAILABLE, CACHE_POOL_RECYCLED,
-            CACHE_POOL_REPLENISHED, CACHE_PORTAL_SNAPSHOT_FORWARDS, CACHE_PORTAL_SNAPSHOT_PAGES,
-            CACHE_PORTAL_SNAPSHOT_STORED, CACHE_PORTAL_SNAPSHOT_TABLES, CACHE_QUERY_COUNT_CAP,
+            CACHE_POOL_REPLENISHED, CACHE_PORTAL_SNAPSHOT_FORWARDS,
+            CACHE_PORTAL_SNAPSHOT_HANDOVERS, CACHE_PORTAL_SNAPSHOT_PAGES,
+            CACHE_PORTAL_SNAPSHOT_PARTIAL, CACHE_PORTAL_SNAPSHOT_STORED,
+            CACHE_PORTAL_SNAPSHOT_TABLES, CACHE_QUERY_COUNT_CAP,
             CACHE_REFERENCE_ONLY_FORWARD_TOTAL, CACHE_REG_GATE_BTLBW, CACHE_REG_GATE_DRAIN_RATE,
             CACHE_REG_GATE_LOADING, CACHE_REG_GATE_QUEUE_MIN, CACHE_REG_GATE_RATE,
             CACHE_REGISTRATION_THROTTLED, CACHE_REGISTRATION_THROTTLED_TOTAL, CACHE_RESTARTS_TOTAL,
@@ -886,6 +898,10 @@ impl CacheHandles {
             portal_snapshot_forward_over_cap: metrics::counter!(CACHE_PORTAL_SNAPSHOT_FORWARDS, "reason" => "over_cap"),
             portal_snapshot_forward_table_pending: metrics::counter!(CACHE_PORTAL_SNAPSHOT_FORWARDS, "reason" => "table_pending"),
             portal_snapshot_forward_table_failed: metrics::counter!(CACHE_PORTAL_SNAPSHOT_FORWARDS, "reason" => "table_failed"),
+            portal_snapshot_forward_unproven: metrics::counter!(CACHE_PORTAL_SNAPSHOT_FORWARDS, "reason" => "unproven"),
+            portal_snapshot_forward_unsettled: metrics::counter!(CACHE_PORTAL_SNAPSHOT_FORWARDS, "reason" => "unsettled"),
+            portal_snapshot_partial: metrics::counter!(CACHE_PORTAL_SNAPSHOT_PARTIAL),
+            portal_snapshot_handovers: metrics::counter!(CACHE_PORTAL_SNAPSHOT_HANDOVERS),
             portal_snapshot_tables: metrics::gauge!(CACHE_PORTAL_SNAPSHOT_TABLES),
             memo_evictions: metrics::counter!(CACHE_MEMO_EVICTIONS),
             memo_replacements: metrics::counter!(CACHE_MEMO_REPLACEMENTS),

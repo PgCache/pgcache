@@ -7,6 +7,7 @@ use tokio_util::bytes::Bytes;
 use super::cacheability_memo::CacheabilityCache;
 use super::{ProxyMode, ProxyStatus};
 use crate::catalog::SharedFunctionCatalog;
+use crate::pg::OriginSnapshot;
 use crate::{
     cache::CacheDispatchHandle,
     pg::protocol::backend::TransactionStatus,
@@ -46,6 +47,14 @@ use session::Session;
 use telemetry::QueryTelemetry;
 use transaction_isolation::{BlockOpening, TransactionForwardReason};
 use write_log::{RawDecision, RawForwardCause, RawForwardReason, WriteLog, forward_cause};
+
+/// The probes around the Bind of a portal the cache stored the first rows
+/// of.
+struct PortalProbe {
+    portal: EcoString,
+    /// Origin's snapshot ahead of the Bind, once answered.
+    before: Option<OriginSnapshot>,
+}
 
 /// Manages state for a single client connection.
 /// Encapsulates transaction state, query fingerprint cache, and protocol state.
@@ -88,6 +97,10 @@ pub(super) struct ConnectionState {
     /// takes its snapshot. An injected `SELECT` waits for one rather than
     /// take the snapshot itself.
     block_snapshot: BlockSnapshot,
+
+    /// The portal whose Bind origin was sent with a probe either side, until
+    /// both are answered (ADR-077).
+    portal_probe: Option<PortalProbe>,
 
     /// A cache serve was abandoned mid-response inside a block: the connection
     /// closes once the serve returns so origin rolls the block back.

@@ -6,6 +6,10 @@
 //! page read back from there. A Bind's result is stored whole, and nothing of
 //! it is sent. Nothing reaches the client before the result is known to be
 //! safe to answer, so every failure up to then still falls back to origin.
+//!
+//! A serve told how many rows to keep stores no more of a longer result
+//! and sends nothing: origin holds the portal for the rest, and the first
+//! page is read once the stored rows are known to be origin's (ADR-077).
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -18,9 +22,10 @@ use super::pipeline_frames::{ClientWriter, PipelineFrames};
 use super::{leading_replies, row_count_bind_text, serve_query_send};
 use crate::cache::messages::{DescribeReply, PortalRun};
 use crate::cache::mv::{MvServe, mv_serve_sql_into};
+use crate::cache::portal_proof::ReadStamp;
 use crate::cache::portal_snapshot::{
-    PortalSnapshot, PortalSnapshots, SnapshotTable, StoredPortal, TableClaim,
-    row_description_column_types,
+    KeptQuery, OriginRest, PortalSnapshot, PortalSnapshots, SnapshotTable, StoredPortal,
+    TableClaim, row_description_column_types,
 };
 use crate::cache::query_cache::ServeRequest;
 use crate::cache::runtime::serve_pool::ConnectionGuard;
@@ -47,6 +52,9 @@ const KEPT_SERVE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) enum KeptOutcome {
     /// The client has its first page; the record answers the rest.
     Served(StoredPortal),
+    /// Nothing was sent; the record holds the first rows of a longer
+    /// result, and origin is to hold the portal for the rest.
+    Prefix(StoredPortal),
     /// Nothing was sent; origin answers.
     Forward,
 }
@@ -139,13 +147,19 @@ async fn kept_serve(
             rows: probe.count,
             position: probe.count,
             snapshot: None,
+            origin: None,
         }));
     }
 
     let Some(snapshot) = snapshot_claim(conn, snapshots, &row_description).await? else {
         return Ok(KeptOutcome::Forward);
     };
-    let write = snapshot_write_send(conn, msg, &snapshot, snapshots.max_rows, max_rows).await?;
+    // Stamped ahead of the read that fills the table.
+    let stamp = msg
+        .kept_rows
+        .and_then(|_| ReadStamp::take(state_view, &msg.bound.relation_oids()));
+    let rows_max = msg.kept_rows.unwrap_or(snapshots.max_rows);
+    let write = snapshot_write_send(conn, msg, &snapshot, rows_max, max_rows).await?;
     let mut frames = PipelineFrames::default();
     let stored = loop {
         let Some((statement, frame)) = frames.next(conn).await? else {
@@ -156,6 +170,40 @@ async fn kept_serve(
             break command_complete_rows(&frame.data).ok_or(CacheError::InvalidMessage)?;
         }
     };
+    if let Some(kept) = msg.kept_rows
+        && stored > kept
+    {
+        let query = KeptQuery {
+            fingerprint: msg.fingerprint,
+            generation: msg.generation,
+        };
+        frames.drain(conn).await?;
+        let Some(stamp) = stamp else {
+            // A change to the query's relations was being applied.
+            state_view.growth_vote(query);
+            crate::metrics::handles()
+                .cache
+                .portal_snapshot_forward_unproven
+                .increment(1);
+            return Ok(KeptOutcome::Forward);
+        };
+        crate::metrics::handles()
+            .cache
+            .portal_snapshot_partial
+            .increment(1);
+        return Ok(KeptOutcome::Prefix(StoredPortal {
+            row_description,
+            rows: kept,
+            position: 0,
+            snapshot: Some(Arc::new(snapshot)),
+            origin: Some(OriginRest {
+                query,
+                stamp,
+                read: None,
+                proven: false,
+            }),
+        }));
+    }
     if stored > snapshots.max_rows {
         state_view.over_cap_mark(msg.fingerprint, msg.generation);
         crate::metrics::handles()
@@ -204,6 +252,7 @@ async fn kept_serve(
         rows: stored,
         position: page_rows,
         snapshot: (page_rows < stored).then(|| Arc::new(snapshot)),
+        origin: None,
     }))
 }
 
@@ -374,9 +423,10 @@ struct SnapshotWrite {
     page: Option<usize>,
 }
 
-/// Send the result's write into `snapshot` and the read of its first
-/// `page_rows` rows, if any, under the client's settings and one Sync: the
-/// read sees the write, and a failure leaves nothing stored.
+/// Send the write of the result's first `max_rows_stored` rows and one
+/// more into `snapshot`, and the read of its first `page_rows` rows, if any,
+/// under the client's settings and one Sync: the read sees the write, and a
+/// failure leaves nothing stored.
 async fn snapshot_write_send(
     conn: &mut CacheConnection,
     msg: &ServeRequest,

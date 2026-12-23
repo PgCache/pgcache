@@ -79,6 +79,7 @@ impl CacheDispatch {
                     serving: None,
                     referenced: false,
                     over_cap_forwards: 0,
+                    growth_votes: 0,
                     // Writer fills this in after resolution/classification.
                     mv: MvMeta::new(ShapeGate::Skip, None),
                 },
@@ -95,6 +96,7 @@ impl CacheDispatch {
                 session_key,
                 cacheable_query: pq.cacheable_query.clone(),
                 rows_needed: None,
+                rows_kept: None,
                 keying: Arc::clone(&keying),
                 started_at: Instant::now(),
                 subsumption_tx,
@@ -135,6 +137,9 @@ impl CacheDispatch {
             session_key,
             cacheable_query,
             rows_needed: msg.rows_needed(),
+            rows_kept: self
+                .kept_rows_offered(&msg)
+                .and_then(|kept| msg.rows_needed_kept(kept)),
             keying: Arc::clone(&msg.keying),
             started_at: Instant::now(),
             subsumption_tx,

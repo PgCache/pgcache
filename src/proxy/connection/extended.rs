@@ -440,7 +440,7 @@ impl ConnectionState {
         let bring = snapshot
             .portal_name
             .as_deref()
-            .and_then(|portal_name| self.portal_bring(portal_name));
+            .and_then(|portal_name| self.portal_bring_read(portal_name));
         let session = (snapshot.effects.session != SessionEffect::None)
             .then(|| snapshot.effects.session.clone());
         if let Some(session) = &session {
