@@ -94,6 +94,7 @@ impl CacheDispatch {
                 fingerprint,
                 session_key,
                 cacheable_query: pq.cacheable_query.clone(),
+                rows_needed: None,
                 keying: Arc::clone(&keying),
                 started_at: Instant::now(),
                 subsumption_tx,
@@ -133,6 +134,7 @@ impl CacheDispatch {
             fingerprint,
             session_key,
             cacheable_query,
+            rows_needed: msg.rows_needed(),
             keying: Arc::clone(&msg.keying),
             started_at: Instant::now(),
             subsumption_tx,
@@ -158,7 +160,7 @@ impl CacheDispatch {
                 // Subsumed queries have mv_state = MeasurePending (see Future Work:
                 // "MV first-pop for subsumed queries"); mv_dispatch_decide returns
                 // false and the serve goes through the fallthrough path.
-                let rows_needed = msg.limit.rows_needed();
+                let rows_needed = msg.rows_needed();
                 let mv = self.mv_dispatch_decide(fingerprint, rows_needed);
                 self.pool_serve(fingerprint, msg, bound, serve_shape, generation, mv)
             }

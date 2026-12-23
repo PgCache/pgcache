@@ -64,6 +64,8 @@ struct PopulationOutcome {
     /// Bytes of COPY text loaded into staging.
     cached_bytes: usize,
     row_count: u64,
+    /// See `PopulationMerge.whole`.
+    whole: bool,
     /// Staging tables loaded, one per relation.
     staged: Vec<(Oid, EcoString)>,
     /// Origin snapshot taken before the reads.

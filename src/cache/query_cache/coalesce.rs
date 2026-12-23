@@ -136,7 +136,7 @@ impl CacheDispatch {
         let primary = waiters.remove(0);
 
         // Check whether the cached rows cover this group's LIMIT
-        let primary_needed = primary.limit.rows_needed();
+        let primary_needed = primary.rows_needed();
         if !limit_is_sufficient(serving.max_limit, primary_needed) {
             let _ = primary.forward();
             for msg in waiters {

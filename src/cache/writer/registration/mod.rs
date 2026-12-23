@@ -135,6 +135,7 @@ pub(super) fn cached_query_insert(
         population: resolution.population,
         serve_shape: resolution.serve_shape,
         max_limit: resolution.max_limit,
+        whole: false,
         cached_bytes: 0,
         registration_started_at: Some(identity.started_at),
         invalidated: false,

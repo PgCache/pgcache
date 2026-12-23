@@ -1347,6 +1347,47 @@ async fn test_limit_all_and_string_forms_are_cached() -> Result<(), Error> {
     Ok(())
 }
 
+/// A LIMIT above the row count loads every row of the result, so the entry
+/// is kept as a query with no LIMIT is: a DELETE is applied in place, and a
+/// larger LIMIT of the same query is served without loading again.
+#[tokio::test]
+async fn test_limit_above_the_row_count_is_kept_as_no_limit() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    setup_items_table(&mut ctx).await?;
+
+    let query = "SELECT id, name FROM items WHERE category = 'z' ORDER BY id LIMIT 10";
+    let m = query_warm(&mut ctx, query).await?;
+    let m = origin_change_applied_in_place(&mut ctx, m, "DELETE FROM items WHERE id = 7", query)
+        .await?;
+
+    let larger = "SELECT id, name FROM items WHERE category = 'z' ORDER BY id LIMIT 20";
+    assert_proxy_rows_match_origin(&mut ctx, larger).await?;
+    assert_cache_hit(&mut ctx, m).await?;
+    Ok(())
+}
+
+/// A reload reads under the LIMIT again. Once the result has grown past it
+/// the entry is a limited one: a subquery change that shrinks the result
+/// invalidates it, since the row that takes the vacated place was not loaded.
+/// Under the CLOCK policy, which reloads an invalidated entry as registered.
+#[tokio::test]
+async fn test_limit_reached_by_a_reload_is_a_limit_again() -> Result<(), Error> {
+    let mut ctx = TestContext::setup_clock(1).await?;
+    setup_population_cap_tables(&mut ctx).await?;
+    ctx.query("CREATE TABLE pg (id INTEGER PRIMARY KEY)", &[])
+        .await?;
+    ctx.query("INSERT INTO pg (id) VALUES (1), (2)", &[])
+        .await?;
+    ctx.cdc_decode_settle().await?;
+
+    let query = "SELECT id FROM pa WHERE x IN (SELECT id FROM pg) ORDER BY id LIMIT 3";
+    let m = query_warm(&mut ctx, query).await?;
+    origin_change_invalidates(&mut ctx, m, "INSERT INTO pg (id) VALUES (3), (4)", query).await?;
+
+    let m = ctx.metrics().await?;
+    origin_change_invalidates(&mut ctx, m, "DELETE FROM pg WHERE id = 1", query).await
+}
+
 /// `FETCH FIRST n ROWS WITH TIES` returns every row tied with the last one
 /// (PGC-643). The count alone does not say how many rows that is, so the
 /// read goes to origin every time.

@@ -398,6 +398,7 @@ pub(super) fn merge_fixture(
         staged,
         cached_bytes: 0,
         row_count: 0,
+        whole: false,
         snapshot: Arc::new(OriginSnapshot::new(0, 0, vec![])),
         snapshot_lsn: Lsn::from_raw(0),
         enqueued_at: Instant::now(),

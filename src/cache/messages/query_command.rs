@@ -118,6 +118,10 @@ pub struct RegisterRequest {
     /// Resolve command made.
     pub session_key: SessionKey,
     pub cacheable_query: SubstitutedQuery,
+    /// Rows of the result the registering read needs, `None` for all of
+    /// them: its LIMIT cut to its Execute's row limit when the portal ends
+    /// with the read. A pinned query needs what its own LIMIT says.
+    pub rows_needed: Option<u64>,
     pub keying: Arc<KeyingSettings>,
     pub started_at: Instant,
     /// Writer sends subsumption result back so the dispatch can route the held request.
@@ -283,6 +287,9 @@ pub struct PopulationMerge {
     pub staged: Vec<(Oid, EcoString)>,
     pub cached_bytes: usize,
     pub row_count: u64,
+    /// The population had a row cap and no read reached it: the staged rows
+    /// are every row of the result, as a population with no cap loads.
+    pub whole: bool,
     /// Origin snapshot taken before the population reads: a transaction it
     /// sees is reflected in every staged table (PGC-484).
     pub snapshot: Arc<OriginSnapshot>,

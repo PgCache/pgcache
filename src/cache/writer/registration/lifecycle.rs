@@ -115,6 +115,11 @@ impl WriterRegistration {
         // A pinned invalidation leaves the entry its generation, and a
         // repeated readmit finds the one the first took.
         let new_generation = core.cache.generation_replace(cached.generation);
+        // The population ahead reads under the cap again, and may reach it.
+        if cached.whole {
+            cached.whole = false;
+            update_queries_limit_set(core, fingerprint, &cached.relation_oids, true);
+        }
 
         let at = ServingAt {
             generation: new_generation,
@@ -180,6 +185,7 @@ impl WriterRegistration {
             .get1_mut(fingerprint)
             .map(|mut query| {
                 query.cached_bytes = merge.cached_bytes;
+                query.whole = merge.whole;
                 let started_at = query.registration_started_at.take();
                 let at = ServingAt {
                     generation: query.generation,
@@ -187,15 +193,21 @@ impl WriterRegistration {
                         bound: Arc::clone(&query.bound),
                         read_facts: Arc::clone(&query.read_facts),
                         serve_shape: Arc::clone(&query.serve_shape),
-                        max_limit: query.max_limit,
+                        max_limit: query.limit_served(),
                         reference_only: query.reference_only,
                     }),
                 };
-                (at, started_at)
+                let unlimited = merge.whole.then(|| query.relation_oids.clone());
+                (at, started_at, unlimited)
             });
-        let Some((at, started_at)) = update_info else {
+        let Some((at, started_at, unlimited)) = update_info else {
             return;
         };
+        // A cap that cut nothing left the rows a population with no cap
+        // loads, so the entry need not be invalidated as a limited one is.
+        if let Some(relation_oids) = unlimited {
+            update_queries_limit_set(core, fingerprint, &relation_oids, false);
+        }
 
         // Record registration latency metric
         let population_duration_us = started_at.map(|s| {
@@ -287,6 +299,7 @@ impl WriterRegistration {
         if let Some(mut cached) = core.cache.cached_queries.remove1(fingerprint) {
             cached.generation = new_generation;
             cached.max_limit = new_max_limit;
+            cached.whole = false;
             cached.registration_started_at = Some(Instant::now());
             core.cache.cached_queries.insert_overwrite(cached);
         }

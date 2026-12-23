@@ -84,6 +84,7 @@ pub(super) async fn population_task(
     // (PGC-250).
     let mut cached_bytes: usize = 0;
     let mut row_count: u64 = 0;
+    let mut whole = work.max_limit.is_some();
     let task_start = Instant::now();
 
     // Relations whose staging table has been (re)created this attempt: the first
@@ -100,7 +101,11 @@ pub(super) async fn population_task(
         .map_into_report::<CacheError>()
         .attach_loc("reading the population's origin snapshot")?;
 
-    for PopulationRead { table_node, select } in population_reads(&work.population, work.max_limit)?
+    for PopulationRead {
+        table_node,
+        select,
+        cap,
+    } in population_reads(&work.population, work.max_limit)?
     {
         let table = table_metadata_find(&work.table_metadata, &work.population, table_node)?;
         let (staging, needs_create) = staging_table_find(&work.staging, table)?;
@@ -113,6 +118,7 @@ pub(super) async fn population_task(
         let (bytes, rows) = population_stream(connections, &copy_out, &copy_in, table).await?;
         cached_bytes += bytes;
         row_count += rows;
+        whole &= cap.cut_nothing(rows);
         if fresh {
             staged.push((table.relation_oid, staging));
         }
@@ -130,6 +136,7 @@ pub(super) async fn population_task(
     Ok(PopulationOutcome {
         cached_bytes,
         row_count,
+        whole,
         staged,
         snapshot,
         snapshot_lsn,
@@ -140,6 +147,43 @@ pub(super) async fn population_task(
 struct PopulationRead<'a> {
     table_node: Table<'a>,
     select: String,
+    cap: ReadCap,
+}
+
+/// What the rows a read returned say about the population's cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadCap {
+    /// The read has no cap.
+    None,
+    /// The read of a branch's only table stops at this many rows: fewer are
+    /// every row the query has.
+    Rows(u64),
+    /// A join's read folds the capped rows into one table's, so their count
+    /// is not the result's.
+    Folded,
+}
+
+impl ReadCap {
+    fn of(branch: Select<'_>, limit: Option<u64>) -> Self {
+        match limit {
+            None => Self::None,
+            Some(rows) if branch_single_table(branch) => Self::Rows(rows),
+            Some(_) => Self::Folded,
+        }
+    }
+
+    /// Whether a read that returned `rows` rows lost none to the cap.
+    fn cut_nothing(self, rows: u64) -> bool {
+        match self {
+            Self::None => true,
+            Self::Rows(cap) => rows < cap,
+            Self::Folded => false,
+        }
+    }
+}
+
+fn branch_single_table(branch: Select<'_>) -> bool {
+    branch.from().len() == 1 && branch.direct_tables().len() == 1
 }
 
 /// Every (branch, table) read of the population in order, skipping a read
@@ -160,7 +204,11 @@ fn population_reads(
             let dropped = padding.dropped_for(population, table_node);
             let select = population_select_build(population, table_node, branch, limit, dropped);
             if issued.insert((table_relation_oid(population, table_node), select.clone())) {
-                reads.push(PopulationRead { table_node, select });
+                reads.push(PopulationRead {
+                    table_node,
+                    select,
+                    cap: ReadCap::of(branch, limit),
+                });
             }
         }
     }
@@ -316,7 +364,7 @@ fn population_select_build(
     limit: Option<u64>,
     dropped: &[NodeId],
 ) -> String {
-    let single_table = branch.from().len() == 1 && branch.direct_tables().len() == 1;
+    let single_table = branch_single_table(branch);
     let window = limit.and_then(|limit| {
         let order_by = population_order_by(population, branch);
         debug_assert!(order_by.is_some(), "a capped population renders its sort");
@@ -626,6 +674,34 @@ mod tests {
                 "{label}: {sql}"
             );
         }
+    }
+
+    /// Only the capped read of a branch's one table shows, by returning
+    /// fewer rows than the cap, that the cap cut nothing.
+    #[test]
+    fn test_population_read_caps() {
+        let caps = |sql: &str, max_limit: Option<u64>| -> Vec<ReadCap> {
+            let catalog = population_catalog();
+            let population =
+                ResolvedQuery::parse_resolve(sql, &catalog, &["public"]).expect("resolve");
+            population_reads(&population, max_limit)
+                .expect("population reads")
+                .into_iter()
+                .map(|read| read.cap)
+                .collect()
+        };
+        let single = "SELECT name FROM users ORDER BY name";
+        let join = "SELECT u.name FROM users u JOIN orders o ON o.user_id = u.id";
+        let subquery = "SELECT id FROM users WHERE id IN (SELECT user_id FROM orders) ORDER BY id";
+        assert_eq!(caps(single, None), [ReadCap::None]);
+        assert_eq!(caps(single, Some(5)), [ReadCap::Rows(5)]);
+        assert_eq!(caps(join, Some(5)), [ReadCap::Folded, ReadCap::Folded]);
+        assert_eq!(caps(subquery, Some(5)), [ReadCap::Rows(5), ReadCap::None]);
+
+        assert!(ReadCap::None.cut_nothing(9));
+        assert!(ReadCap::Rows(5).cut_nothing(4));
+        assert!(!ReadCap::Rows(5).cut_nothing(5));
+        assert!(!ReadCap::Folded.cut_nothing(0));
     }
 
     /// A NULL-filled reference is read without the conjuncts a padded row

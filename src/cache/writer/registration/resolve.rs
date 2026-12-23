@@ -29,7 +29,7 @@ use crate::cache::{CacheError, CacheResult, MapIntoReport, ReportExt};
 use crate::catalog::{FunctionRow, PathFunctions, is_sql_form};
 use crate::oid::{FunctionOid, Oid};
 use crate::query::Fingerprint;
-use crate::query::ast::rope::{NodeKind, QueryTree};
+use crate::query::ast::rope::{Body, NodeKind, QueryTree};
 use crate::query::keying_settings::KeyingSettings;
 use crate::query::resolve::{ResolvedQuery, TableSlot};
 use crate::query::transform::{InlinedCall, query_tree_term_fragments_replace};
@@ -449,6 +449,21 @@ fn resolution_limits(
     (max_limit, mv_limit)
 }
 
+/// The rows a population needs for a read of `rows_needed` rows of `bound`:
+/// the lesser of the query's own LIMIT and the read's. A set operation
+/// populates per branch, which a row count of the result does not bound.
+fn read_max_limit(
+    bound: &ResolvedQuery,
+    user_max_limit: Option<u64>,
+    rows_needed: Option<u64>,
+) -> Option<u64> {
+    match (user_max_limit, rows_needed) {
+        (Some(limit), Some(rows)) => Some(limit.min(rows)),
+        (None, Some(rows)) if !matches!(bound.tree().root().body(), Body::SetOp(_)) => Some(rows),
+        (limit, _) => limit,
+    }
+}
+
 /// A query bound against the cache catalog: what the subsumption check reads.
 /// A check-only miss nothing covers stops here, so the rest of the
 /// resolution is never built for it.
@@ -502,6 +517,7 @@ impl WriterRegistration {
             return Err(CacheError::AliasStale.into());
         }
         let bound = query_pushdown(bound);
+        let user_max_limit = read_max_limit(&bound, user_max_limit, request.rows_needed);
 
         bound
             .enum_order_dependence_check()
@@ -636,5 +652,30 @@ impl WriterRegistration {
                 .fingerprint_insert(fingerprint, region, has_limit);
         }
         Ok(relation_oids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::mv_shape::tests::test_tables;
+
+    /// A read's row count lowers the query's own LIMIT and stands in for a
+    /// missing one, except over a set operation.
+    #[test]
+    fn test_read_max_limit() {
+        let catalog = test_tables();
+        let bound = |sql: &str| {
+            ResolvedQuery::parse_resolve(sql, &catalog, &["public"]).expect("resolve query")
+        };
+        let select = bound("SELECT id FROM orders ORDER BY id");
+        let union = bound("SELECT id FROM orders UNION SELECT id FROM users");
+
+        assert_eq!(read_max_limit(&select, None, None), None);
+        assert_eq!(read_max_limit(&select, Some(10), None), Some(10));
+        assert_eq!(read_max_limit(&select, None, Some(4)), Some(4));
+        assert_eq!(read_max_limit(&select, Some(10), Some(4)), Some(4));
+        assert_eq!(read_max_limit(&select, Some(10), Some(40)), Some(10));
+        assert_eq!(read_max_limit(&union, None, Some(4)), None);
     }
 }

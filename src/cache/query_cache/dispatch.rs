@@ -99,6 +99,16 @@ impl QueryRequest {
         }
     }
 
+    /// Rows of the query's result this read needs, `None` for all of them.
+    /// A portal the serve keeps can be read to its end.
+    pub(super) fn rows_needed(&self) -> Option<u64> {
+        if self.portal_keep() {
+            self.limit.rows_needed()
+        } else {
+            self.serve_limit().rows_needed()
+        }
+    }
+
     /// Whether the serve keeps what the portal's later Executes read
     /// (ADR-076): a Bind run by none of its unit's frames, or a row-limited
     /// Execute inside a block, whose portal outlives the Sync.
@@ -361,7 +371,7 @@ impl CacheDispatch {
         let Some((session_key, fingerprint)) = self.identity_resolve(&msg, &cfg).await else {
             return msg.forward();
         };
-        let target = self.dispatch_target(fingerprint, msg.limit, &cfg);
+        let target = self.dispatch_target(fingerprint, msg.rows_needed(), &cfg);
         trace!("{fingerprint}");
 
         let mut cache_entry = self.entry_lookup_timed(fingerprint);
@@ -545,13 +555,13 @@ impl CacheDispatch {
     fn dispatch_target(
         &self,
         fingerprint: Fingerprint,
-        limit: RowLimit,
+        rows_needed: Option<u64>,
         cfg: &DynamicConfig,
     ) -> DispatchTarget {
         DispatchTarget {
             fingerprint,
             input: DecisionInput {
-                rows_needed: limit.rows_needed(),
+                rows_needed,
                 admission_threshold: cfg.admission_threshold,
                 cache_policy: cfg.cache_policy,
                 throttled: self.state_view.throttled(),

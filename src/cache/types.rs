@@ -215,6 +215,10 @@ pub struct CachedQuery {
     /// `None` = all rows cached (query seen without LIMIT, or OFFSET-only).
     /// `Some(n)` = up to `n` rows cached (max LIMIT+OFFSET across all variants seen).
     pub max_limit: Option<u64>,
+    /// The last population read fewer rows than `max_limit`: the cache holds
+    /// every row of the result, and until the entry populates again it is
+    /// served and kept current as a query with no limit is.
+    pub whole: bool,
     /// Estimated size of cached data in bytes (sum of raw value bytes)
     pub cached_bytes: usize,
     /// Timestamp when registration started (for latency metrics)
@@ -232,6 +236,14 @@ pub struct CachedQuery {
     /// The populating parent whose Ready this entry waits for instead of
     /// populating (PGC-496); cleared when released.
     pub waiting_on: Option<Fingerprint>,
+}
+
+impl CachedQuery {
+    /// Rows the cache holds for a read of this entry: `max_limit`, or every
+    /// row when the cap cut nothing.
+    pub(crate) fn limit_served(&self) -> Option<u64> {
+        self.max_limit.filter(|_| !self.whole)
+    }
 }
 
 impl BiHashItem for CachedQuery {

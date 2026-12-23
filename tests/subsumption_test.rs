@@ -604,8 +604,8 @@ async fn test_subsumption_join_partial_coverage_not_subsumed() -> Result<(), Err
     Ok(())
 }
 
-/// Test that a cached query with LIMIT does NOT subsume.
-/// LIMIT restricts the number of rows cached, so coverage can't be guaranteed.
+/// A cached query whose LIMIT cut its result does not subsume: it holds
+/// only the rows of its window.
 #[tokio::test]
 async fn test_subsumption_with_limit_not_subsumed() -> Result<(), Error> {
     let mut ctx = TestContext::setup().await?;
@@ -621,18 +621,49 @@ async fn test_subsumption_with_limit_not_subsumed() -> Result<(), Error> {
     )
     .await?;
 
-    // Cache with LIMIT
+    // Cache with a LIMIT below the row count
     let m = ctx.metrics().await?;
-    ctx.simple_query("SELECT * FROM test_sub_limit LIMIT 5")
+    ctx.simple_query("SELECT * FROM test_sub_limit ORDER BY id LIMIT 2")
         .await?;
     let m = assert_cache_miss(&mut ctx, m).await?;
 
     ctx.cache_settle().await?;
 
-    // Query without LIMIT — not subsumed (cached has LIMIT)
+    // Query without LIMIT — not subsumed (the cached rows stop at the LIMIT)
     ctx.simple_query("SELECT * FROM test_sub_limit WHERE id = 1")
         .await?;
     let _m = assert_not_subsumed(&mut ctx, m).await?;
+
+    Ok(())
+}
+
+/// A cached query whose LIMIT is above its row count holds every row of its
+/// result, so it subsumes as a query with no LIMIT does.
+#[tokio::test]
+async fn test_subsumption_with_limit_above_the_row_count_subsumes() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+
+    ctx.query(
+        "CREATE TABLE test_sub_limit_whole (id integer PRIMARY KEY, data text)",
+        &[],
+    )
+    .await?;
+    ctx.query(
+        "INSERT INTO test_sub_limit_whole VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        &[],
+    )
+    .await?;
+
+    let m = ctx.metrics().await?;
+    ctx.simple_query("SELECT * FROM test_sub_limit_whole LIMIT 5")
+        .await?;
+    let m = assert_cache_miss(&mut ctx, m).await?;
+
+    ctx.cache_settle().await?;
+
+    ctx.simple_query("SELECT * FROM test_sub_limit_whole WHERE id = 1")
+        .await?;
+    let _m = assert_subsume_hit(&mut ctx, m).await?;
 
     Ok(())
 }

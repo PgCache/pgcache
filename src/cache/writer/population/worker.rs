@@ -468,6 +468,7 @@ impl PopulationWorker {
                     staged: outcome.staged,
                     cached_bytes: outcome.cached_bytes,
                     row_count: outcome.row_count,
+                    whole: outcome.whole,
                     snapshot: outcome.snapshot,
                     snapshot_lsn: outcome.snapshot_lsn,
                     enqueued_at: Instant::now(),
