@@ -7,7 +7,7 @@ use super::core::WriterCore;
 #[cfg(feature = "fault-injection")]
 use super::core::fault;
 use crate::cache::Generation;
-use crate::cache::{CacheError, CacheResult, MapIntoReport, types::CachedQueryState};
+use crate::cache::{CacheError, CacheResult, MapIntoReport, ReportExt, types::CachedQueryState};
 use crate::oid::{FunctionOid, Oid};
 use crate::query::Fingerprint;
 use crate::result::error_chain_format;
@@ -248,9 +248,13 @@ impl WriterCore {
         self.disk_pressure_ticks = self.disk_pressure_ticks.saturating_add(1);
         match self.disk_pressure_ticks {
             1 => {
-                // Rung 1: reclaim disk held by superseded generations (no query impact).
+                // Rung 1: reclaim that costs no cached content: superseded
+                // generations, and snapshot tables no portal has rows in.
                 let threshold = self.cache.generation_purge_threshold();
                 self.generation_purge(threshold).await?;
+                if self.portal_snapshot_tables_drop().await {
+                    self.disk_drop_backoff = true;
+                }
             }
             2 => {
                 // Rung 2: truncate Dirty MV tables (queries fall back to source eval).
@@ -258,12 +262,46 @@ impl WriterCore {
             }
             _ => {
                 // Rung 3+: drop the fewest-queries source table — coarse, but disk
-                // pressure is an emergency. Back off a tick afterwards.
+                // pressure is an emergency. Back off a tick afterwards. Snapshot
+                // tables that went idle since rung 1 go with it.
+                self.portal_snapshot_tables_drop().await;
                 self.disk_reclaim_drop_smallest().await?;
                 self.disk_drop_backoff = true;
             }
         }
         Ok(())
+    }
+
+    /// Drop every portal snapshot table no portal has rows in (ADR-076):
+    /// its next use creates it again. Returns whether any space was freed.
+    async fn portal_snapshot_tables_drop(&mut self) -> bool {
+        let idle = self.state_view.portal_snapshots.idle_take();
+        if idle.is_empty() {
+            return false;
+        }
+        let names = idle.names().collect::<Vec<_>>().join(", ");
+        let dropped = self
+            .db_cache
+            .batch_execute(&format!("DROP TABLE IF EXISTS {names}"))
+            .await
+            .map_into_report::<CacheError>()
+            .attach_loc("dropping idle portal snapshot tables");
+        match dropped {
+            Ok(()) => {
+                let tables = idle.dropped();
+                if tables > 0 {
+                    warn!(tables, "disk pressure: dropped idle portal snapshot tables");
+                }
+                tables > 0
+            }
+            Err(e) => {
+                error!(
+                    "portal snapshot table drop failed: {}",
+                    error_chain_format(e.current_context()),
+                );
+                false
+            }
+        }
     }
 
     /// Emergency reclaim: drop the source cache table referenced by the fewest

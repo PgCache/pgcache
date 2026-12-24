@@ -1632,3 +1632,134 @@ async fn test_long_portal_origin_refuses_is_answered_as_origin() -> Result<(), E
     assert_eq!(delta.cache_portal_snapshot_pages, 0, "and answered none");
     snapshot_rows_released(&ctx).await
 }
+
+const READ_NAMES: &str = "select name from sp_items where id >= $1 order by id";
+
+/// A path that forces disk pressure while a file is there, not there yet.
+fn pressure_sentinel(label: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "pgc_portal_pressure_{label}_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+/// How many portal snapshot tables the cache database has.
+async fn snapshot_tables(ctx: &TestContext) -> Result<i64, Error> {
+    let cache = connect_cache_db(&ctx.dbs).await?;
+    let count = cache
+        .query_one(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = 'pgcache_mv' AND tablename LIKE 'p\\_%'",
+            &[],
+        )
+        .await
+        .map_err(Error::other)?;
+    Ok(count.get(0))
+}
+
+/// Wait for the cache database to have `tables` portal snapshot tables.
+async fn snapshot_tables_await(ctx: &TestContext, tables: i64) -> Result<(), Error> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = snapshot_tables(ctx).await?;
+        if found == tables {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{found} portal snapshot tables, expected {tables}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Under disk pressure a snapshot table no portal has rows in is dropped,
+/// and the next result of its row type creates it again.
+#[tokio::test]
+async fn test_stored_portal_table_is_dropped_under_disk_pressure_and_created_again()
+-> Result<(), Error> {
+    let sentinel = pressure_sentinel("dropped");
+    let env = [(
+        "PGCACHE_FAULT_DISK_PRESSURE",
+        sentinel
+            .to_str()
+            .ok_or_else(|| Error::other("sentinel path"))?,
+    )];
+    let mut ctx = context(&[], &env).await?;
+    let steps = in_block(vec![open(2)?, vec![execute("p1", 0)?, sync()?]], "commit")?;
+    let origin = replay(ctx.dbs.origin.db_port(), &steps).await?;
+
+    assert_eq!(replay(ctx.cache_port, &steps).await?, origin);
+    snapshot_rows_released(&ctx).await?;
+    assert_eq!(snapshot_tables(&ctx).await?, 1);
+    assert_eq!(ctx.metrics().await?.cache_portal_snapshot_tables, 1);
+
+    std::fs::write(&sentinel, b"").map_err(Error::other)?;
+    snapshot_tables_await(&ctx, 0).await?;
+    assert_eq!(ctx.metrics().await?.cache_portal_snapshot_tables, 0);
+
+    // With the pressure gone the query is admitted and stored again.
+    std::fs::remove_file(&sentinel).map_err(Error::other)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while snapshot_tables(&ctx).await? == 0 {
+        assert!(Instant::now() < deadline, "no result was stored again");
+        assert_eq!(replay(ctx.cache_port, &steps).await?, origin);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let before = ctx.metrics().await?;
+    assert_eq!(replay(ctx.cache_port, &steps).await?, origin);
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert!(
+        delta.cache_portal_snapshot_pages > 0,
+        "pages are read from the table created again"
+    );
+    assert_eq!(ctx.metrics().await?.cache_portal_snapshot_tables, 1);
+    Ok(())
+}
+
+/// A snapshot table a portal still reads stays through disk pressure, while
+/// one no portal reads is dropped beside it; it goes once its portal ends.
+#[tokio::test]
+async fn test_stored_portal_table_a_portal_reads_outlives_disk_pressure() -> Result<(), Error> {
+    let sentinel = pressure_sentinel("live");
+    let env = [(
+        "PGCACHE_FAULT_DISK_PRESSURE",
+        sentinel
+            .to_str()
+            .ok_or_else(|| Error::other("sentinel path"))?,
+    )];
+    let mut ctx = context(&[], &env).await?;
+    read_warm(&mut ctx, READ_NAMES).await?;
+    let steps = in_block(vec![open(2)?, vec![execute("p1", 0)?, sync()?]], "commit")?;
+    let origin = replay(ctx.dbs.origin.db_port(), &steps).await?;
+
+    // A result of another row type, its portal ended: a second table.
+    let names = in_block(vec![open_sql(READ_NAMES, 2)?], "commit")?;
+    replay(ctx.cache_port, &names).await?;
+    snapshot_rows_released(&ctx).await?;
+
+    let mut client = WireClient::connect(ctx.cache_port).await?;
+    client.query("begin").await?;
+    client.messages_write(&open(2)?).await?;
+    let first = render(&client.response_read().await?);
+    assert_eq!(Some(&first), origin.get(1));
+    snapshot_rows_stored(&ctx).await?;
+    assert_eq!(snapshot_tables(&ctx).await?, 2);
+
+    std::fs::write(&sentinel, b"").map_err(Error::other)?;
+    snapshot_tables_await(&ctx, 1).await?;
+
+    client.messages_write(&[execute("p1", 0)?, sync()?]).await?;
+    let rest = render(&client.response_read().await?);
+    assert_eq!(
+        Some(&rest),
+        origin.get(2),
+        "the portal's rows are all there"
+    );
+
+    client.query("commit").await?;
+    snapshot_tables_await(&ctx, 0).await?;
+    let _ = std::fs::remove_file(&sentinel);
+    Ok(())
+}

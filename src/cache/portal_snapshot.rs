@@ -70,6 +70,11 @@ fn row_type_key(types: &[ColumnType]) -> u64 {
     hasher.finish()
 }
 
+/// The schema-qualified name of the table under `key`.
+fn table_name(key: u64) -> EcoString {
+    eco_format!("pgcache_mv.p_{key:016x}")
+}
+
 /// A table holding stored results of one row type.
 #[derive(Debug)]
 pub(crate) struct SnapshotTable {
@@ -108,8 +113,11 @@ impl SnapshotTable {
 enum TableState {
     Creating,
     Ready(Arc<SnapshotTable>),
-    /// Its creation failed; the cache database's next recreation retries.
+    /// Its creation failed; the next use after a drop of idle tables, or
+    /// the cache database's next recreation, retries.
     Failed,
+    /// No portal has rows in it and it is being dropped.
+    Dropping,
 }
 
 /// Whether a result of some row type can be stored now.
@@ -117,7 +125,7 @@ pub(crate) enum TableClaim {
     Ready(Arc<SnapshotTable>),
     /// The caller creates the table.
     Create(TableCreation),
-    /// Another serve is creating it.
+    /// Another serve is creating it, or it is being dropped.
     Pending,
     Failed,
     /// A table of another row type has the same key.
@@ -156,6 +164,57 @@ impl Drop for TableCreation {
     fn drop(&mut self) {
         if self.table.is_some() {
             self.snapshots.tables.insert(self.key, TableState::Failed);
+        }
+    }
+}
+
+/// One table held out of use while it is dropped.
+struct IdleTable {
+    key: u64,
+    name: EcoString,
+    /// The table, when it was ready; `None` when its creation had failed.
+    ready: Option<Arc<SnapshotTable>>,
+}
+
+/// The tables no portal has rows in, held out of use while they are
+/// dropped. Dropped without [`IdleTables::dropped`], each goes back to the
+/// state it had.
+pub(crate) struct IdleTables {
+    snapshots: Arc<PortalSnapshots>,
+    tables: Vec<IdleTable>,
+}
+
+impl IdleTables {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    /// The tables' names, schema-qualified.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.tables.iter().map(|table| table.name.as_str())
+    }
+
+    /// The tables are gone: their next use creates them. Returns how many
+    /// there were, not counting those whose creation had failed.
+    pub(crate) fn dropped(mut self) -> usize {
+        let gauge = &crate::metrics::handles().cache.portal_snapshot_tables;
+        let mut existed = 0;
+        for table in self.tables.drain(..) {
+            self.snapshots.tables.remove(&table.key);
+            if table.ready.is_some() {
+                gauge.decrement(1.0);
+                existed += 1;
+            }
+        }
+        existed
+    }
+}
+
+impl Drop for IdleTables {
+    fn drop(&mut self) {
+        for table in self.tables.drain(..) {
+            let state = table.ready.map_or(TableState::Failed, TableState::Ready);
+            self.snapshots.tables.insert(table.key, state);
         }
     }
 }
@@ -224,7 +283,7 @@ impl PortalSnapshots {
                     TableClaim::Ready(Arc::clone(table))
                 }
                 TableState::Ready(_) => TableClaim::Collision,
-                TableState::Creating => TableClaim::Pending,
+                TableState::Creating | TableState::Dropping => TableClaim::Pending,
                 TableState::Failed => TableClaim::Failed,
             },
             Entry::Vacant(entry) => {
@@ -233,11 +292,41 @@ impl PortalSnapshots {
                     snapshots: Arc::clone(self),
                     key,
                     table: Some(Arc::new(SnapshotTable {
-                        name: eco_format!("pgcache_mv.p_{key:016x}"),
+                        name: table_name(key),
                         column_types: column_types.into(),
                     })),
                 })
             }
+        }
+    }
+
+    /// Take out of use every table no portal has rows in, and every one
+    /// whose creation failed, to be dropped.
+    pub(crate) fn idle_take(self: &Arc<Self>) -> IdleTables {
+        let mut tables = Vec::new();
+        for mut entry in self.tables.iter_mut() {
+            let ready = match entry.value() {
+                // Every portal with rows in a table, every queued delete and
+                // every serve about to store holds a reference to it, and a
+                // claim takes one under this lock: with the registry's the
+                // only one, nothing needs the table.
+                TableState::Ready(table) if Arc::strong_count(table) == 1 => {
+                    Some(Arc::clone(table))
+                }
+                TableState::Failed => None,
+                TableState::Ready(_) | TableState::Creating | TableState::Dropping => continue,
+            };
+            let key = *entry.key();
+            *entry.value_mut() = TableState::Dropping;
+            tables.push(IdleTable {
+                key,
+                name: table_name(key),
+                ready,
+            });
+        }
+        IdleTables {
+            snapshots: Arc::clone(self),
+            tables,
         }
     }
 
@@ -403,24 +492,27 @@ pub(crate) async fn portal_snapshot_reaper(
                 }
             }
         }
-        let mut by_table: HashMap<EcoString, Vec<i64>> = HashMap::new();
+        // Each table's reference is kept until its delete has run: a table
+        // with a delete to come is not idle.
+        let mut by_table: HashMap<EcoString, (Arc<SnapshotTable>, Vec<i64>)> = HashMap::new();
         for release in batch.drain(..) {
             let Ok(portal_id) = i64::try_from(release.portal_id) else {
                 continue;
             };
             by_table
                 .entry(release.table.name.clone())
-                .or_default()
+                .or_insert_with(|| (release.table, Vec::new()))
+                .1
                 .push(portal_id);
         }
-        for (table, portal_ids) in by_table {
+        for (table, portal_ids) in by_table.into_values() {
             if client.is_none() {
                 client = reaper_connect(&cache).await;
             }
             let Some(connected) = &client else {
                 continue;
             };
-            let delete = format!("DELETE FROM {table} WHERE portal_id = ANY($1)");
+            let delete = format!("DELETE FROM {} WHERE portal_id = ANY($1)", table.name);
             if let Err(e) = connected.execute(&delete, &[&portal_ids]).await {
                 // The table goes with the cache database at the next restart.
                 debug!("portal snapshot delete failed: {e}");
@@ -660,5 +752,105 @@ mod tests {
         };
         drop(creation);
         assert!(matches!(snapshots.table_claim(&other), TableClaim::Failed));
+    }
+
+    fn table_ready(snapshots: &Arc<PortalSnapshots>, types: &[ColumnType]) -> Arc<SnapshotTable> {
+        let TableClaim::Create(creation) = snapshots.table_claim(types) else {
+            panic!("expected to create the table");
+        };
+        creation.ready().expect("table ready")
+    }
+
+    #[test]
+    fn test_idle_take_takes_a_table_no_portal_has_rows_in() {
+        let (release_tx, _release_rx) = unbounded_channel();
+        let snapshots = Arc::new(PortalSnapshots::new(10, release_tx));
+        let types = [(23, -1)];
+        let name = table_ready(&snapshots, &types).name.clone();
+
+        let idle = snapshots.idle_take();
+        assert_eq!(idle.names().collect::<Vec<_>>(), [name.as_str()]);
+        assert!(matches!(snapshots.table_claim(&types), TableClaim::Pending));
+
+        assert_eq!(idle.dropped(), 1);
+        assert!(matches!(
+            snapshots.table_claim(&types),
+            TableClaim::Create(_)
+        ));
+    }
+
+    #[test]
+    fn test_idle_take_leaves_a_table_with_rows_to_read_or_delete() {
+        let (release_tx, mut release_rx) = unbounded_channel();
+        let snapshots = Arc::new(PortalSnapshots::new(10, release_tx));
+        let types = [(23, -1)];
+        let portal = snapshots.snapshot_open(table_ready(&snapshots, &types));
+
+        assert!(snapshots.idle_take().is_empty(), "a portal has rows in it");
+
+        drop(portal);
+        assert!(snapshots.idle_take().is_empty(), "its delete is queued");
+
+        let release = release_rx.try_recv().expect("queued delete");
+        assert!(snapshots.idle_take().is_empty(), "its delete has not run");
+
+        drop(release);
+        assert!(!snapshots.idle_take().is_empty());
+    }
+
+    #[test]
+    fn test_idle_take_leaves_a_table_a_serve_has_claimed() {
+        let (release_tx, _release_rx) = unbounded_channel();
+        let snapshots = Arc::new(PortalSnapshots::new(10, release_tx));
+        let types = [(23, -1)];
+        drop(table_ready(&snapshots, &types));
+        let TableClaim::Ready(claimed) = snapshots.table_claim(&types) else {
+            panic!("expected the table to be ready");
+        };
+
+        assert!(snapshots.idle_take().is_empty());
+
+        drop(claimed);
+        assert!(!snapshots.idle_take().is_empty());
+    }
+
+    #[test]
+    fn test_idle_tables_not_dropped_go_back_to_the_state_they_had() {
+        let (release_tx, _release_rx) = unbounded_channel();
+        let snapshots = Arc::new(PortalSnapshots::new(10, release_tx));
+        let ready = [(23, -1)];
+        drop(table_ready(&snapshots, &ready));
+        let failed = [(25, -1)];
+        let TableClaim::Create(creation) = snapshots.table_claim(&failed) else {
+            panic!("expected to create the table");
+        };
+        drop(creation);
+
+        let idle = snapshots.idle_take();
+        assert_eq!(idle.names().count(), 2);
+        drop(idle);
+
+        assert!(matches!(
+            snapshots.table_claim(&ready),
+            TableClaim::Ready(_)
+        ));
+        assert!(matches!(snapshots.table_claim(&failed), TableClaim::Failed));
+    }
+
+    #[test]
+    fn test_idle_take_clears_a_failed_creation_for_another_try() {
+        let (release_tx, _release_rx) = unbounded_channel();
+        let snapshots = Arc::new(PortalSnapshots::new(10, release_tx));
+        let types = [(25, -1)];
+        let TableClaim::Create(creation) = snapshots.table_claim(&types) else {
+            panic!("expected to create the table");
+        };
+        drop(creation);
+
+        assert_eq!(snapshots.idle_take().dropped(), 0, "no table existed");
+        assert!(matches!(
+            snapshots.table_claim(&types),
+            TableClaim::Create(_)
+        ));
     }
 }

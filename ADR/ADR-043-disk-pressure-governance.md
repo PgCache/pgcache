@@ -15,7 +15,7 @@ Replace the disk portion of the flat size cap with a `statvfs`-based pressure co
 
 - **statvfs pressure against an auto-derived limit.** The writer caches a `statvfs` reading of the cache-PG data directory each tick and compares used bytes against an effective `disk_limit` (explicit config, else auto-derived to keep a reserve free — 5% of total, clamped to `[1 GiB, 10 GiB]`).
 
-- **An escalating reclaim ladder, one rung per tick.** Disk pressure is treated as an emergency: crossing the limit sets a separate `disk_throttle` flag and then takes one escalating reclaim step per tick — rung 1 purges dead-generation rows, rung 2 sweeps Dirty MV tables, rung 3+ drops the source table referenced by the fewest queries (least collateral). After a drop the controller backs off one tick so asynchronously-freed space lands in `statvfs` before the next decision.
+- **An escalating reclaim ladder, one rung per tick.** Disk pressure is treated as an emergency: crossing the limit sets a separate `disk_throttle` flag and then takes one escalating reclaim step per tick — rung 1 purges dead-generation rows and drops portal snapshot tables no portal has rows in (ADR-076), rung 2 sweeps Dirty MV tables, rung 3+ drops the source table referenced by the fewest queries (least collateral), and any snapshot tables that went idle since. After a drop the controller backs off one tick so asynchronously-freed space lands in `statvfs` before the next decision.
 
 - **A disk throttle flag, OR'd at dispatch with the memory throttle.** `disk_throttle` (disk) and `registration_throttled` (memory, ADR-038) are distinct atomics; dispatch forwards a new query to origin if *either* is set. Already-registered queries continue to serve from cache.
 
