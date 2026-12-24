@@ -1763,3 +1763,71 @@ async fn test_stored_portal_table_a_portal_reads_outlives_disk_pressure() -> Res
     let _ = std::fs::remove_file(&sentinel);
     Ok(())
 }
+
+/// While the cache volume is over its limit a read that would store its
+/// result goes to origin, and no table is created for it; a read whose
+/// result fits its first page stores nothing and is still the cache's.
+#[tokio::test]
+async fn test_stored_portal_is_not_stored_under_disk_pressure() -> Result<(), Error> {
+    let sentinel = pressure_sentinel("unstored");
+    let env = [(
+        "PGCACHE_FAULT_DISK_PRESSURE",
+        sentinel
+            .to_str()
+            .ok_or_else(|| Error::other("sentinel path"))?,
+    )];
+    let mut ctx = context(&[], &env).await?;
+    // A table one query reads: under pressure it is dropped ahead of the
+    // table of the two queries read here, which stay cached meanwhile.
+    ctx.query("CREATE TABLE sp_decoy (id int primary key)", &[])
+        .await?;
+    ctx.simple_query("INSERT INTO sp_decoy VALUES (1)").await?;
+    ctx.cache_settle().await?;
+    for _ in 0..2 {
+        ctx.simple_query("select id from sp_decoy where id = 1")
+            .await?;
+    }
+    ctx.cache_settle().await?;
+
+    let paged = in_block(vec![open(2)?, vec![execute("p1", 0)?, sync()?]], "commit")?;
+    let fits = in_block(vec![open(20)?], "commit")?;
+    let origin_paged = replay(ctx.dbs.origin.db_port(), &paged).await?;
+    let origin_fits = replay(ctx.dbs.origin.db_port(), &fits).await?;
+
+    std::fs::write(&sentinel, b"").map_err(Error::other)?;
+    let start = ctx.metrics().await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert_eq!(replay(ctx.cache_port, &paged).await?, origin_paged);
+        let delta = metrics_delta(&start, &ctx.metrics().await?);
+        if delta.cache_portal_snapshot_forward_disk_pressure > 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no read was sent to origin for disk pressure"
+        );
+    }
+
+    let before = ctx.metrics().await?;
+    assert_eq!(replay(ctx.cache_port, &fits).await?, origin_fits);
+    assert_eq!(replay(ctx.cache_port, &paged).await?, origin_paged);
+    let delta = metrics_delta(&before, &ctx.metrics().await?);
+    assert_eq!(
+        delta.cache_portal_snapshot_stored, 0,
+        "nothing is stored under pressure"
+    );
+    assert_eq!(delta.cache_portal_snapshot_forward_disk_pressure, 1);
+    assert_eq!(
+        delta.queries_cache_hit, 1,
+        "a result that fits its first page is the cache's"
+    );
+
+    // Tables of results stored before the throttle are dropped, and none
+    // is created while it lasts.
+    snapshot_tables_await(&ctx, 0).await?;
+    assert_eq!(replay(ctx.cache_port, &paged).await?, origin_paged);
+    assert_eq!(snapshot_tables(&ctx).await?, 0);
+    let _ = std::fs::remove_file(&sentinel);
+    Ok(())
+}

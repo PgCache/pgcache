@@ -96,6 +96,8 @@ pub(crate) struct MetricsSnapshot {
     pub cache_portal_snapshot_pages: u64,
     /// Kept portals forwarded for holding more rows than the cap.
     pub cache_portal_snapshot_forward_over_cap: u64,
+    /// Kept portals forwarded while the cache volume was over its limit.
+    pub cache_portal_snapshot_forward_disk_pressure: u64,
     /// First pages left to origin: the stored rows could not be told from
     /// origin's (ADR-077).
     pub cache_portal_snapshot_forward_unproven: u64,
@@ -272,6 +274,7 @@ const SAMPLES: &[Sample] = samples! {
     "pgcache_cache_portal_snapshot_stored" => cache_portal_snapshot_stored,
     "pgcache_cache_portal_snapshot_pages" => cache_portal_snapshot_pages,
     "pgcache_cache_portal_snapshot_forwards{reason=\"over_cap\"}" => cache_portal_snapshot_forward_over_cap,
+    "pgcache_cache_portal_snapshot_forwards{reason=\"disk_pressure\"}" => cache_portal_snapshot_forward_disk_pressure,
     "pgcache_cache_portal_snapshot_forwards{reason=\"unproven\"}" => cache_portal_snapshot_forward_unproven,
     "pgcache_cache_portal_snapshot_forwards{reason=\"unsettled\"}" => cache_portal_snapshot_forward_unsettled,
     "pgcache_cache_portal_snapshot_partial" => cache_portal_snapshot_partial,

@@ -13,6 +13,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::mpsc::{Sender, UnboundedSender};
@@ -24,8 +25,8 @@ use crate::cache::messages::{DescribeReply, PortalRun};
 use crate::cache::mv::{MvServe, mv_serve_sql_into};
 use crate::cache::portal_proof::ReadStamp;
 use crate::cache::portal_snapshot::{
-    KeptQuery, OriginRest, PortalSnapshot, PortalSnapshots, SnapshotTable, StoredPortal,
-    TableClaim, row_description_column_types,
+    KeptQuery, OriginRest, PortalSnapshot, SnapshotTable, StoredPortal, TableClaim,
+    row_description_column_types,
 };
 use crate::cache::query_cache::ServeRequest;
 use crate::cache::runtime::serve_pool::ConnectionGuard;
@@ -151,7 +152,7 @@ async fn kept_serve(
         }));
     }
 
-    let Some(snapshot) = snapshot_claim(conn, snapshots, &row_description).await? else {
+    let Some(snapshot) = snapshot_claim(conn, state_view, &row_description).await? else {
         return Ok(KeptOutcome::Forward);
     };
     // Stamped ahead of the read that fills the table.
@@ -336,12 +337,19 @@ async fn probe_read(
 /// cannot be stored now.
 async fn snapshot_claim(
     conn: &mut CacheConnection,
-    snapshots: &Arc<PortalSnapshots>,
+    state_view: &CacheStateView,
     row_description: &[u8],
 ) -> CacheResult<Option<PortalSnapshot>> {
     let m = &crate::metrics::handles().cache;
+    let snapshots = &state_view.portal_snapshots;
     if snapshots.max_rows == 0 {
         m.portal_snapshot_forward_disabled.increment(1);
+        return Ok(None);
+    }
+    // The cache volume is over its limit: nothing more is written to it,
+    // and a table dropped for the space is not created again.
+    if state_view.disk_throttle.load(Ordering::Relaxed) {
+        m.portal_snapshot_forward_disk_pressure.increment(1);
         return Ok(None);
     }
     let column_types =
