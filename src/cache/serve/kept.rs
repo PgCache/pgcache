@@ -16,18 +16,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tokio_util::bytes::{Bytes, BytesMut};
 
 use super::pipeline_frames::{ClientWriter, PipelineFrames};
 use super::{leading_replies, row_count_bind_text, serve_query_send};
 use crate::cache::messages::{DescribeReply, PortalRun};
-use crate::cache::mv::{MvServe, mv_serve_sql_into};
+use crate::cache::mv::{MvServe, MvServePlan, mv_serve_sql_into};
 use crate::cache::portal_proof::ReadStamp;
 use crate::cache::portal_snapshot::{
     KeptQuery, OriginRest, PortalSnapshot, SnapshotTable, StoredPortal, TableClaim,
     row_description_column_types,
 };
+use crate::cache::query::RowLimit;
 use crate::cache::query_cache::ServeRequest;
 use crate::cache::runtime::serve_pool::ConnectionGuard;
 use crate::cache::types::CacheStateView;
@@ -40,6 +40,7 @@ use crate::pg::protocol::backend::{
 use crate::pg::protocol::encode::PORTAL_SUSPENDED_MSG;
 use crate::pg::protocol::frontend_encode::INT8_OID;
 use crate::pg::protocol::session::ResultFormats;
+use crate::query::QueryShape;
 
 /// Most bytes of rows held back while finding out whether a result fits its
 /// first page; past it, the result is stored.
@@ -65,21 +66,23 @@ pub(crate) enum KeptOutcome {
 /// `ServeAbandonedInBlock`: the client got an error and the connection
 /// closes.
 pub(crate) async fn handle_kept_query(
-    conn: CacheConnection,
-    return_tx: Sender<CacheConnection>,
-    replenish_tx: UnboundedSender<()>,
+    mut guard: ConnectionGuard,
     msg: &mut ServeRequest,
     state_view: &CacheStateView,
 ) -> CacheResult<KeptOutcome> {
-    let mut guard = ConnectionGuard::new(conn, return_tx, replenish_tx);
     let mut sent = false;
     let served = match guard.conn.as_mut() {
-        Some(conn) => tokio::time::timeout(
-            KEPT_SERVE_TIMEOUT,
-            kept_serve(conn, msg, state_view, &mut sent),
-        )
-        .await
-        .unwrap_or_else(|_| Err(CacheError::Write.into())),
+        Some(conn) => {
+            let serve = KeptServe {
+                conn,
+                msg: &mut *msg,
+                state_view,
+                sent: &mut sent,
+            };
+            tokio::time::timeout(KEPT_SERVE_TIMEOUT, serve.run())
+                .await
+                .unwrap_or_else(|_| Err(CacheError::Write.into()))
+        }
         None => Err(CacheError::NoConnection.into()),
     };
     match served {
@@ -100,161 +103,254 @@ pub(crate) async fn handle_kept_query(
     }
 }
 
-async fn kept_serve(
-    conn: &mut CacheConnection,
-    msg: &mut ServeRequest,
-    state_view: &CacheStateView,
-    sent: &mut bool,
-) -> CacheResult<KeptOutcome> {
-    let snapshots = &state_view.portal_snapshots;
-    // A Bind reads no rows yet: `None`.
-    let max_rows = match msg.portal_run {
-        PortalRun::Limit(max_rows) => Some(u64::from(max_rows.get())),
-        PortalRun::Store => None,
-        PortalRun::Whole => return Err(CacheError::InvalidMessage.into()),
-    };
-    // A Bind's probe reads no rows: it describes the result, and its
-    // parameter values fail here, before anything is sent.
-    let probe_rows = max_rows.map_or(0, |max_rows| max_rows.saturating_add(1));
-    let probe = probe_read(conn, msg, probe_rows).await?;
-    let row_description = probe
-        .row_description
-        .clone()
-        .ok_or(CacheError::InvalidMessage)?;
-    let reply = KeptReply {
-        leading: leading_replies(msg),
-        row_description: matches!(msg.describe, DescribeReply::Portal)
-            .then(|| row_description.clone()),
-        trailing: msg.trailing_rfq(),
-    };
+/// The rows the request's Execute reads; `None` for a Bind, which reads no
+/// rows yet.
+fn execute_rows(portal_run: PortalRun) -> CacheResult<Option<u64>> {
+    match portal_run {
+        PortalRun::Limit(max_rows) => Ok(Some(u64::from(max_rows.get()))),
+        PortalRun::Store => Ok(None),
+        PortalRun::Whole => Err(CacheError::InvalidMessage.into()),
+    }
+}
 
-    if let Some(max_rows) = max_rows
-        && !probe.overflow
-        && probe.count <= max_rows
-    {
+/// One kept serve: its connection, its request, and whether any byte may
+/// have reached the client.
+struct KeptServe<'a> {
+    conn: &'a mut CacheConnection,
+    msg: &'a mut ServeRequest,
+    state_view: &'a CacheStateView,
+    sent: &'a mut bool,
+}
+
+/// What the probe told a kept serve of its result.
+struct KeptResult {
+    row_description: Bytes,
+    reply: KeptReply,
+    /// See [`execute_rows`].
+    max_rows: Option<u64>,
+}
+
+impl KeptServe<'_> {
+    async fn run(self) -> CacheResult<KeptOutcome> {
+        let max_rows = execute_rows(self.msg.portal_run)?;
+        // A Bind's probe reads no rows: it describes the result, and its
+        // parameter values fail here, before anything is sent.
+        let probe_rows = max_rows.map_or(0, |max_rows| max_rows.saturating_add(1));
+        let probe = probe_read(self.conn, self.msg, probe_rows).await?;
+        let row_description = probe
+            .row_description
+            .clone()
+            .ok_or(CacheError::InvalidMessage)?;
+        let result = KeptResult {
+            reply: KeptReply {
+                leading: leading_replies(self.msg),
+                row_description: matches!(self.msg.describe, DescribeReply::Portal)
+                    .then(|| row_description.clone()),
+                trailing: self.msg.trailing_rfq(),
+            },
+            row_description,
+            max_rows,
+        };
+        match max_rows.filter(|max_rows| probe.answers(*max_rows)) {
+            Some(max_rows) => self.probe_answer(probe, max_rows, result).await,
+            None => self.result_store(result).await,
+        }
+    }
+
+    /// Answer an Execute whose whole result the probe read.
+    async fn probe_answer(
+        self,
+        probe: Probe,
+        max_rows: u64,
+        result: KeptResult,
+    ) -> CacheResult<KeptOutcome> {
         let end = if probe.count == max_rows {
             Bytes::from_static(PORTAL_SUSPENDED_MSG)
         } else {
             probe.command_complete.ok_or(CacheError::InvalidMessage)?
         };
-        let mut client = ClientWriter::new(&mut msg.client_socket, sent);
-        reply.head_push(&mut client);
+        let mut client = ClientWriter::new(&mut self.msg.client_socket, self.sent);
+        result.reply.head_push(&mut client);
         client.push(probe.rows);
         client.push(end);
-        reply.trailing_push(&mut client);
+        result.reply.trailing_push(&mut client);
         client.flush().await?;
-        return Ok(KeptOutcome::Served(StoredPortal {
-            row_description,
+        Ok(KeptOutcome::Served(StoredPortal {
+            row_description: result.row_description,
             rows: probe.count,
             position: probe.count,
             snapshot: None,
             origin: None,
-        }));
+        }))
     }
 
-    let Some(snapshot) = snapshot_claim(conn, state_view, &row_description).await? else {
-        return Ok(KeptOutcome::Forward);
-    };
-    // Stamped ahead of the read that fills the table.
-    let stamp = msg
-        .kept_rows
-        .and_then(|_| ReadStamp::take(state_view, &msg.bound.relation_oids()));
-    let rows_max = msg.kept_rows.unwrap_or(snapshots.max_rows);
-    let write = snapshot_write_send(conn, msg, &snapshot, rows_max, max_rows).await?;
-    let mut frames = PipelineFrames::default();
-    let stored = loop {
+    /// Store the result in a snapshot table, and answer by how many rows
+    /// that came to.
+    async fn result_store(mut self, result: KeptResult) -> CacheResult<KeptOutcome> {
+        let state_view = self.state_view;
+        let snapshots = &state_view.portal_snapshots;
+        let Some(snapshot) = snapshot_claim(self.conn, state_view, &result.row_description).await?
+        else {
+            return Ok(KeptOutcome::Forward);
+        };
+        let kept_rows = self.msg.kept_rows;
+        // Stamped ahead of the read that fills the table.
+        let stamp =
+            kept_rows.and_then(|_| ReadStamp::take(state_view, &self.msg.bound.relation_oids()));
+        let rows_max = kept_rows.unwrap_or(snapshots.max_rows);
+        let write = self
+            .snapshot_write_send(&snapshot, rows_max, result.max_rows)
+            .await?;
+        let mut frames = PipelineFrames::default();
+        let stored = stored_rows_read(&mut frames, self.conn, write.insert).await?;
+
+        if let Some(kept) = kept_rows.filter(|kept| stored > *kept) {
+            frames.drain(self.conn).await?;
+            let prefix = StoredPortal {
+                row_description: result.row_description,
+                rows: kept,
+                position: 0,
+                snapshot: Some(Arc::new(snapshot)),
+                origin: None,
+            };
+            return Ok(prefix_outcome(self.msg, state_view, stamp, prefix));
+        }
+        if stored > snapshots.max_rows {
+            state_view.over_cap_mark(self.msg.fingerprint, self.msg.generation);
+            crate::metrics::handles()
+                .cache
+                .portal_snapshot_forward_over_cap
+                .increment(1);
+            drop(snapshot);
+            frames.drain(self.conn).await?;
+            return Ok(KeptOutcome::Forward);
+        }
+
+        let page_rows = result.max_rows.map_or(0, |max_rows| stored.min(max_rows));
+        let mut client = ClientWriter::new(&mut self.msg.client_socket, self.sent);
+        result.reply.head_push(&mut client);
+        match write.page.zip(result.max_rows) {
+            Some((statement, max_rows)) => {
+                let page = FirstPage {
+                    statement,
+                    rows: page_rows,
+                    max_rows,
+                };
+                page.relay(&mut frames, self.conn, &mut client).await?;
+            }
+            // A Bind sends no rows.
+            None => frames.drain(self.conn).await?,
+        }
+        result.reply.trailing_push(&mut client);
+        client.flush().await?;
+        crate::metrics::handles()
+            .cache
+            .portal_snapshot_stored
+            .increment(1);
+        Ok(KeptOutcome::Served(StoredPortal {
+            row_description: result.row_description,
+            rows: stored,
+            position: page_rows,
+            snapshot: (page_rows < stored).then(|| Arc::new(snapshot)),
+            origin: None,
+        }))
+    }
+}
+
+/// How many rows the write pipeline's insert stored.
+async fn stored_rows_read(
+    frames: &mut PipelineFrames,
+    conn: &mut CacheConnection,
+    insert: usize,
+) -> CacheResult<u64> {
+    loop {
         let Some((statement, frame)) = frames.next(conn).await? else {
             return Err(CacheError::InvalidMessage.into());
         };
-        if statement == write.insert && frame.message_type == PgBackendMessageType::CommandComplete
-        {
-            break command_complete_rows(&frame.data).ok_or(CacheError::InvalidMessage)?;
+        if statement == insert && frame.message_type == PgBackendMessageType::CommandComplete {
+            return command_complete_rows(&frame.data)
+                .ok_or_else(|| CacheError::InvalidMessage.into());
         }
-    };
-    if let Some(kept) = msg.kept_rows
-        && stored > kept
-    {
-        let query = KeptQuery {
-            fingerprint: msg.fingerprint,
-            generation: msg.generation,
-        };
-        frames.drain(conn).await?;
-        let Some(stamp) = stamp else {
-            // A change to the query's relations was being applied.
-            state_view.growth_vote(query);
-            crate::metrics::handles()
-                .cache
-                .portal_snapshot_forward_unproven
-                .increment(1);
-            return Ok(KeptOutcome::Forward);
-        };
-        crate::metrics::handles()
-            .cache
-            .portal_snapshot_partial
-            .increment(1);
-        return Ok(KeptOutcome::Prefix(StoredPortal {
-            row_description,
-            rows: kept,
-            position: 0,
-            snapshot: Some(Arc::new(snapshot)),
-            origin: Some(OriginRest {
-                query,
-                stamp,
-                read: None,
-                proven: false,
-            }),
-        }));
     }
-    if stored > snapshots.max_rows {
-        state_view.over_cap_mark(msg.fingerprint, msg.generation);
-        crate::metrics::handles()
-            .cache
-            .portal_snapshot_forward_over_cap
-            .increment(1);
-        drop(snapshot);
-        frames.drain(conn).await?;
-        return Ok(KeptOutcome::Forward);
-    }
+}
 
-    let page_rows = max_rows.map_or(0, |max_rows| stored.min(max_rows));
-    let mut client = ClientWriter::new(&mut msg.client_socket, sent);
-    reply.head_push(&mut client);
-    let mut read = 0;
-    while let Some((statement, frame)) = frames.next(conn).await? {
-        let (Some(page), Some(max_rows)) = (write.page, max_rows) else {
-            continue;
-        };
-        if statement != page {
-            continue;
-        }
-        if frame.message_type == PgBackendMessageType::DataRows {
-            read += data_rows_prefix(&frame.data, u64::MAX).rows;
-            client.push(frame.data);
-            client.flush().await?;
-        } else if frame.message_type == PgBackendMessageType::CommandComplete {
-            if read != page_rows {
-                return Err(CacheError::InvalidMessage.into());
-            }
-            if page_rows == max_rows {
-                client.push(Bytes::from_static(PORTAL_SUSPENDED_MSG));
-            } else {
-                client.push(frame.data);
-            }
-        }
-    }
-    reply.trailing_push(&mut client);
-    client.flush().await?;
+/// The outcome of a serve that stored the first rows of a longer result as
+/// `prefix`: origin holds the portal for the rest, if the stored rows can
+/// be proven origin's.
+fn prefix_outcome(
+    msg: &ServeRequest,
+    state_view: &CacheStateView,
+    stamp: Option<ReadStamp>,
+    prefix: StoredPortal,
+) -> KeptOutcome {
+    let query = KeptQuery {
+        fingerprint: msg.fingerprint,
+        generation: msg.generation,
+    };
+    let Some(stamp) = stamp else {
+        // A change to the query's relations was being applied.
+        state_view.growth_vote(query);
+        crate::metrics::handles()
+            .cache
+            .portal_snapshot_forward_unproven
+            .increment(1);
+        return KeptOutcome::Forward;
+    };
     crate::metrics::handles()
         .cache
-        .portal_snapshot_stored
+        .portal_snapshot_partial
         .increment(1);
-    Ok(KeptOutcome::Served(StoredPortal {
-        row_description,
-        rows: stored,
-        position: page_rows,
-        snapshot: (page_rows < stored).then(|| Arc::new(snapshot)),
-        origin: None,
-    }))
+    KeptOutcome::Prefix(StoredPortal {
+        origin: Some(OriginRest {
+            query,
+            stamp,
+            read: None,
+            proven: false,
+        }),
+        ..prefix
+    })
+}
+
+/// The first page's read among the write pipeline's statements.
+struct FirstPage {
+    statement: usize,
+    /// Rows the page holds.
+    rows: u64,
+    /// The Execute's row limit.
+    max_rows: u64,
+}
+
+impl FirstPage {
+    /// Send the page's rows as they arrive and then the Execute's end,
+    /// reading the pipeline to its end.
+    async fn relay(
+        &self,
+        frames: &mut PipelineFrames,
+        conn: &mut CacheConnection,
+        client: &mut ClientWriter<'_>,
+    ) -> CacheResult<()> {
+        let mut read = 0;
+        while let Some((statement, frame)) = frames.next(conn).await? {
+            if statement != self.statement {
+                continue;
+            }
+            if frame.message_type == PgBackendMessageType::DataRows {
+                read += data_rows_prefix(&frame.data, u64::MAX).rows;
+                client.push(frame.data);
+                client.flush().await?;
+            } else if frame.message_type == PgBackendMessageType::CommandComplete {
+                if read != self.rows {
+                    return Err(CacheError::InvalidMessage.into());
+                }
+                if self.rows == self.max_rows {
+                    client.push(Bytes::from_static(PORTAL_SUSPENDED_MSG));
+                } else {
+                    client.push(frame.data);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The replies around the first page's rows.
@@ -295,6 +391,12 @@ struct Probe {
 }
 
 impl Probe {
+    /// Whether the rows read are the whole answer to an Execute of
+    /// `max_rows` rows.
+    fn answers(&self, max_rows: u64) -> bool {
+        !self.overflow && self.count <= max_rows
+    }
+
     fn frame_take(&mut self, frame: PgMessage<PgBackendMessageType>) {
         let message_type = frame.message_type;
         if message_type == PgBackendMessageType::RowDescription {
@@ -384,6 +486,18 @@ async fn snapshot_table_create(
     conn: &mut CacheConnection,
     table: &SnapshotTable,
 ) -> CacheResult<()> {
+    let type_names = column_type_names_read(conn, table).await?;
+    conn.simple_query_send(&table_ddl(table, &type_names))
+        .await?;
+    PipelineFrames::default().drain(conn).await
+}
+
+/// The cache database's name for the type of each of `table`'s result
+/// columns.
+async fn column_type_names_read(
+    conn: &mut CacheConnection,
+    table: &SnapshotTable,
+) -> CacheResult<Vec<String>> {
     let mut type_oids = String::new();
     let mut type_modifiers = String::new();
     for (i, (type_oid, type_modifier)) in table.column_types.iter().enumerate() {
@@ -406,7 +520,11 @@ async fn snapshot_table_create(
     if type_names.len() != table.column_types.len() {
         return Err(CacheError::InvalidMessage.into());
     }
+    Ok(type_names)
+}
 
+/// The statements that create `table` and its index.
+fn table_ddl(table: &SnapshotTable, type_names: &[String]) -> String {
     let mut ddl = format!(
         "CREATE UNLOGGED TABLE IF NOT EXISTS {} (portal_id int8 NOT NULL, rn int8 NOT NULL",
         table.name
@@ -420,8 +538,7 @@ async fn snapshot_table_create(
         table.index_name(),
         table.name
     );
-    conn.simple_query_send(&ddl).await?;
-    PipelineFrames::default().drain(conn).await
+    ddl
 }
 
 /// Where the write pipeline's statements are among its CommandCompletes.
@@ -431,88 +548,132 @@ struct SnapshotWrite {
     page: Option<usize>,
 }
 
-/// Send the write of the result's first `max_rows_stored` rows and one
-/// more into `snapshot`, and the read of its first `page_rows` rows, if any,
-/// under the client's settings and one Sync: the read sees the write, and a
-/// failure leaves nothing stored.
-async fn snapshot_write_send(
-    conn: &mut CacheConnection,
-    msg: &ServeRequest,
-    snapshot: &PortalSnapshot,
-    max_rows_stored: u64,
-    page_rows: Option<u64>,
-) -> CacheResult<SnapshotWrite> {
-    let table = snapshot.table();
-    let limit = msg.limit.count_capped(max_rows_stored.saturating_add(1));
-    let mut portal_id = itoa::Buffer::new();
-    let portal_id = portal_id.format(snapshot.portal_id());
+impl KeptServe<'_> {
+    /// Send the write of the result's first `rows_max` rows and one more
+    /// into `snapshot`, and the read of its first `page_rows` rows, if any,
+    /// under the client's settings and one Sync: the read sees the write,
+    /// and a failure leaves nothing stored.
+    async fn snapshot_write_send(
+        &mut self,
+        snapshot: &PortalSnapshot,
+        rows_max: u64,
+        page_rows: Option<u64>,
+    ) -> CacheResult<SnapshotWrite> {
+        let (conn, msg) = (&mut *self.conn, &*self.msg);
+        let limit = msg.limit.count_capped(rows_max.saturating_add(1));
+        let mut portal_id = itoa::Buffer::new();
+        let target = SnapshotTarget {
+            table: snapshot.table(),
+            portal_id: portal_id.format(snapshot.portal_id()),
+        };
 
-    conn.pipeline_clear();
-    let (sent_setout, _) = conn.output_settings_append(&msg.output_settings)?;
-    let mut insert = usize::from(sent_setout);
-    match &msg.mv {
-        MvServe::Mv(plan) => {
-            let mut select = String::new();
-            mv_serve_sql_into(&mut select, plan, limit);
-            let sql = format!(
-                "INSERT INTO {} SELECT $1, row_number() OVER (), q.* FROM ({select}) q",
-                table.name
-            );
-            conn.unnamed_statement_append(
-                &sql,
-                &[],
-                &[INT8_OID],
-                &[Some(portal_id)],
-                &ResultFormats::Implicit,
-            )?;
+        conn.pipeline_clear();
+        let (sent_setout, _) = conn.output_settings_append(&msg.output_settings)?;
+        let mut insert = usize::from(sent_setout);
+        match &msg.mv {
+            MvServe::Mv(plan) => target.mv_insert_append(conn, plan, limit)?,
+            MvServe::SourceRow => {
+                conn.generation_stamp_append(msg.generation)?;
+                insert += 1;
+                target.source_row_insert_append(conn, &msg.serve_shape, limit)?;
+            }
         }
-        MvServe::SourceRow => {
-            conn.generation_stamp_append(msg.generation)?;
-            insert += 1;
-            let shape = &msg.serve_shape;
-            let literal_count = shape.literals.len();
-            // Row numbers follow the order the query's own read emits rows in.
-            let sql = format!(
-                "INSERT INTO {} SELECT ${}, row_number() OVER (), q.* FROM ({} LIMIT ${} OFFSET ${}) q",
-                table.name,
-                literal_count + 3,
-                shape.sql,
-                literal_count + 1,
-                literal_count + 2,
-            );
-            let mut limit_itoa = itoa::Buffer::new();
-            let mut offset_itoa = itoa::Buffer::new();
-            let limit_text = row_count_bind_text(limit.count, &mut limit_itoa);
-            let offset = (limit.offset > 0).then_some(limit.offset);
-            let offset_text = row_count_bind_text(offset, &mut offset_itoa);
-            conn.unnamed_statement_append(
-                &sql,
-                &shape.literals,
-                &[INT8_OID, INT8_OID, INT8_OID],
-                &[limit_text, offset_text, Some(portal_id)],
-                &ResultFormats::Implicit,
-            )?;
+        if let Some(page_rows) = page_rows {
+            target.page_read_append(conn, page_rows, &msg.result_formats)?;
         }
+        conn.pipeline_send().await?;
+        Ok(SnapshotWrite {
+            insert,
+            page: page_rows.map(|_| insert + 1),
+        })
     }
-    if let Some(page_rows) = page_rows {
+}
+
+/// The rows of one portal in a snapshot table, as the write pipeline's
+/// statements address them.
+struct SnapshotTarget<'a> {
+    table: &'a SnapshotTable,
+    /// The portal's id as bind text.
+    portal_id: &'a str,
+}
+
+impl SnapshotTarget<'_> {
+    /// The insert of `select`'s rows, numbered in the order the read emits
+    /// them, under the portal id bound as `$portal_parameter`.
+    fn insert_sql(&self, portal_parameter: usize, select: impl std::fmt::Display) -> String {
+        format!(
+            "INSERT INTO {} SELECT ${portal_parameter}, row_number() OVER (), q.* FROM ({select}) q",
+            self.table.name
+        )
+    }
+
+    /// Append the insert of a result read from its materialized view.
+    fn mv_insert_append(
+        &self,
+        conn: &mut CacheConnection,
+        plan: &MvServePlan,
+        limit: RowLimit,
+    ) -> CacheResult<()> {
+        let mut select = String::new();
+        mv_serve_sql_into(&mut select, plan, limit);
+        conn.unnamed_statement_append(
+            &self.insert_sql(1, select),
+            &[],
+            &[INT8_OID],
+            &[Some(self.portal_id)],
+            &ResultFormats::Implicit,
+        )
+    }
+
+    /// Append the insert of a result read from source rows.
+    fn source_row_insert_append(
+        &self,
+        conn: &mut CacheConnection,
+        shape: &QueryShape,
+        limit: RowLimit,
+    ) -> CacheResult<()> {
+        let literal_count = shape.literals.len();
+        let select = format_args!(
+            "{} LIMIT ${} OFFSET ${}",
+            shape.sql,
+            literal_count + 1,
+            literal_count + 2
+        );
+        let sql = self.insert_sql(literal_count + 3, select);
+        let mut limit_itoa = itoa::Buffer::new();
+        let mut offset_itoa = itoa::Buffer::new();
+        let limit_text = row_count_bind_text(limit.count, &mut limit_itoa);
+        let offset = (limit.offset > 0).then_some(limit.offset);
+        let offset_text = row_count_bind_text(offset, &mut offset_itoa);
+        conn.unnamed_statement_append(
+            &sql,
+            &shape.literals,
+            &[INT8_OID, INT8_OID, INT8_OID],
+            &[limit_text, offset_text, Some(self.portal_id)],
+            &ResultFormats::Implicit,
+        )
+    }
+
+    /// Append the read of the portal's first `page_rows` rows.
+    fn page_read_append(
+        &self,
+        conn: &mut CacheConnection,
+        page_rows: u64,
+        result_formats: &ResultFormats,
+    ) -> CacheResult<()> {
         let mut page_rows_itoa = itoa::Buffer::new();
         conn.unnamed_statement_append(
-            &table.page_sql(),
+            &self.table.page_sql(),
             &[],
             &[INT8_OID, INT8_OID, INT8_OID],
             &[
-                Some(portal_id),
+                Some(self.portal_id),
                 Some("0"),
                 Some(page_rows_itoa.format(page_rows)),
             ],
-            &msg.result_formats,
-        )?;
+            result_formats,
+        )
     }
-    conn.pipeline_send().await?;
-    Ok(SnapshotWrite {
-        insert,
-        page: page_rows.map(|_| insert + 1),
-    })
 }
 
 /// The row count a CommandComplete reports: the last word of its tag.

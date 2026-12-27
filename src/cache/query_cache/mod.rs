@@ -32,8 +32,11 @@ mod coalesce;
 mod dispatch;
 mod explain;
 mod handle;
+mod identity;
 mod page;
+mod ready;
 mod register;
+mod request;
 mod serve;
 
 pub use handle::{CacheDispatchHandle, CacheDispatchPublisher, CacheDispatchUpdater};

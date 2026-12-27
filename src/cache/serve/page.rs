@@ -8,7 +8,6 @@
 
 use std::time::Duration;
 
-use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tracing::debug;
 
 use super::pipeline_frames::{ClientWriter, PipelineFrames};
@@ -32,15 +31,12 @@ pub(crate) enum PageOutcome {
     Unread,
 }
 
-/// Answer `job` on `conn`. On failure the client has been sent an error,
-/// unless origin can answer and nothing had been sent.
+/// Answer `job` on the guarded connection. On failure the client has been
+/// sent an error, unless origin can answer and nothing had been sent.
 pub(crate) async fn handle_page_request(
-    conn: CacheConnection,
-    return_tx: Sender<CacheConnection>,
-    replenish_tx: UnboundedSender<()>,
+    mut guard: ConnectionGuard,
     job: &mut PageJob,
 ) -> CacheResult<PageOutcome> {
-    let mut guard = ConnectionGuard::new(conn, return_tx, replenish_tx);
     let mut sent = false;
     let served = match guard.conn.as_mut() {
         Some(conn) => tokio::time::timeout(PAGE_SERVE_TIMEOUT, page_serve(conn, job, &mut sent))

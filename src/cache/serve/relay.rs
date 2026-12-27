@@ -10,6 +10,7 @@ use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use tokio_util::codec::FramedRead;
 use tracing::{debug, error, trace, warn};
 
+use super::ServeResult;
 use super::coalesce::{
     BroadcastState, CoalescedOutcome, broadcast_error_reply, broadcast_join, push_and_broadcast,
 };
@@ -97,7 +98,7 @@ impl ServeClient<'_> {
         &mut self,
         bytes_served: usize,
         forward_error: rootcause::Report<CacheError>,
-    ) -> CacheResult<(usize, Vec<CoalescedOutcome>)> {
+    ) -> ServeResult {
         if !self.bytes_sent {
             return Err(forward_error);
         }
@@ -116,6 +117,75 @@ impl ServeClient<'_> {
         }
         let _ = self.socket.write_all_buf(&mut self.write_queue).await;
         Ok((bytes_served, Vec::new()))
+    }
+
+    /// Whether buffered reply bytes can go to the client now: the serve is
+    /// committed and the client is still there.
+    pub(super) fn flush_ready(&self) -> bool {
+        let writable = self.committed && !self.gone;
+        writable && !self.write_queue.is_empty()
+    }
+
+    /// Record what a write of buffered reply bytes to the client came to.
+    pub(super) fn write_result_apply(&mut self, result: std::io::Result<usize>) {
+        match result {
+            Ok(cnt) => {
+                if cnt > 0 {
+                    self.bytes_sent = true;
+                }
+                trace!(
+                    "net: cache→client flush (serve, partial write, {} bytes)",
+                    cnt
+                );
+            }
+            Err(_) => {
+                // Primary client went away mid-serve. The cache-DB
+                // connection is healthy — do NOT poison it. Stop relaying
+                // to the primary but keep reading (and broadcasting) the
+                // rest of the response: coalesced waiters are independent
+                // and must still be served. Draining to completion also
+                // returns the connection to the pool protocol-clean
+                // (avoids serve-pool exhaustion).
+                debug!(
+                    "primary client write failed mid-serve; draining cache-DB response, coalesced waiters still served"
+                );
+                self.gone = true;
+            }
+        }
+    }
+
+    /// Settle the client side after one round of the relay loop.
+    pub(super) fn round_settle(&mut self, state: ServeResponseState) {
+        // PGC-291: once the relay reaches the data phase the cache-DB has
+        // confirmed the query plan (BindComplete) and rows/CommandComplete are
+        // imminent — commit, releasing the buffered response prefix to flush.
+        // Before this point write_queue stays unflushed, so a stall/error
+        // forwards transparently with nothing on the client wire.
+        if matches!(
+            state,
+            ServeResponseState::DataRows | ServeResponseState::Done
+        ) {
+            self.committed = true;
+        }
+
+        // While draining for a departed client, discard the relay buffer so it
+        // can't grow with the rest of the response.
+        if self.gone {
+            self.write_queue.clear();
+        }
+    }
+
+    /// Fault (tests): once any response bytes exist, push them to the client
+    /// and report a failure — the PGC-291 "already on the wire" shape.
+    #[cfg(feature = "fault-injection")]
+    async fn midstream_fault(&mut self) -> bool {
+        let response_started = self.bytes_sent || !self.write_queue.is_empty();
+        if !(response_started && fault::midstream_serve()) {
+            return false;
+        }
+        let _ = self.socket.write_all_buf(&mut self.write_queue).await;
+        self.bytes_sent = true;
+        true
     }
 
     /// Flush whatever is still buffered. The primary socket is dead when `gone`;
@@ -194,13 +264,62 @@ pub(super) struct Relay {
 }
 
 impl Relay {
+    /// The serve outran its stall deadline (PGC-278): log its shape, poison
+    /// the connection and hand back the error the client's fate is resolved
+    /// with — forwarded to origin if no bytes were sent, else an error to the
+    /// client (PGC-291).
+    pub(super) async fn stall_fail(&mut self, client_gone: bool) -> rootcause::Report<CacheError> {
+        let diagnostics = &self.diagnostics;
+        warn!(
+            fingerprint = %diagnostics.fingerprint,
+            state = ?self.state,
+            bytes_served = self.bytes_served,
+            client_gone,
+            has_parse = diagnostics.has_parse,
+            has_bind = diagnostics.has_bind,
+            include_describe = self.include_describe,
+            mv = diagnostics.mv,
+            sent_setgen_parse = self.prepare.sent_setgen_parse,
+            sent_parse = self.prepare.sent_parse,
+            sent_close = self.prepare.sent_close,
+            "cache serve exceeded stall deadline; poisoning connection; forwarding to origin if no bytes sent, else erroring the client (PGC-278/PGC-291)"
+        );
+        crate::metrics::handles()
+            .cache
+            .serve_stall_total
+            .increment(1);
+        self.poison().await;
+        CacheError::Write.into()
+    }
+
+    /// Take the next frame read from the cache DB, `None` when the read
+    /// failed or the stream ended. An error leaves the connection poisoned.
+    pub(super) async fn frame_step(
+        &mut self,
+        frame: Option<PgMessage<PgBackendMessageType>>,
+        client: &mut ServeClient<'_>,
+        timing: &mut QueryTiming,
+    ) -> CacheResult<()> {
+        #[cfg(feature = "fault-injection")]
+        if client.midstream_fault().await {
+            self.poison().await;
+            return Err(CacheError::InvalidMessage.into());
+        }
+        let Some(frame) = frame else {
+            self.poison().await;
+            return Err(CacheError::InvalidMessage.into());
+        };
+        self.frame_apply(frame, &mut client.write_queue, timing)
+            .await
+    }
+
     /// Advance the response state machine for one cache-DB frame: update
     /// `state`, relay the frame to the primary client (and broadcast to
     /// coalesced clients), and feed the memo capture. Returns `Err` on a
     /// cache-DB `ErrorResponse` or a desync — the connection is poisoned and
     /// coalesced waiters get an error reply. The caller breaks the loop once
     /// `state` reaches `Done`.
-    pub(super) async fn frame_apply(
+    async fn frame_apply(
         &mut self,
         frame: PgMessage<PgBackendMessageType>,
         write_queue: &mut WriteQueue,
@@ -395,7 +514,7 @@ impl Relay {
         client: &mut ServeClient<'_>,
         timing: &mut QueryTiming,
         state_view: &CacheStateView,
-    ) -> CacheResult<(usize, Vec<CoalescedOutcome>)> {
+    ) -> ServeResult {
         let Relay {
             guard,
             broadcast,

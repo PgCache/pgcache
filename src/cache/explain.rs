@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use ecow::EcoString;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tokio_util::bytes::BytesMut;
 use tracing::debug;
 
@@ -18,7 +17,7 @@ use crate::cache::mv::{MvServe, mv_table_name};
 use crate::cache::reply::ReplySender;
 use crate::cache::runtime::serve_pool::ConnectionGuard;
 use crate::cache::types::{CacheStateView, SharedQueryShape};
-use crate::pg::cache_connection::{CacheConnection, ExplainOutcome};
+use crate::pg::cache_connection::ExplainOutcome;
 use crate::pg::protocol::ProtocolResult;
 use crate::pg::protocol::backend::TransactionStatus;
 use crate::pg::protocol::encode::{
@@ -59,9 +58,7 @@ pub enum ExplainKind {
 /// Handle one [`ExplainJob`]: run the EXPLAIN (when applicable), synthesize the
 /// `QUERY PLAN` response, write it to the client, and return the connection.
 pub(super) async fn handle_explain_request(
-    conn: CacheConnection,
-    return_tx: Sender<CacheConnection>,
-    replenish_tx: UnboundedSender<()>,
+    mut guard: ConnectionGuard,
     job: ExplainJob,
     state_view: &CacheStateView,
 ) {
@@ -73,7 +70,6 @@ pub(super) async fn handle_explain_request(
         kind,
     } = job;
     timing.worker_start_at = Some(Instant::now());
-    let mut guard = ConnectionGuard::new(conn, return_tx, replenish_tx);
 
     let response = match kind {
         ExplainKind::Unavailable { message } => {

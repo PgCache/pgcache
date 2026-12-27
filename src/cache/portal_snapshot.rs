@@ -2,7 +2,6 @@
 //! first (ADR-076): the tables they live in, the record the proxy keeps of
 //! each, and the task that deletes a result once its portal is gone.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -11,18 +10,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use ecow::{EcoString, eco_format};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio_postgres::{Client, Config, NoTls};
-use tokio_util::bytes::Bytes;
-use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tokio::sync::mpsc::UnboundedSender;
 
-use crate::cache::generation::Generation;
 use crate::cache::messages::PortalRun;
-use crate::cache::portal_proof::{OriginRead, ReadStamp};
-use crate::pg::protocol::session::ResultFormats;
-use crate::query::Fingerprint;
-use crate::settings::PgSettings;
+
+mod reaper;
+mod stored;
+
+pub(crate) use reaper::portal_snapshot_reaper;
+pub use stored::{KeptQuery, OriginRest, PagePart, PageRows, PortalTake, StoredPortal};
 
 /// Process-wide, so no id is used twice across cache restarts: a portal from
 /// before one can never read rows stored after it.
@@ -370,183 +366,6 @@ impl Drop for PortalSnapshot {
     }
 }
 
-/// What the proxy keeps of a portal whose first Execute had a row limit
-/// inside a transaction block, to answer the portal's later frames.
-#[derive(Debug)]
-pub struct StoredPortal {
-    /// The portal's RowDescription, under its result formats.
-    pub row_description: Bytes,
-    /// How many rows are stored: the whole result, or its first rows when
-    /// `origin` is set.
-    pub rows: u64,
-    /// How many of them the client has been sent.
-    pub position: u64,
-    /// Where the rows not yet sent are; `None` once there are none.
-    pub snapshot: Option<Arc<PortalSnapshot>>,
-    /// The result is longer than the stored rows, and origin holds the
-    /// portal for the rest (ADR-077).
-    pub origin: Option<OriginRest>,
-}
-
-/// The cache entry a stored portal's rows were read from, as it stood then.
-#[derive(Debug, Clone, Copy)]
-pub struct KeptQuery {
-    pub(crate) fingerprint: Fingerprint,
-    pub(crate) generation: Generation,
-}
-
-/// Origin's portal over a result the cache stored the first rows of.
-#[derive(Debug)]
-pub struct OriginRest {
-    pub query: KeptQuery,
-    /// What the serve noted before it read the stored rows.
-    pub stamp: ReadStamp,
-    /// What origin reported around its Bind, once it has.
-    pub read: Option<OriginRead>,
-    /// The stored rows are known to be the first rows of origin's portal.
-    pub proven: bool,
-}
-
-/// The rows one Execute of a stored portal takes.
-#[derive(Debug)]
-pub struct PortalTake {
-    /// Rows already sent before this Execute.
-    pub after: u64,
-    pub count: u64,
-    /// PostgreSQL ends an Execute that returned its whole row limit with
-    /// PortalSuspended, whether or not rows remain.
-    pub suspended: bool,
-    /// Where the rows are, when there are any.
-    pub snapshot: Option<Arc<PortalSnapshot>>,
-}
-
-impl StoredPortal {
-    /// Whether the stored rows answer an Execute with row limit `max_rows`:
-    /// always when they are the whole result, else while the Execute ends
-    /// within them.
-    pub fn answers(&self, max_rows: i32) -> bool {
-        if self.origin.is_none() {
-            return true;
-        }
-        u64::try_from(max_rows)
-            .ok()
-            .filter(|limit| *limit > 0)
-            .is_some_and(|limit| self.position.saturating_add(limit) <= self.rows)
-    }
-
-    /// Take the rows an Execute with row limit `max_rows` returns (0 or
-    /// less for every row left), and drop the snapshot once none are left.
-    pub fn execute_take(&mut self, max_rows: i32) -> PortalTake {
-        let left = self.rows.saturating_sub(self.position);
-        let limit = u64::try_from(max_rows).ok().filter(|limit| *limit > 0);
-        let count = limit.map_or(left, |limit| limit.min(left));
-        let take = PortalTake {
-            after: self.position,
-            count,
-            suspended: limit == Some(count),
-            snapshot: self.snapshot.clone().filter(|_| count > 0),
-        };
-        self.position += count;
-        if self.position >= self.rows {
-            self.snapshot = None;
-        }
-        take
-    }
-}
-
-/// One part of the answer to frames on stored portals, in the client's order.
-pub enum PagePart {
-    /// A reply the proxy made: a RowDescription, a CloseComplete, the end
-    /// of an Execute with no rows to read, a ReadyForQuery.
-    Bytes(Bytes),
-    /// Rows to read from a snapshot, then the Execute's end.
-    Rows(PageRows),
-}
-
-/// The rows one Execute of a stored portal reads.
-pub struct PageRows {
-    /// Held until the read is done, so a release cannot delete the rows
-    /// first.
-    pub snapshot: Arc<PortalSnapshot>,
-    pub after: u64,
-    pub count: u64,
-    pub result_formats: ResultFormats,
-    /// PortalSuspended, or the CommandComplete for `count` rows.
-    pub end: Bytes,
-}
-
-/// Delete released results in batches, until `cancel`.
-pub(crate) async fn portal_snapshot_reaper(
-    cache: PgSettings,
-    mut release_rx: UnboundedReceiver<SnapshotRelease>,
-    cancel: CancellationToken,
-) {
-    let mut client: Option<Client> = None;
-    let mut batch = Vec::with_capacity(RELEASE_BATCH_MAX);
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            count = release_rx.recv_many(&mut batch, RELEASE_BATCH_MAX) => {
-                if count == 0 {
-                    return;
-                }
-            }
-        }
-        // Each table's reference is kept until its delete has run: a table
-        // with a delete to come is not idle.
-        let mut by_table: HashMap<EcoString, (Arc<SnapshotTable>, Vec<i64>)> = HashMap::new();
-        for release in batch.drain(..) {
-            let Ok(portal_id) = i64::try_from(release.portal_id) else {
-                continue;
-            };
-            by_table
-                .entry(release.table.name.clone())
-                .or_insert_with(|| (release.table, Vec::new()))
-                .1
-                .push(portal_id);
-        }
-        for (table, portal_ids) in by_table.into_values() {
-            if client.is_none() {
-                client = reaper_connect(&cache).await;
-            }
-            let Some(connected) = &client else {
-                continue;
-            };
-            let delete = format!("DELETE FROM {} WHERE portal_id = ANY($1)", table.name);
-            if let Err(e) = connected.execute(&delete, &[&portal_ids]).await {
-                // The table goes with the cache database at the next restart.
-                debug!("portal snapshot delete failed: {e}");
-                client = None;
-            }
-        }
-    }
-}
-
-async fn reaper_connect(cache: &PgSettings) -> Option<Client> {
-    let connected = Config::new()
-        .host(&cache.host)
-        .port(cache.port)
-        .user(&cache.user)
-        .dbname(&cache.database)
-        .application_name("pgcache portal snapshot reaper")
-        .connect(NoTls)
-        .await;
-    match connected {
-        Ok((client, connection)) => {
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    debug!("portal snapshot reaper connection closed: {e}");
-                }
-            });
-            Some(client)
-        }
-        Err(e) => {
-            debug!("portal snapshot reaper could not connect: {e}");
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
@@ -598,46 +417,6 @@ mod tests {
         );
     }
 
-    fn stored(rows: u64, position: u64) -> StoredPortal {
-        StoredPortal {
-            row_description: Bytes::new(),
-            rows,
-            position,
-            snapshot: None,
-            origin: None,
-        }
-    }
-
-    /// A result origin holds the rest of is answered from the stored rows
-    /// only by an Execute that ends within them.
-    #[test]
-    fn test_answers_within_the_stored_rows_of_a_longer_result() {
-        let mut portal = stored(8, 0);
-        assert!(portal.answers(0), "the whole result is stored");
-        assert!(portal.answers(100));
-
-        portal.origin = Some(OriginRest {
-            query: KeptQuery {
-                fingerprint: Fingerprint::from_raw(1),
-                generation: Generation::from_raw(1),
-            },
-            stamp: ReadStamp::empty(),
-            read: None,
-            proven: true,
-        });
-        assert!(portal.answers(8));
-        assert!(!portal.answers(9));
-        assert!(
-            !portal.answers(0),
-            "an Execute for every row runs past them"
-        );
-        portal.position = 6;
-        assert!(portal.answers(2));
-        assert!(!portal.answers(3));
-        portal.position = 8;
-        assert!(!portal.answers(1));
-    }
-
     #[test]
     fn test_kept_rows_are_four_pages_within_the_row_cap() {
         let (release_tx, _release_rx) = unbounded_channel();
@@ -657,58 +436,6 @@ mod tests {
         let snapshots = PortalSnapshots::new(0, release_tx);
         assert_eq!(snapshots.kept_rows(limit(10)), None);
         assert_eq!(snapshots.kept_rows(PortalRun::Store), None);
-    }
-
-    fn take_parts(portal: &mut StoredPortal, max_rows: i32) -> (u64, u64, bool) {
-        let take = portal.execute_take(max_rows);
-        (take.after, take.count, take.suspended)
-    }
-
-    #[test]
-    fn test_execute_take_suspends_when_it_returns_the_whole_limit() {
-        let mut portal = stored(5, 2);
-        assert_eq!(take_parts(&mut portal, 2), (2, 2, true));
-        // One row left: fewer than the limit, so the portal completes.
-        assert_eq!(take_parts(&mut portal, 2), (4, 1, false));
-        assert_eq!(take_parts(&mut portal, 2), (5, 0, false));
-    }
-
-    #[test]
-    fn test_execute_take_without_a_limit_runs_to_the_end() {
-        let mut portal = stored(5, 1);
-        assert_eq!(take_parts(&mut portal, 0), (1, 4, false));
-        let mut portal = stored(5, 1);
-        assert_eq!(portal.execute_take(-3).count, 4);
-        // A limit equal to the rows left still suspends.
-        let mut portal = stored(5, 1);
-        assert!(portal.execute_take(4).suspended);
-    }
-
-    #[test]
-    fn test_execute_take_drops_the_snapshot_once_every_row_is_taken() {
-        let (release_tx, mut release_rx) = unbounded_channel();
-        let snapshots = Arc::new(PortalSnapshots::new(10, release_tx));
-        let TableClaim::Create(creation) = snapshots.table_claim(&[(23, -1)]) else {
-            panic!("expected to create the table");
-        };
-        let table = creation.ready().expect("table ready");
-        let mut portal = StoredPortal {
-            row_description: Bytes::new(),
-            rows: 3,
-            position: 1,
-            snapshot: Some(Arc::new(snapshots.snapshot_open(table))),
-            origin: None,
-        };
-        drop(portal.execute_take(1));
-        assert!(portal.snapshot.is_some());
-        assert!(release_rx.try_recv().is_err());
-        // The last rows' take holds the snapshot until their read is done.
-        let take = portal.execute_take(1);
-        assert!(portal.snapshot.is_none());
-        assert!(take.snapshot.is_some());
-        assert!(release_rx.try_recv().is_err());
-        drop(take);
-        assert!(release_rx.try_recv().is_ok());
     }
 
     #[test]

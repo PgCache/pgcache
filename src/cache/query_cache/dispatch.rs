@@ -4,29 +4,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use dashmap::Entry;
-use ecow::EcoString;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{Notify, oneshot};
-use tokio_util::bytes::BytesMut;
 use tracing::{debug, error, info, instrument, trace};
 
 use super::explain::ExplainClient;
+use super::request::{forward_bytes, reply_forward};
 use super::{CacheDispatch, QueryRequest, ServeJob};
 use crate::cache::Generation;
 use crate::cache::coalesce_queue::{CoalesceKey, CoalesceQueue, coalesce_deadline};
-use crate::cache::messages::{
-    CacheMessage, CacheOutcome, CacheReply, PipelineContext, PortalRun, ProxyMessage, QueryCommand,
-    ResolveRequest, ResolveResult, slices_concat,
-};
+use crate::cache::messages::{CacheMessage, ProxyMessage, QueryCommand};
 use crate::cache::mv::MvMeta;
 use crate::cache::mv_shape::ShapeGate;
 use crate::cache::portal_snapshot::KeptQuery;
-use crate::cache::privileges::PrivilegeCheck;
-use crate::cache::query::{RowLimit, SubstitutedQuery, limit_is_sufficient};
-use crate::cache::reference_settings;
-use crate::cache::refusals::Refusal;
 use crate::cache::reg_bucket::RegRateBucket;
-use crate::cache::reply::ReplySender;
 use crate::cache::serve_decision::{DecisionInput, EntrySnapshot, ServeDecision, serve_decide};
 use crate::cache::types::{
     CacheStateView, CachedQueryState, CachedQueryView, QueryMetrics, ReadFacts, RlsRelations,
@@ -34,14 +25,10 @@ use crate::cache::types::{
 };
 use crate::cache::{CacheError, CacheResult, fast_path};
 use crate::pg::Lsn;
-use crate::pg::protocol::backend::TransactionStatus;
-use crate::proxy::ClientSocket;
-use crate::query::keying_settings::KeyingSettings;
-use crate::query::resolve::PrivilegeNeeds;
 use crate::query::{Fingerprint, SessionKey};
 use crate::result::error_chain_format;
-use crate::settings::{CachePolicy, DynamicConfig, Settings, TableVerdict};
-use crate::timing::{QueryTiming, duration_to_ns_u64};
+use crate::settings::{CachePolicy, DynamicConfig, Settings};
+use crate::timing::duration_to_ns_u64;
 
 /// Minimum credit stamped on a Pending entry when the previous tick saw fewer
 /// hits (cold start, low traffic). Without hits a candidate survives this
@@ -84,72 +71,10 @@ async fn fault_coalesce_enqueue_delay() {
 #[cfg(not(feature = "fault-injection"))]
 async fn fault_coalesce_enqueue_delay() {}
 
-/// Kept reads of an entry's first rows left to origin before one asks for
-/// the result whole: what admits a query, for the same reason. The cost of
-/// loading it is worth paying for a read seen that often.
-fn growth_threshold(cfg: &DynamicConfig) -> u32 {
-    match cfg.cache_policy {
-        CachePolicy::Fifo => 1,
-        CachePolicy::Clock => cfg.admission_threshold.max(1),
-    }
-}
-
 /// The per-dispatch identity and decision inputs every decision arm reads.
-struct DispatchTarget {
-    fingerprint: Fingerprint,
-    input: DecisionInput,
-}
-
-impl QueryRequest {
-    /// The LIMIT the serve reads: the query's own, cut to the Execute's row
-    /// limit.
-    pub(super) fn serve_limit(&self) -> RowLimit {
-        match self.pipeline.as_ref().and_then(|p| p.portal_run.max_rows()) {
-            Some(max_rows) => self.limit.count_capped(u64::from(max_rows.get())),
-            None => self.limit,
-        }
-    }
-
-    /// Rows of the query's result this read needs, `None` for all of them.
-    /// A portal the serve keeps can be read to its end.
-    pub(super) fn rows_needed(&self) -> Option<u64> {
-        if self.portal_keep() {
-            self.limit.rows_needed()
-        } else {
-            self.serve_limit().rows_needed()
-        }
-    }
-
-    /// Rows the read needs when its serve may keep only the first `kept`
-    /// rows of the result: those and one more, which tells a longer result.
-    pub(super) fn rows_needed_kept(&self, kept: u64) -> Option<u64> {
-        self.limit
-            .count_capped(kept.saturating_add(1))
-            .rows_needed()
-    }
-
-    /// Whether the serve keeps what the portal's later Executes read
-    /// (ADR-076): a Bind run by none of its unit's frames, or a row-limited
-    /// Execute inside a block, whose portal outlives the Sync.
-    pub(super) fn portal_keep(&self) -> bool {
-        match self.pipeline.as_ref().map(|p| p.portal_run) {
-            Some(PortalRun::Store) => true,
-            Some(PortalRun::Limit(_)) => {
-                self.transaction_status == TransactionStatus::InTransaction
-            }
-            Some(PortalRun::Whole) | None => false,
-        }
-    }
-
-    /// Forward this request to origin.
-    pub(super) fn forward(self) -> CacheResult<()> {
-        reply_forward(
-            self.reply_tx,
-            self.client_socket,
-            forward_bytes(self.pipeline, self.data),
-            self.timing,
-        )
-    }
+pub(super) struct DispatchTarget {
+    pub(super) fingerprint: Fingerprint,
+    pub(super) input: DecisionInput,
 }
 
 impl CacheDispatch {
@@ -212,50 +137,6 @@ impl CacheDispatch {
         view.serving
             .as_ref()
             .map(|serving| Arc::clone(&serving.read_facts))
-    }
-
-    /// The fingerprint the alias map has for a session key; `None` is an
-    /// alias miss.
-    pub(super) fn fingerprint_for_key(&self, key: SessionKey) -> Option<Fingerprint> {
-        self.state_view
-            .aliases
-            .get(&key)
-            .map(|alias| alias.fingerprint)
-    }
-
-    /// Ask the writer which fingerprint a session key resolves to under the
-    /// request's keying settings. One round trip per (query, settings) pair
-    /// process wide: the writer records the alias, so later requests find it
-    /// in `fingerprint_for_key`. `None` when the query does not resolve
-    /// (forward).
-    pub(super) async fn session_key_resolve(
-        &self,
-        session_key: SessionKey,
-        cacheable_query: SubstitutedQuery,
-        keying: &Arc<KeyingSettings>,
-    ) -> Option<Fingerprint> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let request = ResolveRequest {
-            session_key,
-            cacheable_query,
-            keying: Arc::clone(keying),
-            reply_tx,
-        };
-        if self.query_tx.send(QueryCommand::Resolve(request)).is_err() {
-            debug!("resolve channel closed; forwarding query to origin");
-            return None;
-        }
-        match reply_rx.await {
-            Ok(ResolveResult::Resolved(fingerprint)) => Some(fingerprint),
-            Ok(ResolveResult::Unresolvable) => {
-                debug!("session key {session_key} did not resolve; forwarding");
-                None
-            }
-            Err(_) => {
-                debug!("resolve reply dropped; forwarding query to origin");
-                None
-            }
-        }
     }
 
     pub async fn new(
@@ -480,105 +361,6 @@ impl CacheDispatch {
         }
     }
 
-    /// A refusal the writer remembered for a table this read names
-    /// (ADR-074): the read forwards without asking the writer again.
-    fn read_refusal(&self, msg: &QueryRequest) -> Option<Refusal> {
-        let role = msg
-            .keying
-            .rls
-            .as_ref()
-            .and_then(|rls| rls.current_user.as_deref());
-        self.state_view.refusals.find(
-            msg.query.tree().table_names(),
-            &msg.keying.search_path,
-            role,
-        )
-    }
-
-    /// The identity of an admissible request, with the session key it was
-    /// found under: through the alias map, or — once per (query, keying
-    /// settings) pair — by asking the writer to resolve the query. `None`
-    /// forwards: a table the table filter refuses, a table the writer
-    /// refused before, a brand-new pair under throttle (before resolving,
-    /// as a brand-new entry would), or a query that does not resolve.
-    #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    async fn identity_resolve(
-        &self,
-        msg: &QueryRequest,
-        cfg: &DynamicConfig,
-    ) -> Option<(SessionKey, Fingerprint)> {
-        let tables = msg.query.tree().table_names();
-        match cfg.table_filter.references_verdict(tables) {
-            TableVerdict::Cacheable => {}
-            TableVerdict::NotAllowed => {
-                crate::metrics::handles()
-                    .query
-                    .allowlist_skipped
-                    .increment(1);
-                return None;
-            }
-            TableVerdict::Excluded => {
-                crate::metrics::handles()
-                    .query
-                    .excluded_skipped
-                    .increment(1);
-                return None;
-            }
-        }
-        let session_key = msg
-            .session_key
-            .unwrap_or_else(|| msg.query.session_key(&msg.keying));
-        if let Some(fingerprint) = self.fingerprint_for_key(session_key) {
-            return Some((session_key, fingerprint));
-        }
-        if let Some(refusal) = self.read_refusal(msg) {
-            trace!("session key {session_key} names a refused table: {refusal:?}");
-            refusal.forward_count();
-            return None;
-        }
-        if self.state_view.throttled() {
-            crate::metrics::handles()
-                .cache
-                .registration_throttled_total
-                .increment(1);
-            return None;
-        }
-        let Ok(cacheable_query) = msg.query.substituted() else {
-            debug!("session key {session_key} has a placeholder no value binds; forwarding");
-            return None;
-        };
-        let fingerprint = self
-            .session_key_resolve(session_key, cacheable_query, &msg.keying)
-            .await?;
-        Some((session_key, fingerprint))
-    }
-
-    /// Whether `role` may be served a read needing `needs` (PGC-463). A
-    /// missing verdict forwards the read and asks the writer to look it up;
-    /// a denied one forwards it to origin's own error.
-    pub(super) fn privilege_gate(&self, role: &EcoString, needs: &PrivilegeNeeds) -> bool {
-        let m = crate::metrics::handles();
-        match self.state_view.privileges.check(role, needs) {
-            PrivilegeCheck::Allowed => true,
-            PrivilegeCheck::Denied => {
-                m.query.privilege_forward_denied.increment(1);
-                false
-            }
-            PrivilegeCheck::Pending(lookup) => {
-                m.query.privilege_forward_pending.increment(1);
-                if !lookup.is_empty()
-                    && self
-                        .query_tx
-                        .send(QueryCommand::PrivilegeResolve(lookup))
-                        .is_err()
-                {
-                    debug!("privilege lookup channel closed; forwarding");
-                }
-                false
-            }
-        }
-    }
-
     /// The dispatch's fingerprint and decision inputs.
     fn dispatch_target(
         &self,
@@ -598,59 +380,6 @@ impl CacheDispatch {
         }
     }
 
-    /// Rows of the query's result the read of `msg` needs of `entry`. A read
-    /// whose serve keeps the first rows needs those, until the entry's kept
-    /// reads have been left to origin often enough: then it needs the
-    /// result whole, up to the portal row cap, and an entry short of that
-    /// is repopulated (ADR-077).
-    fn rows_needed_route(
-        &self,
-        msg: &QueryRequest,
-        entry: Option<&CachedQueryView>,
-        cfg: &DynamicConfig,
-    ) -> Option<u64> {
-        let Some(kept) = self.kept_rows(msg, entry) else {
-            return msg.rows_needed();
-        };
-        let votes = entry.map_or(0, |entry| entry.growth_votes);
-        if votes >= growth_threshold(cfg) && !self.state_view.throttled() {
-            msg.rows_needed_kept(self.state_view.portal_snapshots.max_rows)
-        } else {
-            msg.rows_needed_kept(kept)
-        }
-    }
-
-    /// Rows the serve of `msg` keeps of a longer result, leaving the rest
-    /// to origin (ADR-077). `None` keeps the whole result: the cache holds
-    /// it, within the portal row cap, and needs nothing of origin. A serve
-    /// keeps the first rows only of a result the entry holds part of, or
-    /// one that outgrew the row cap; the proxy can bind the portal on
-    /// origin, and the query's order is total, so its first rows are the
-    /// same rows there.
-    fn kept_rows(&self, msg: &QueryRequest, entry: Option<&CachedQueryView>) -> Option<u64> {
-        let entry = entry?;
-        let serving = entry.serving.as_ref()?;
-        if !serving.read_facts.order_total {
-            return None;
-        }
-        let kept = self.kept_rows_offered(msg)?;
-        let whole = limit_is_sufficient(serving.max_limit, msg.rows_needed());
-        let over_cap = entry.over_cap_forwards > 0 && self.over_cap_possible(msg.limit);
-        (!whole || over_cap).then_some(kept)
-    }
-
-    /// Rows the serve of `msg` would keep of a longer result if the query's
-    /// order is total.
-    pub(super) fn kept_rows_offered(&self, msg: &QueryRequest) -> Option<u64> {
-        let pipeline = msg.pipeline.as_ref()?;
-        if !pipeline.rest_on_origin || !msg.portal_keep() {
-            return None;
-        }
-        self.state_view
-            .portal_snapshots
-            .kept_rows(pipeline.portal_run)
-    }
-
     /// The first entry lookup, timed into `lookup_latency`.
     fn entry_lookup_timed(&self, fingerprint: Fingerprint) -> Option<CachedQueryView> {
         let lookup_start = Instant::now();
@@ -668,85 +397,6 @@ impl CacheDispatch {
             .cached_queries
             .get(&fingerprint)
             .map(|entry| entry.clone())
-    }
-
-    /// Serve a Ready query from the cache.
-    async fn ready_hit(
-        &self,
-        target: &DispatchTarget,
-        entry: Option<&CachedQueryView>,
-        mut msg: QueryRequest,
-    ) -> CacheResult<()> {
-        let fingerprint = target.fingerprint;
-        let Some((generation, serving)) =
-            entry.and_then(|entry| Some((entry.generation, entry.serving.as_ref()?)))
-        else {
-            // The writer writes Ready with its serving; serve from origin
-            // rather than guess if not.
-            debug_assert!(false, "Ready entry without a serving {fingerprint}");
-            debug!("ready entry without a serving, forwarding {fingerprint}");
-            return msg.forward();
-        };
-        // A literal the writer could not canonicalise means what the
-        // reference settings make of it; a session on other settings would
-        // read different rows from origin.
-        if serving.reference_only && msg.keying.literals != reference_settings::current().literals {
-            crate::metrics::handles()
-                .cache
-                .reference_only_forward_total
-                .increment(1);
-            return msg.forward();
-        }
-        if !self.privilege_gate(&msg.effective_role, &serving.read_facts.privilege_needs) {
-            return msg.forward();
-        }
-        // The entry may be another registration than the one the rows
-        // needed were worked out against.
-        let kept_rows = self.kept_rows(&msg, entry);
-        // A result that outgrew the row cap is not stored whole again for
-        // the reads the mark counts: one that can keep its first rows does,
-        // the others go to origin.
-        if msg.portal_keep()
-            && entry.is_some_and(|entry| entry.over_cap_forwards > 0)
-            && self.over_cap_possible(msg.limit)
-            && self.state_view.over_cap_forward_take(fingerprint)
-            && kept_rows.is_none()
-        {
-            crate::metrics::handles()
-                .cache
-                .portal_snapshot_forward_over_cap
-                .increment(1);
-            self.metrics_miss_record(fingerprint);
-            return msg.forward();
-        }
-        if msg.portal_keep()
-            && kept_rows.is_none()
-            && !limit_is_sufficient(serving.max_limit, msg.rows_needed())
-        {
-            self.metrics_miss_record(fingerprint);
-            return msg.forward();
-        }
-        msg.kept_rows = kept_rows;
-        self.metrics_hit_record(fingerprint);
-        self.clock_reference_set(target.input.cache_policy, &fingerprint);
-        self.hit_serve(
-            fingerprint,
-            msg,
-            Arc::clone(&serving.bound),
-            Arc::clone(&serving.serve_shape),
-            generation,
-            target.input.rows_needed,
-        )
-        .await
-    }
-
-    /// Whether a result under `limit` can outgrow the portal row cap. Queries
-    /// that differ only in LIMIT share an entry, so one that cannot must not
-    /// follow the entry's over-cap forwards.
-    fn over_cap_possible(&self, limit: RowLimit) -> bool {
-        limit
-            .count
-            .is_none_or(|count| count > self.state_view.portal_snapshots.max_rows)
     }
 
     /// The limit bump was claimed: forward this request and ask the writer to
@@ -841,7 +491,7 @@ impl CacheDispatch {
     }
 
     /// Set the CLOCK reference bit for eviction tracking.
-    fn clock_reference_set(&self, cache_policy: CachePolicy, fingerprint: &Fingerprint) {
+    pub(super) fn clock_reference_set(&self, cache_policy: CachePolicy, fingerprint: &Fingerprint) {
         fast_path::clock_reference_set(&self.state_view, cache_policy, fingerprint);
     }
 
@@ -902,29 +552,4 @@ impl CacheDispatch {
         entry.state = guarded.transition()?.new;
         Some(guarded)
     }
-}
-
-/// What a forwarded request sends to origin: the buffered pipeline bytes for
-/// an extended-protocol request, else the request's own bytes.
-pub(super) fn forward_bytes(pipeline: Option<PipelineContext>, data: BytesMut) -> BytesMut {
-    match pipeline {
-        Some(pipeline) => slices_concat(&pipeline.buffered_bytes),
-        None => data,
-    }
-}
-
-/// Forward a query to origin by sending the reply through the oneshot channel.
-/// Returns the leased client write half to the connection.
-pub(super) fn reply_forward(
-    reply_tx: ReplySender<CacheReply>,
-    socket: ClientSocket,
-    buf: BytesMut,
-    timing: QueryTiming,
-) -> CacheResult<()> {
-    reply_tx
-        .send(CacheReply {
-            socket,
-            outcome: CacheOutcome::Forward(buf, timing),
-        })
-        .map_err(|_| CacheError::Reply.into())
 }

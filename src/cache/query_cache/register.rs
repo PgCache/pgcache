@@ -9,6 +9,7 @@ use ecow::EcoString;
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
+use super::serve::ServeEntry;
 use super::{CacheDispatch, QueryRequest};
 use crate::cache::Generation;
 use crate::cache::messages::{AdmitAction, QueryCommand, RegisterRequest, SubsumptionResult};
@@ -167,7 +168,13 @@ impl CacheDispatch {
                 // false and the serve goes through the fallthrough path.
                 let rows_needed = msg.rows_needed();
                 let mv = self.mv_dispatch_decide(fingerprint, rows_needed);
-                self.pool_serve(fingerprint, msg, bound, serve_shape, generation, mv)
+                let entry = ServeEntry {
+                    fingerprint,
+                    bound,
+                    serve_shape,
+                    generation,
+                };
+                self.pool_serve(entry.read_from(mv), msg)
             }
             Ok(SubsumptionResult::NotSubsumed) | Err(_) => {
                 self.metrics_miss_record(fingerprint);

@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use tracing::error;
 
+use super::serve::ServeEntry;
 use super::{CacheDispatch, CoalescedClient, QueryRequest};
 use crate::cache::messages::slices_concat;
 use crate::cache::query::limit_is_sufficient;
@@ -167,15 +168,13 @@ impl CacheDispatch {
         // The group already passed `limit_is_sufficient(max_limit, primary_needed)`
         // above; reuse `primary_needed` as the rows-needed witness.
         let mv = self.mv_dispatch_decide(drain.fingerprint, primary_needed);
-        if let Err(e) = self.pool_serve_coalesced(
-            drain.fingerprint,
-            primary,
-            Arc::clone(&serving.bound),
-            Arc::clone(&serving.serve_shape),
-            drain.at.generation,
-            mv,
-            coalesced,
-        ) {
+        let entry = ServeEntry {
+            fingerprint: drain.fingerprint,
+            bound: Arc::clone(&serving.bound),
+            serve_shape: Arc::clone(&serving.serve_shape),
+            generation: drain.at.generation,
+        };
+        if let Err(e) = self.pool_serve_coalesced(entry.read_from(mv), primary, coalesced) {
             error!(
                 "coalesce serve failed: {}",
                 error_chain_format(e.current_context()),

@@ -5,24 +5,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{
     Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
 };
-use tokio_postgres::error::SqlState;
-use tokio_util::bytes::BytesMut;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use super::pool_controller::{PoolController, PoolControllerConfig, StepKind, TickSample};
-use crate::cache::explain::handle_explain_request;
-use crate::cache::messages::{CacheOutcome, CacheReply, slices_concat};
-use crate::cache::query_cache::{PageJob, ServeJob, ServeRequest};
-use crate::cache::serve::{
-    CoalescedOutcome, KeptOutcome, PageOutcome, handle_cached_query, handle_kept_query,
-    handle_page_request,
-};
+use super::serve_job::serve_job_run;
+use crate::cache::query_cache::ServeJob;
 use crate::cache::serve_pool_state::ServePool;
 use crate::cache::types::CacheStateView;
 use crate::cache::{CacheError, CacheResult, ReportExt};
 use crate::pg::cache_connection::CacheConnection;
-use crate::query::Fingerprint;
 use crate::result::error_chain_format;
 use crate::settings::Settings;
 use crate::timing::duration_to_us_u64;
@@ -83,184 +75,6 @@ fn parked_lock(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Handles a serve request by executing the query and sending the reply.
-/// Sends replies for both the primary client and any coalesced clients.
-async fn handle_serve_request(
-    conn: CacheConnection,
-    return_tx: Sender<CacheConnection>,
-    replenish_tx: UnboundedSender<()>,
-    mut msg: ServeRequest,
-    state_view: Arc<CacheStateView>,
-) {
-    debug!("cache serve task spawn");
-
-    msg.timing.worker_start_at = Some(Instant::now());
-
-    if msg.portal_keep {
-        kept_request_handle(conn, return_tx, replenish_tx, msg, &state_view).await;
-        return;
-    }
-
-    let reply = match handle_cached_query(conn, return_tx, replenish_tx, &mut msg, &state_view)
-        .await
-    {
-        Ok((bytes_served, coalesced_outcomes)) => {
-            let latency_us = msg
-                .timing
-                .worker_start_at
-                .map(|s| duration_to_us_u64(s.elapsed()))
-                .unwrap_or(0);
-            // Record directly in the shared view (no extra hop).
-            serve_metrics_record(
-                &state_view,
-                msg.fingerprint,
-                latency_us,
-                bytes_served as u64,
-            );
-
-            // Send replies to coalesced clients, returning each leased socket.
-            for outcome in coalesced_outcomes {
-                match outcome {
-                    CoalescedOutcome::Complete(client) => {
-                        let _ = client.reply_tx.send(CacheReply {
-                            socket: client.client_socket,
-                            outcome: CacheOutcome::Complete(Some(client.timing)),
-                        });
-                    }
-                    CoalescedOutcome::Failed(client) => {
-                        let _ = client.reply_tx.send(CacheReply {
-                            socket: client.client_socket,
-                            outcome: CacheOutcome::Error(client.data),
-                        });
-                    }
-                }
-            }
-
-            CacheReply {
-                socket: msg.client_socket,
-                outcome: CacheOutcome::Complete(Some(msg.timing)),
-            }
-        }
-        Err(e) if matches!(e.current_context(), CacheError::ServeAbandonedInBlock) => CacheReply {
-            socket: msg.client_socket,
-            outcome: CacheOutcome::Abandon,
-        },
-        Err(e) => {
-            // 42P01 is the expected eviction-window race; other SQLSTATEs are bugs.
-            let ctx = e.current_context();
-            let undefined_table = matches!(
-                ctx,
-                CacheError::CacheServerError { sqlstate }
-                    if *sqlstate == SqlState::UNDEFINED_TABLE
-            );
-            if undefined_table {
-                debug!("cache hit fell through to origin (table dropped during eviction)");
-            } else {
-                error!("handle_cached_query failed: {}", error_chain_format(ctx));
-            }
-            // Coalesced clients already received Error replies inside the serve path
-            let error_buf = request_forward_bytes(&mut msg);
-            CacheReply {
-                socket: msg.client_socket,
-                outcome: CacheOutcome::Error(error_buf),
-            }
-        }
-    };
-
-    if msg.reply_tx.send(reply).is_err() {
-        error!("failed to send reply: no receiver");
-    }
-
-    debug!("cache serve task done");
-}
-
-/// Serve a row-limited Execute inside a block, keeping what its portal's
-/// later Executes read (ADR-076), and reply.
-async fn kept_request_handle(
-    conn: CacheConnection,
-    return_tx: Sender<CacheConnection>,
-    replenish_tx: UnboundedSender<()>,
-    mut msg: ServeRequest,
-    state_view: &CacheStateView,
-) {
-    let served = handle_kept_query(conn, return_tx, replenish_tx, &mut msg, state_view).await;
-    let outcome = match served {
-        Ok(KeptOutcome::Served(stored)) => {
-            let latency_us = msg
-                .timing
-                .worker_start_at
-                .map(|s| duration_to_us_u64(s.elapsed()))
-                .unwrap_or(0);
-            serve_metrics_record(state_view, msg.fingerprint, latency_us, 0);
-            CacheOutcome::Kept(stored, Some(msg.timing))
-        }
-        Ok(KeptOutcome::Prefix(stored)) => {
-            CacheOutcome::Prefix(stored, request_forward_bytes(&mut msg), msg.timing)
-        }
-        Ok(KeptOutcome::Forward) => {
-            CacheOutcome::Forward(request_forward_bytes(&mut msg), msg.timing)
-        }
-        Err(e) if matches!(e.current_context(), CacheError::ServeAbandonedInBlock) => {
-            CacheOutcome::Abandon
-        }
-        Err(e) => {
-            debug!(
-                "row-limited serve in a block fell through to origin: {}",
-                error_chain_format(e.current_context())
-            );
-            CacheOutcome::Error(request_forward_bytes(&mut msg))
-        }
-    };
-    if msg
-        .reply_tx
-        .send(CacheReply {
-            socket: msg.client_socket,
-            outcome,
-        })
-        .is_err()
-    {
-        error!("failed to send reply: no receiver");
-    }
-}
-
-/// What a request sends to origin when the cache does not answer it.
-fn request_forward_bytes(msg: &mut ServeRequest) -> BytesMut {
-    msg.forward_bytes
-        .take()
-        .map_or_else(|| msg.data.split_off(0), |slices| slices_concat(&slices))
-}
-
-/// Answer frames on stored portals from their snapshots, and reply. A
-/// failure has sent the client an error; the connection closes.
-async fn page_job_handle(
-    conn: CacheConnection,
-    return_tx: Sender<CacheConnection>,
-    replenish_tx: UnboundedSender<()>,
-    mut job: PageJob,
-) {
-    let outcome = match handle_page_request(conn, return_tx, replenish_tx, &mut job).await {
-        Ok(PageOutcome::Read) => CacheOutcome::Complete(Some(job.timing)),
-        Ok(PageOutcome::Unread) => CacheOutcome::Unproven,
-        Err(e) => {
-            warn!(
-                "stored portal page read failed; closing the connection: {}",
-                error_chain_format(e.current_context())
-            );
-            CacheOutcome::Abandon
-        }
-    };
-    if job
-        .reply_tx
-        .send(CacheReply {
-            socket: job.client_socket,
-            outcome,
-        })
-        .is_err()
-    {
-        error!("failed to send reply: no receiver");
-    }
-}
-
 /// Creates the pool channel with capacity for the elastic maximum and fills
 /// it to the starting size. Connections are immediately available in the
 /// receiver; the reconciler grows and shrinks the live set between the bounds.
@@ -289,19 +103,6 @@ async fn connection_pool_create(
 
     debug!("Created {} connections", initial);
     Ok((tx, rx))
-}
-
-/// Record serve-reported metrics (cache-hit latency, bytes served).
-fn serve_metrics_record(
-    state_view: &CacheStateView,
-    fingerprint: Fingerprint,
-    latency_us: u64,
-    bytes_served: u64,
-) {
-    if let Some(mut m) = state_view.metrics.get_mut(&fingerprint) {
-        m.total_bytes_served += bytes_served;
-        m.cache_hit_latency.saturating_record(latency_us);
-    }
 }
 
 /// Worker dispatcher task: acquires a pooled cache-DB connection (the pool
@@ -426,19 +227,19 @@ async fn serve_loop_pool_start(
     serve_pool.live_add(pool_min);
 
     // Reconcile channel: a lost connection (poison discard, mid-flight loss,
-    // recycle) signals here, and `pool_reconcile` keeps the live set at the
+    // recycle) signals here, and `PoolReconciler` keeps the live set at the
     // controller's desired size (ADR-053; replenish semantics from PGC-238).
     // Unbounded — signals are unit-sized and bounded by pool size.
     let (replenish_tx, replenish_rx) = unbounded_channel::<()>();
     let parked: ParkedSlot = Arc::new(std::sync::Mutex::new(None));
-    tokio::spawn(pool_reconcile(
-        settings.clone(),
-        conn_tx.clone(),
-        replenish_rx,
-        cancel.clone(),
-        Arc::clone(&serve_pool),
-        Arc::clone(&parked),
-    ));
+    let reconciler = PoolReconciler {
+        settings: settings.clone(),
+        conn_tx: conn_tx.clone(),
+        cancel: cancel.clone(),
+        serve_pool: Arc::clone(&serve_pool),
+        parked: Arc::clone(&parked),
+    };
+    tokio::spawn(reconciler.run(replenish_rx));
     Some(ServeLoopPool {
         context: ServeContext {
             conn_tx,
@@ -510,10 +311,10 @@ struct ServeContext {
 }
 
 impl ServeContext {
-    /// Spawn the serve (request + connection) onto the shared runtime.
-    fn serve_spawn(&self, msg: ServeJob, conn: CacheConnection, acquired_at: Instant) {
-        let return_tx = self.conn_tx.clone();
-        let replenish_tx = self.replenish_tx.clone();
+    /// Spawn the serve (request + connection) onto the shared runtime. The
+    /// connection is under its guard from here on.
+    fn serve_spawn(&self, job: ServeJob, conn: CacheConnection, acquired_at: Instant) {
+        let guard = ConnectionGuard::new(conn, self.conn_tx.clone(), self.replenish_tx.clone());
         let state_view = Arc::clone(&self.state_view);
         let serve_pool = Arc::clone(&self.serve_pool);
         crate::metrics::handles()
@@ -524,18 +325,8 @@ impl ServeContext {
             // Decrement on drop, not fall-through, so a panicking or
             // cancelled serve still balances the gauge (PGC-278).
             let _in_flight = ServeInFlight;
-            match msg {
-                ServeJob::Query(request) => {
-                    handle_serve_request(conn, return_tx, replenish_tx, request, state_view).await;
-                }
-                ServeJob::Explain(job) => {
-                    handle_explain_request(conn, return_tx, replenish_tx, job, &state_view).await;
-                }
-                ServeJob::Page(job) => {
-                    page_job_handle(conn, return_tx, replenish_tx, job).await;
-                }
-            }
-            // Service-time signal for the pool controller (both job kinds).
+            serve_job_run(guard, job, &state_view).await;
+            // Service-time signal for the pool controller (every job kind).
             serve_pool.task_observe(duration_to_us_u64(acquired_at.elapsed()));
         });
     }
@@ -594,74 +385,85 @@ fn parked_maintain(parked: &ParkedSlot, recycle_wanted: bool, state_view: &Cache
 /// capacity for the elastic maximum, so sends cannot block. Lives for the
 /// generation — cancelled on subsystem teardown, or exits when the last
 /// `replenish_tx` (serve loop + in-flight serves) drops.
-async fn pool_reconcile(
+struct PoolReconciler {
     settings: Settings,
     conn_tx: Sender<CacheConnection>,
-    mut replenish_rx: UnboundedReceiver<()>,
     cancel: CancellationToken,
     serve_pool: Arc<ServePool>,
     parked: ParkedSlot,
-) {
-    debug!("pool reconcile task");
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    'outer: loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            signal = replenish_rx.recv() => {
-                if signal.is_none() {
-                    break;
-                }
-                serve_pool.live_sub(1);
-            }
-            _ = tick.tick() => {}
-        }
+}
 
-        while serve_pool.live() < serve_pool.desired() {
+impl PoolReconciler {
+    async fn run(self, mut replenish_rx: UnboundedReceiver<()>) {
+        debug!("pool reconcile task");
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = self.cancel.cancelled() => break,
+                signal = replenish_rx.recv() => {
+                    if signal.is_none() {
+                        break;
+                    }
+                    self.serve_pool.live_sub(1);
+                }
+                _ = tick.tick() => {}
+            }
+            if self.fill().await.is_none() {
+                break;
+            }
+        }
+        debug!("pool reconcile task exiting");
+    }
+
+    /// Bring the live set up to the desired size. `None` on subsystem
+    /// teardown.
+    async fn fill(&self) -> Option<()> {
+        while self.serve_pool.live() < self.serve_pool.desired() {
             // A parked connection is reused before dialing: the probe cycle
             // at a capacity ceiling then costs no reconnect (ADR-053). A
             // stale parked backend that died meanwhile poisons on first use
             // and replenishes through the normal path.
-            let unparked = parked_lock(&parked).take();
-            if let Some((conn, _)) = unparked {
-                if conn_tx.send(conn).await.is_err() {
-                    break 'outer;
-                }
-                serve_pool.live_add(1);
-                continue;
-            }
-            // Reconnect with capped backoff; abandon on subsystem teardown.
-            let mut backoff = POOL_REPLENISH_INITIAL_BACKOFF;
-            let conn = loop {
-                match CacheConnection::connect(&settings.cache).await {
-                    Ok(conn) => break conn,
-                    Err(e) => {
-                        error!(
-                            "serve-pool reconnect failed, retrying: {}",
-                            error_chain_format(e.current_context())
-                        );
-                        tokio::select! {
-                            _ = cancel.cancelled() => break 'outer,
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
-                        backoff = (backoff * 2).min(POOL_REPLENISH_MAX_BACKOFF);
-                    }
-                }
+            let unparked = parked_lock(&self.parked).take();
+            let dialed = unparked.is_none();
+            let conn = match unparked {
+                Some((conn, _)) => conn,
+                None => self.dial().await?,
             };
-
             // An error means the pool channel closed (teardown).
-            if conn_tx.send(conn).await.is_err() {
-                break 'outer;
+            self.conn_tx.send(conn).await.ok()?;
+            self.serve_pool.live_add(1);
+            if dialed {
+                crate::metrics::handles()
+                    .cache
+                    .pool_replenished
+                    .increment(1);
             }
-            serve_pool.live_add(1);
-            crate::metrics::handles()
-                .cache
-                .pool_replenished
-                .increment(1);
         }
+        Some(())
     }
 
-    debug!("pool reconcile task exiting");
+    /// Connect a new pool connection, retrying with capped backoff. `None`
+    /// on subsystem teardown.
+    async fn dial(&self) -> Option<CacheConnection> {
+        let mut backoff = POOL_REPLENISH_INITIAL_BACKOFF;
+        loop {
+            match CacheConnection::connect(&self.settings.cache).await {
+                Ok(conn) => return Some(conn),
+                Err(e) => {
+                    error!(
+                        "serve-pool reconnect failed, retrying: {}",
+                        error_chain_format(e.current_context())
+                    );
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => return None,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(POOL_REPLENISH_MAX_BACKOFF);
+                }
+            }
+        }
+    }
 }
 
 /// Elastic serve pool controller (ADR-053): probes the connection count

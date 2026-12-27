@@ -6,7 +6,7 @@ use tokio::sync::mpsc::error::SendError;
 use tokio_util::bytes::{Buf, Bytes};
 use tracing::{debug, trace};
 
-use super::dispatch::reply_forward;
+use super::request::reply_forward;
 use super::{CacheDispatch, CoalescedClient, QueryRequest, QueryType, ServeJob, ServeRequest};
 use crate::cache::Generation;
 use crate::cache::fast_path::{self, MvDecision};
@@ -48,8 +48,122 @@ fn trailing_rfq(emit_rfq: bool, status: TransactionStatus) -> Option<&'static [u
     emit_rfq.then(|| status.ready_for_query_message())
 }
 
+/// The registration a pool serve reads: what the writer published for the
+/// query when it turned Ready.
+pub(super) struct ServeEntry {
+    pub(super) fingerprint: Fingerprint,
+    pub(super) bound: SharedResolvedQuery,
+    pub(super) serve_shape: SharedQueryShape,
+    pub(super) generation: Generation,
+}
+
+impl ServeEntry {
+    /// The entry read from its materialized view or its source rows.
+    pub(super) fn read_from(self, mv: MvServe) -> ServeRead {
+        ServeRead { entry: self, mv }
+    }
+}
+
+/// A [`ServeEntry`] and where its rows are read from.
+pub(super) struct ServeRead {
+    entry: ServeEntry,
+    mv: MvServe,
+}
+
+impl ServeRequest {
+    /// The pool's request to answer `msg` and its coalesced clients from
+    /// `read`.
+    fn new(read: ServeRead, msg: QueryRequest, coalesced: Vec<CoalescedClient>) -> Self {
+        let ServeRead { entry, mv } = read;
+        // `lookup_complete_at` is stamped earlier in `query_dispatch` (and
+        // copied through coalesce drains), so it's already set on
+        // `msg.timing` at this point.
+        let portal_keep = msg.portal_keep();
+        let limit = if portal_keep {
+            msg.limit
+        } else {
+            msg.serve_limit()
+        };
+        let (emit_rfq, has_parse, has_bind, describe, forward_bytes, portal_run) =
+            match msg.pipeline {
+                Some(pipeline) => (
+                    pipeline.emit_rfq,
+                    pipeline.has_parse,
+                    pipeline.has_bind,
+                    pipeline.describe,
+                    Some(pipeline.buffered_bytes),
+                    pipeline.portal_run,
+                ),
+                None => (
+                    false,
+                    false,
+                    false,
+                    DescribeReply::None,
+                    None,
+                    PortalRun::Whole,
+                ),
+            };
+        Self {
+            fingerprint: entry.fingerprint,
+            query_type: msg.query_type,
+            data: msg.data,
+            bound: entry.bound,
+            serve_shape: entry.serve_shape,
+            generation: entry.generation,
+            mv,
+            output_settings: msg.output_settings,
+            result_formats: msg.result_formats,
+            client_socket: msg.client_socket,
+            reply_tx: msg.reply_tx,
+            timing: msg.timing,
+            limit,
+            portal_run,
+            portal_keep,
+            kept_rows: msg.kept_rows.filter(|_| portal_keep),
+            emit_rfq,
+            transaction_status: msg.transaction_status,
+            has_parse,
+            has_bind,
+            describe,
+            forward_bytes,
+            coalesced,
+        }
+    }
+}
+
+/// Whether the request's per-column result format codes are not one per
+/// result column. Origin refuses such a Bind; so would the cache database,
+/// at the cost of its connection.
+fn format_count_mismatch(msg: &QueryRequest, bound: &SharedResolvedQuery) -> bool {
+    let Some(format_count) = msg.result_formats.column_count() else {
+        return false;
+    };
+    bound
+        .output_count(bound.tree().root())
+        .is_some_and(|column_count| column_count != format_count)
+}
+
+/// Forward each coalesced client to origin.
+fn coalesced_forward(coalesced: Vec<CoalescedClient>) {
+    for c in coalesced {
+        let _ = reply_forward(c.reply_tx, c.client_socket, c.data, c.timing);
+    }
+}
+
+/// Forward a query job the pool did not take, and its coalesced clients, to
+/// origin.
+fn serve_job_forward(job: ServeJob) {
+    let ServeJob::Query(req) = job else {
+        return;
+    };
+    let buf = req
+        .forward_bytes
+        .map_or(req.data, |slices| slices_concat(&slices));
+    let _ = reply_forward(req.reply_tx, req.client_socket, buf, req.timing);
+    coalesced_forward(req.coalesced);
+}
+
 impl CacheDispatch {
-    /// Build and send a ServeRequest for serving a query from cache.
     /// Serve a Ready cache hit. Two backends for the same logical work: the
     /// in-process memo (served inline on the connection thread — no serve hop,
     /// no cache-DB round trip) when a live snapshot matches this request's
@@ -58,13 +172,11 @@ impl CacheDispatch {
     /// groups and subsumption serves dispatch to the serve pool directly.
     pub(super) async fn hit_serve(
         &self,
-        fingerprint: Fingerprint,
+        entry: ServeEntry,
         mut msg: QueryRequest,
-        bound: SharedResolvedQuery,
-        serve_shape: SharedQueryShape,
-        generation: Generation,
         rows_needed: Option<u64>,
     ) -> CacheResult<()> {
+        let fingerprint = entry.fingerprint;
         if let Some(serve) = self.memo_serve_plan(fingerprint, &msg) {
             return self.memo_serve(msg, fingerprint, serve).await;
         }
@@ -80,19 +192,12 @@ impl CacheDispatch {
         if matches!(mv, MvServe::Mv(_)) {
             msg.kept_rows = None;
         }
-        self.pool_serve(fingerprint, msg, bound, serve_shape, generation, mv)
+        self.pool_serve(entry.read_from(mv), msg)
     }
 
-    pub(super) fn pool_serve(
-        &self,
-        fingerprint: Fingerprint,
-        msg: QueryRequest,
-        bound: SharedResolvedQuery,
-        serve_shape: SharedQueryShape,
-        generation: Generation,
-        mv: MvServe,
-    ) -> CacheResult<()> {
-        self.pool_serve_coalesced(fingerprint, msg, bound, serve_shape, generation, mv, vec![])
+    /// Send a pool serve of `read` for one client.
+    pub(super) fn pool_serve(&self, read: ServeRead, msg: QueryRequest) -> CacheResult<()> {
+        self.pool_serve_coalesced(read, msg, vec![])
     }
 
     /// Build a plan to serve this Ready hit from an in-process memo, or `None`
@@ -237,101 +342,31 @@ impl CacheDispatch {
         }
     }
 
-    /// Build and send a ServeRequest with coalesced clients attached.
-    #[allow(clippy::too_many_arguments)]
+    /// Send a pool serve of `read` for `msg`, with coalesced clients
+    /// attached.
     pub(super) fn pool_serve_coalesced(
         &self,
-        fingerprint: Fingerprint,
+        read: ServeRead,
         msg: QueryRequest,
-        bound: SharedResolvedQuery,
-        serve_shape: SharedQueryShape,
-        generation: Generation,
-        mv: MvServe,
         coalesced: Vec<CoalescedClient>,
     ) -> CacheResult<()> {
-        // Origin refuses a Bind whose per-column codes are not one per result
-        // column. So would the cache database, at the cost of its connection.
-        if let Some(format_count) = msg.result_formats.column_count()
-            && bound
-                .output_count(bound.tree().root())
-                .is_some_and(|column_count| column_count != format_count)
-        {
-            debug!("result format count is not the column count; forwarding {fingerprint}");
+        if format_count_mismatch(&msg, &read.entry.bound) {
+            debug!(
+                "result format count is not the column count; forwarding {}",
+                read.entry.fingerprint
+            );
             msg.forward()?;
-            for c in coalesced {
-                let _ = reply_forward(c.reply_tx, c.client_socket, c.data, c.timing);
-            }
+            coalesced_forward(coalesced);
             return Ok(());
         }
 
-        // `lookup_complete_at` is stamped earlier in `query_dispatch` (and
-        // copied through coalesce drains), so it's already set on
-        // `msg.timing` at this point.
-        let portal_keep = msg.portal_keep();
-        let limit = if portal_keep {
-            msg.limit
-        } else {
-            msg.serve_limit()
-        };
-        let (emit_rfq, has_parse, has_bind, describe, forward_bytes, portal_run) =
-            match msg.pipeline {
-                Some(pipeline) => (
-                    pipeline.emit_rfq,
-                    pipeline.has_parse,
-                    pipeline.has_bind,
-                    pipeline.describe,
-                    Some(pipeline.buffered_bytes),
-                    pipeline.portal_run,
-                ),
-                None => (
-                    false,
-                    false,
-                    false,
-                    DescribeReply::None,
-                    None,
-                    PortalRun::Whole,
-                ),
-            };
-
-        if let Err(SendError(job)) = self.serve_tx.send(ServeJob::Query(ServeRequest {
-            fingerprint,
-            query_type: msg.query_type,
-            data: msg.data,
-            bound,
-            serve_shape,
-            generation,
-            mv,
-            output_settings: msg.output_settings,
-            result_formats: msg.result_formats,
-            client_socket: msg.client_socket,
-            reply_tx: msg.reply_tx,
-            timing: msg.timing,
-            limit,
-            portal_run,
-            portal_keep,
-            kept_rows: msg.kept_rows.filter(|_| portal_keep),
-            emit_rfq,
-            transaction_status: msg.transaction_status,
-            has_parse,
-            has_bind,
-            describe,
-            forward_bytes,
-            coalesced,
-        })) {
+        let request = ServeRequest::new(read, msg, coalesced);
+        if let Err(SendError(job)) = self.serve_tx.send(ServeJob::Query(request)) {
             // Worker channel closed (cache subsystem torn down or restarting):
             // degrade gracefully by forwarding the query — and any coalesced
             // waiters — to origin rather than surfacing a hard cache error.
             debug!("serve channel closed; forwarding query to origin");
-            let ServeJob::Query(req) = job else {
-                return Ok(());
-            };
-            let buf = req
-                .forward_bytes
-                .map_or(req.data, |slices| slices_concat(&slices));
-            let _ = reply_forward(req.reply_tx, req.client_socket, buf, req.timing);
-            for c in req.coalesced {
-                let _ = reply_forward(c.reply_tx, c.client_socket, c.data, c.timing);
-            }
+            serve_job_forward(job);
         }
         Ok(())
     }

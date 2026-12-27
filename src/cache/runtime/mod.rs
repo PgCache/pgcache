@@ -13,6 +13,7 @@ mod pool_controller;
 mod population_pool;
 mod reg_gate;
 mod reset;
+mod serve_job;
 pub(crate) mod serve_pool;
 mod setup;
 mod supervise;
