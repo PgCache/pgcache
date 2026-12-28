@@ -523,22 +523,18 @@ mod tests {
     /// references) lines, each reference its sorted (column, range) pairs.
     #[cfg(feature = "proxy")]
     fn read_ranges_of(sql: &str) -> ReadLines {
-        let int_column = |name: &str, position: i16| ColumnMetadata {
-            name: name.into(),
-            position: ColumnPosition::from_raw(position),
-            type_oid: TypeOid::from_raw(23),
-            data_type: Type::INT4,
-            type_name: "int4".into(),
-            cache_type_name: "int4".into(),
-            type_modifier: TypeModifier::NONE,
-            is_primary_key: position == 1,
-            collation: ColumnCollation::BYTES,
-        };
         let mut tables = BiHashMap::new();
         for (oid, name) in [(1001, "t"), (1002, "u")] {
             tables.insert_overwrite(
-                TableMetadata::for_test(name, oid, [int_column("id", 1), int_column("x", 2)])
-                    .into(),
+                TableMetadata::for_test(
+                    name,
+                    oid,
+                    [
+                        ColumnMetadata::int4_for_test("id", 1),
+                        ColumnMetadata::int4_for_test("x", 2),
+                    ],
+                )
+                .into(),
             );
         }
         let bound = ResolvedQuery::parse_resolve(sql, &tables, &["public"]).expect("resolve");
@@ -666,21 +662,16 @@ mod tests {
     #[cfg(feature = "proxy")]
     #[test]
     fn test_read_relations_keyed_by_relation() {
-        let int_column = |name: &str, position: i16| ColumnMetadata {
-            name: name.into(),
-            position: ColumnPosition::from_raw(position),
-            type_oid: TypeOid::from_raw(23),
-            data_type: Type::INT4,
-            type_name: "int4".into(),
-            cache_type_name: "int4".into(),
-            type_modifier: TypeModifier::NONE,
-            is_primary_key: position == 1,
-            collation: ColumnCollation::BYTES,
-        };
         let mut tables = BiHashMap::new();
         for (oid, schema) in [(2001, "s1"), (2002, "s2")] {
-            let mut table =
-                TableMetadata::for_test("orders", oid, [int_column("id", 1), int_column("x", 2)]);
+            let mut table = TableMetadata::for_test(
+                "orders",
+                oid,
+                [
+                    ColumnMetadata::int4_for_test("id", 1),
+                    ColumnMetadata::int4_for_test("x", 2),
+                ],
+            );
             table.schema = schema.into();
             tables.insert_overwrite(table.into());
         }

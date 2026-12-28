@@ -517,6 +517,23 @@ pub struct ColumnMetadata {
 }
 
 impl ColumnMetadata {
+    /// An `int4` column fixture; the column at position 1 is the primary
+    /// key.
+    #[cfg(test)]
+    pub(crate) fn int4_for_test(name: &str, position: i16) -> Self {
+        Self {
+            name: name.into(),
+            position: ColumnPosition::from_raw(position),
+            type_oid: TypeOid::from_raw(23),
+            data_type: Type::INT4,
+            type_name: "int4".into(),
+            cache_type_name: "int4".into(),
+            type_modifier: TypeModifier::NONE,
+            is_primary_key: position == 1,
+            collation: ColumnCollation::BYTES,
+        }
+    }
+
     /// 0-based index for a column's position in a user column array.
     pub fn index(&self) -> usize {
         self.position.index()

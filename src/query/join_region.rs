@@ -154,28 +154,11 @@ fn slot_constraints_ranges<'a>(
 mod tests {
     use iddqd::BiHashMap;
 
-    use crate::catalog::Catalog;
-    use postgres_types::Type;
-
     use super::*;
-    use crate::catalog::{
-        ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TypeModifier,
-    };
-    use crate::oid::TypeOid;
+    use crate::catalog::{Catalog, ColumnMetadata, TableMetadata};
     use crate::query::constraints::{ColumnConstraintKind, table_ranges_subsumed};
 
     fn catalog() -> Catalog {
-        let int_column = |name: &str, position: i16| ColumnMetadata {
-            name: name.into(),
-            position: ColumnPosition::from_raw(position),
-            type_oid: TypeOid::from_raw(23),
-            data_type: Type::INT4,
-            type_name: "int4".into(),
-            cache_type_name: "int4".into(),
-            type_modifier: TypeModifier::NONE,
-            is_primary_key: position == 1,
-            collation: ColumnCollation::BYTES,
-        };
         let mut tables = BiHashMap::new();
         for (oid, (schema, name)) in
             (1001..).zip([("public", "a"), ("public", "b"), ("other", "a")])
@@ -183,7 +166,11 @@ mod tests {
             let mut table = TableMetadata::for_test(
                 name,
                 oid,
-                [int_column("id", 1), int_column("x", 2), int_column("y", 3)],
+                [
+                    ColumnMetadata::int4_for_test("id", 1),
+                    ColumnMetadata::int4_for_test("x", 2),
+                    ColumnMetadata::int4_for_test("y", 3),
+                ],
             );
             table.schema = schema.into();
             tables.insert_overwrite(table.into());

@@ -123,22 +123,7 @@ fn from_supported(
 ) -> Result<(), CacheabilityError> {
     let mut from = select.from();
     match (from.next(), from.next()) {
-        (Some(Source::Join(join)), None) => join_supported(join, functions),
-        (Some(Source::Table(_)), None) => Ok(()),
-        (Some(Source::Subquery(subquery)), None) => {
-            // LATERAL subqueries reference the outer scope.
-            if subquery.lateral() {
-                return Err(CacheabilityError::UnsupportedSubquery { kind: "LATERAL" });
-            }
-            if subquery.alias().is_none() {
-                return Err(CacheabilityError::UnsupportedSubquery {
-                    kind: "derived table without alias",
-                });
-            }
-            // LIMIT in a derived table is valid SQL, so only the body is checked.
-            nested_query_cacheable(subquery.query(), functions)
-        }
-        (Some(Source::CteRef(cte_ref)), None) => nested_query_cacheable(cte_ref.query(), functions),
+        (Some(source), None) => source_supported(source, functions),
         (None, _) => Err(CacheabilityError::UnsupportedFrom {
             construct: "no FROM clause",
         }),
@@ -156,6 +141,7 @@ fn source_supported(
         Source::Join(nested) => join_supported(nested, functions),
         Source::Table(_) => Ok(()),
         Source::Subquery(subquery) => {
+            // LATERAL subqueries reference the outer scope.
             if subquery.lateral() {
                 return Err(CacheabilityError::UnsupportedSubquery { kind: "LATERAL" });
             }
@@ -164,6 +150,7 @@ fn source_supported(
                     kind: "derived table without alias",
                 });
             }
+            // LIMIT in a derived table is valid SQL, so only the body is checked.
             nested_query_cacheable(subquery.query(), functions)
         }
         Source::CteRef(cte_ref) => nested_query_cacheable(cte_ref.query(), functions),
