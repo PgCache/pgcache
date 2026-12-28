@@ -52,6 +52,14 @@ struct GateSignals {
     pressure: CpuPressure,
 }
 
+impl GateSignals {
+    /// Drained *and* demand-limited: room to admit more, and something
+    /// wants it. If not shedding, the rate already exceeds demand — hold.
+    fn probe_room(&self) -> bool {
+        self.shedding && self.qmin <= DRAIN_FLOOR && self.loading <= LOADING_FLOOR
+    }
+}
+
 /// The AIMD pacer: the admit rate and the previous window's backlogs, for the
 /// stand-and-grow trend. Pure, so the policy is unit-testable.
 #[derive(Debug)]
@@ -83,16 +91,9 @@ impl GateAimd {
     /// block the probe: a box saturated by useful work reads the same on PSI
     /// as one being thrashed, and only growth tells the admit rate apart.
     fn step(&mut self, s: GateSignals) -> f64 {
-        let writer_congested = s.qmin > DRAIN_FLOOR && s.qmin >= self.prev_qmin;
-        let pop_congested = s.loading > LOADING_FLOOR && s.loading >= self.prev_loading;
-        let box_congested = s.pressure.avg60 >= PRESSURE_LEVEL
-            && s.pressure.avg10 >= PRESSURE_LEVEL
-            && s.pressure.waiting - self.prev_waiting >= WAITING_GROWTH;
-        if writer_congested || pop_congested || box_congested {
+        if self.congested(&s) {
             self.rate *= R_BACKOFF;
-        } else if s.shedding && s.qmin <= DRAIN_FLOOR && s.loading <= LOADING_FLOOR {
-            // Drained *and* demand-limited: room to admit more, and something
-            // wants it. If not shedding, the rate already exceeds demand — hold.
+        } else if s.probe_room() {
             self.rate += R_STEP;
         }
         self.prev_qmin = s.qmin;
@@ -100,6 +101,25 @@ impl GateAimd {
         self.prev_waiting = s.pressure.waiting;
         self.rate = self.rate.max(R_MIN);
         self.rate
+    }
+
+    /// Whether any stage's backlog is standing and growing.
+    fn congested(&self, s: &GateSignals) -> bool {
+        self.writer_congested(s) || self.population_congested(s) || self.box_congested(s)
+    }
+
+    fn writer_congested(&self, s: &GateSignals) -> bool {
+        s.qmin > DRAIN_FLOOR && s.qmin >= self.prev_qmin
+    }
+
+    fn population_congested(&self, s: &GateSignals) -> bool {
+        s.loading > LOADING_FLOOR && s.loading >= self.prev_loading
+    }
+
+    fn box_congested(&self, s: &GateSignals) -> bool {
+        s.pressure.avg60 >= PRESSURE_LEVEL
+            && s.pressure.avg10 >= PRESSURE_LEVEL
+            && s.pressure.waiting - self.prev_waiting >= WAITING_GROWTH
     }
 }
 
@@ -213,17 +233,10 @@ pub(super) async fn reg_gate_controller(
 mod tests {
     use super::*;
 
-    fn signals(
-        qmin: usize,
-        loading: usize,
-        shedding: bool,
-        avg10: f64,
-        avg60: f64,
-        waiting: f64,
-    ) -> GateSignals {
+    fn drained(shedding: bool, avg10: f64, avg60: f64, waiting: f64) -> GateSignals {
         GateSignals {
-            qmin,
-            loading,
+            qmin: 0,
+            loading: 0,
             shedding,
             pressure: CpuPressure {
                 avg10,
@@ -233,8 +246,11 @@ mod tests {
         }
     }
 
-    fn drained(shedding: bool, avg10: f64, avg60: f64, waiting: f64) -> GateSignals {
-        signals(0, 0, shedding, avg10, avg60, waiting)
+    fn writer_backlogged() -> GateSignals {
+        GateSignals {
+            qmin: DRAIN_FLOOR + 1,
+            ..drained(true, 0.0, 0.0, 0.0)
+        }
     }
 
     #[test]
@@ -251,10 +267,10 @@ mod tests {
     #[test]
     fn test_standing_writer_backlog_backs_off_to_the_floor() {
         let mut aimd = GateAimd::new(100.0);
-        let mut rate = aimd.step(signals(DRAIN_FLOOR + 1, 0, true, 0.0, 0.0, 0.0));
+        let mut rate = aimd.step(writer_backlogged());
         assert_eq!(rate, 100.0 * R_BACKOFF);
         for _ in 0..40 {
-            rate = aimd.step(signals(DRAIN_FLOOR + 1, 0, true, 0.0, 0.0, 0.0));
+            rate = aimd.step(writer_backlogged());
         }
         assert_eq!(rate, R_MIN);
     }

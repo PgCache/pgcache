@@ -9,6 +9,8 @@
 //! serving need nothing more. What cannot be inlined is refused, and the
 //! read forwards.
 
+mod rewrite;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +19,7 @@ use ecow::EcoString;
 use tokio_postgres::Row;
 use tracing::{debug, info, warn};
 
+use self::rewrite::rls_rewrite;
 use super::core::WriterCore;
 use crate::cache::query::CacheableQuery;
 use crate::cache::refusals::RlsRefusal;
@@ -25,10 +28,8 @@ use crate::cache::{CacheError, CacheResult, MapIntoReport, Report, ReportExt};
 use crate::catalog::{Catalog, is_sql_form};
 use crate::oid::Oid;
 use crate::pg::identifier_quote_into;
-use crate::query::ast::rope::{
-    Body, NodeKind, NodeRef, QueryTree, Select, Source, TreeBuilder, View, Where,
-};
-use crate::query::ast::{BinaryOp, JoinType, NodeId, query_tree_parse};
+use crate::query::ast::rope::{NodeKind, NodeRef, QueryTree, TreeBuilder, View};
+use crate::query::ast::{NodeId, query_tree_parse};
 use crate::query::keying_settings::{KeyingSettings, RlsKeying, RlsRelationFold};
 use crate::query::resolve::{ColumnTarget, ResolvedQuery, TableSlot};
 use crate::query::transform::{
@@ -174,6 +175,50 @@ impl ReferencePredicate {
     }
 }
 
+/// A read over secured relations, for the role it runs as.
+#[derive(Clone, Copy)]
+struct RlsRead<'a> {
+    bound: &'a ResolvedQuery,
+    keying: &'a KeyingSettings,
+    rls: &'a RlsKeying,
+    role: &'a str,
+}
+
+impl<'a> RlsRead<'a> {
+    /// The read's context, or why it has none to inline under.
+    fn of(bound: &'a ResolvedQuery, keying: &'a KeyingSettings) -> Result<Self, CacheError> {
+        // The proxy keyed the read without a context: its published
+        // relation set predates this relation. The names are out now.
+        let rls = keying.rls.as_ref().ok_or(CacheError::RlsNoContext)?;
+        let role = rls
+            .current_user
+            .as_deref()
+            .ok_or(CacheError::RlsRoleUnknown)?;
+        Ok(Self {
+            bound,
+            keying,
+            rls,
+            role,
+        })
+    }
+}
+
+/// One reference of a secured relation in a read.
+struct SecuredReference<'a> {
+    read: RlsRead<'a>,
+    /// The reference's `Table` node.
+    reference: NodeId,
+    relation_oid: Oid,
+}
+
+/// The table a policy is on.
+#[derive(Clone, Copy)]
+struct PolicyTable<'a> {
+    relation_oid: Oid,
+    schema: &'a str,
+    name: &'a str,
+}
+
 impl WriterCore {
     /// Load every secured relation's policies at writer start and publish
     /// their names, so a connection's first read over one is keyed on the
@@ -314,25 +359,20 @@ impl WriterCore {
         self.state_view.refusals.policies_changed();
     }
 
-    /// Remember that `role`'s reads of the secured table at `reference` are
+    /// Remember that the role's reads of the secured table at `site` are
     /// refused, under the name the read wrote it by.
-    fn rls_refusal_record(
-        &self,
-        bound: &ResolvedQuery,
-        reference: NodeId,
-        keying: &KeyingSettings,
-        role: &str,
-        refusal: RlsRefusal,
-    ) {
-        let NodeKind::Table { schema, name, .. } = &bound.tree().node(reference).kind else {
+    fn rls_refusal_record(&self, site: &SecuredReference<'_>, refusal: RlsRefusal) {
+        let read = site.read;
+        let NodeKind::Table { schema, name, .. } = &read.bound.tree().node(site.reference).kind
+        else {
             debug_assert!(false, "a secured reference is a table node");
             return;
         };
         self.state_view.refusals.role_record(
-            &keying.search_path,
+            &read.keying.search_path,
             (!schema.is_empty()).then_some(schema.as_str()),
             name,
-            role,
+            read.role,
             refusal,
         );
     }
@@ -384,12 +424,14 @@ impl WriterCore {
             .await
             .map_into_report::<CacheError>()
             .attach_loc("reading a relation's policies")?;
+        let table = PolicyTable {
+            relation_oid,
+            schema: &schema,
+            name: &name,
+        };
         let mut policies = Vec::with_capacity(rows.len());
         for row in &rows {
-            policies.push(
-                self.rls_policy_build(row, relation_oid, &schema, &name)
-                    .await?,
-            );
+            policies.push(self.rls_policy_build(row, table).await?);
         }
         debug!(
             relation_oid = %relation_oid,
@@ -410,20 +452,18 @@ impl WriterCore {
     async fn rls_policy_build(
         &mut self,
         row: &Row,
-        relation_oid: Oid,
-        schema: &str,
-        name: &str,
+        table: PolicyTable<'_>,
     ) -> CacheResult<RlsPolicy> {
         let policy_name: &str = row.try_get(0).map_into_report::<CacheError>()?;
         let permissive: bool = row.try_get(1).map_into_report::<CacheError>()?;
         let qual: &str = row.try_get(2).map_into_report::<CacheError>()?;
         let qual_text = EcoString::from(qual);
         let qual = self
-            .rls_qual_parse(qual, policy_name, relation_oid, schema, name)
+            .rls_qual_parse(qual, policy_name, table)
             .await
             .map_err(|reason| {
                 debug!(
-                    relation_oid = %relation_oid,
+                    relation_oid = %table.relation_oid,
                     policy = policy_name,
                     "policy cannot be inlined: {reason}"
                 );
@@ -446,18 +486,10 @@ impl WriterCore {
         &mut self,
         qual: &str,
         policy_name: &str,
-        relation_oid: Oid,
-        schema: &str,
-        name: &str,
+        table: PolicyTable<'_>,
     ) -> Result<ParsedQual, EcoString> {
-        let mut sql = String::with_capacity(qual.len() + 48);
-        sql.push_str("SELECT 1 FROM ");
-        identifier_quote_into(schema, &mut sql);
-        sql.push('.');
-        identifier_quote_into(name, &mut sql);
-        sql.push_str(" WHERE ");
-        sql.push_str(qual);
-        let tree = query_tree_parse(&sql).map_err(|e| EcoString::from(e.to_string()))?;
+        let tree = query_tree_parse(&policy_qual_sql(table, qual))
+            .map_err(|e| EcoString::from(e.to_string()))?;
         let qualified = self.rls_names_qualify(&tree).await?;
         // A call of a sql function takes its body (PGC-579), qualified first
         // so the body is the function the policy means; a body's own bare
@@ -469,17 +501,27 @@ impl WriterCore {
                 Ok(None) => (qualified, Vec::new()),
                 Err(e) => return Err(EcoString::from(e.to_string())),
             };
-        // A second reference to the policy table is a different row set than
-        // the one the predicate filters; not modelled here.
-        let self_references = qualified
-            .table_names()
-            .filter(|(table_schema, table_name)| {
-                *table_schema == Some(schema) && *table_name == name
-            })
-            .count();
-        if self_references > 1 {
-            return Err("the policy reads its own table in a subquery".into());
-        }
+        policy_self_reference_check(&qualified, table)?;
+        let catalog = self
+            .rls_qual_catalog(&qualified, table.relation_oid)
+            .await?;
+        let bound = ResolvedQuery::resolve(qualified, &catalog, &[])
+            .map_err(|e| EcoString::from(error_chain_format(e.current_context())))?;
+        policy_settings_check(&bound)?;
+        Ok(parsed_qual_of(
+            &bound,
+            table.relation_oid,
+            policy_name,
+            inlined_calls,
+        ))
+    }
+
+    /// The tables a policy on `relation_oid` reads, from origin's catalog.
+    async fn rls_qual_catalog(
+        &self,
+        qualified: &QueryTree,
+        relation_oid: Oid,
+    ) -> Result<Catalog, EcoString> {
         let mut catalog = Catalog::new();
         for (table_schema, table_name) in qualified.table_names() {
             let Some(table_schema) = table_schema else {
@@ -503,21 +545,7 @@ impl WriterCore {
             }
             catalog.insert_overwrite(metadata.into());
         }
-        let bound = ResolvedQuery::resolve(qualified, &catalog, &[])
-            .map_err(|e| EcoString::from(error_chain_format(e.current_context())))?;
-        // A built-in setting is not tracked per connection the way a custom
-        // (dotted) one is, so its value at origin could differ from any the
-        // read is keyed under.
-        if let Some(name) = query_tree_setting_names(bound.tree()).find(|name| !name.contains('.'))
-        {
-            return Err(format!("the policy reads the built-in setting {name}").into());
-        }
-        Ok(parsed_qual_of(
-            &bound,
-            relation_oid,
-            policy_name,
-            inlined_calls,
-        ))
+        Ok(catalog)
     }
 
     /// `tree` with every bare table and function name given the schema it
@@ -526,6 +554,25 @@ impl WriterCore {
     /// qualified, the inlined call names that oid for every session's
     /// resolution, the population and the cache database alike.
     async fn rls_names_qualify(&mut self, tree: &QueryTree) -> Result<QueryTree, EcoString> {
+        let schemas = self.rls_table_schemas(tree).await?;
+        let functions = self.rls_function_schemas(tree)?;
+        if schemas.is_empty() && functions.is_empty() {
+            return Ok(tree.clone());
+        }
+        let mut builder = TreeBuilder::new();
+        tree_emit_mapped(&mut builder, tree.root().node_ref(), &|node| {
+            table_kind_qualified(node.kind(), &schemas)
+                .or_else(|| function_kind_qualified(node.kind(), &functions))
+        });
+        Ok(builder.finish().0)
+    }
+
+    /// The schema each bare table name resolves to on the writer
+    /// connection's search_path.
+    async fn rls_table_schemas(
+        &mut self,
+        tree: &QueryTree,
+    ) -> Result<HashMap<EcoString, EcoString>, EcoString> {
         let mut schemas: HashMap<EcoString, EcoString> = HashMap::new();
         for (schema, name) in tree.table_names() {
             if schema.is_some() || schemas.contains_key(name) {
@@ -538,54 +585,7 @@ impl WriterCore {
                 .map_err(|e| EcoString::from(error_chain_format(e.current_context())))?;
             schemas.insert(EcoString::from(name), resolved);
         }
-        let functions = self.rls_function_schemas(tree)?;
-        if schemas.is_empty() && functions.is_empty() {
-            return Ok(tree.clone());
-        }
-        let mut builder = TreeBuilder::new();
-        tree_emit_mapped(&mut builder, tree.root().node_ref(), &|node| {
-            if let NodeKind::Table {
-                schema,
-                name,
-                alias,
-                alias_column_count,
-            } = node.kind()
-                && schema.is_empty()
-            {
-                return schemas.get(name).map(|resolved| NodeKind::Table {
-                    schema: resolved.clone(),
-                    name: name.clone(),
-                    alias: alias.clone(),
-                    alias_column_count: *alias_column_count,
-                });
-            }
-            if let NodeKind::Function {
-                schema: None,
-                name,
-                arg_count,
-                agg_star,
-                agg_distinct,
-                order_count,
-                has_filter,
-                has_over,
-            } = node.kind()
-            {
-                return functions.get(&(name.clone(), *arg_count)).map(|resolved| {
-                    NodeKind::Function {
-                        schema: Some(resolved.clone()),
-                        name: name.clone(),
-                        arg_count: *arg_count,
-                        agg_star: *agg_star,
-                        agg_distinct: *agg_distinct,
-                        order_count: *order_count,
-                        has_filter: *has_filter,
-                        has_over: *has_over,
-                    }
-                });
-            }
-            None
-        });
-        Ok(builder.finish().0)
+        Ok(schemas)
     }
 
     /// The schema to qualify each bare function call with, by name and
@@ -689,112 +689,30 @@ impl WriterCore {
             return Ok(None);
         }
         if !self.rls.population_bypasses {
-            let role = keying
-                .rls
-                .as_ref()
-                .and_then(|rls| rls.current_user.as_ref());
-            if let Some(role) = role {
-                for (reference, _) in &secured {
-                    let refusal = RlsRefusal::RoleCannotBypass;
-                    self.rls_refusal_record(bound, *reference, keying, role, refusal);
-                }
-            }
-            return Err(rls_refusal(CacheError::RlsRoleCannotBypass));
+            return Err(self.rls_bypass_refuse(bound, keying, &secured));
         }
-        for (_, relation_oid) in &secured {
-            if !self.rls.tables.contains_key(relation_oid) {
-                self.rls_table_load(*relation_oid).await?;
-                self.rls_relations_publish();
-            }
-        }
-        let Some(rls) = &keying.rls else {
-            // The proxy keyed the read without a context: its published
-            // relation set predates this relation. The names are out now.
-            return Err(rls_refusal(CacheError::RlsNoContext));
-        };
-        let Some(role) = &rls.current_user else {
-            return Err(rls_refusal(CacheError::RlsRoleUnknown));
-        };
+        self.rls_tables_ensure(&secured).await?;
+        let read = RlsRead::of(bound, keying).map_err(rls_refusal)?;
 
         let mut predicates: HashMap<NodeId, ReferencePredicate> = HashMap::new();
         let mut applicability: HashMap<Oid, Applicability> = HashMap::new();
         let mut calls: Vec<InlinedCall> = Vec::new();
         for (reference, relation_oid) in &secured {
             if !applicability.contains_key(relation_oid) {
-                let applies = self.rls_applicability(role, *relation_oid).await?;
+                let applies = self.rls_applicability(read.role, *relation_oid).await?;
                 applicability.insert(*relation_oid, applies);
             }
             let Some(Applicability::Policies(applicable)) = applicability.get(relation_oid) else {
                 continue;
             };
-            if rls.row_security == Some(false) {
-                return Err(rls_refusal(CacheError::RlsRowSecurityOff));
-            }
-            // A policy created or altered since the load, its signal still in
-            // flight, would inline the old form: reload now, and the read is
-            // keyed afresh under the new publication.
-            let loaded = self
-                .rls
-                .tables
-                .get(relation_oid)
-                .is_some_and(|table| policies_loaded(table, applicable));
-            if !loaded {
-                self.rls_table_reload(*relation_oid).await?;
-                return Err(rls_refusal(CacheError::RlsNoContext));
-            }
-            let Some(table) = self.rls.tables.get(relation_oid) else {
-                return Err(rls_refusal(CacheError::RlsUnsupported {
-                    reason: "a secured relation's policies are not loaded",
-                }));
+            let site = SecuredReference {
+                read,
+                reference: *reference,
+                relation_oid: *relation_oid,
             };
-            // The fold the proxy took from another publication of these
-            // policies pairs with nothing here: the read forwards once and
-            // is keyed afresh.
-            let Some(folds) = rls_relation_fold(rls, *relation_oid, table.version) else {
-                return Err(rls_refusal(CacheError::RlsNoContext));
-            };
-            let mut policies = Vec::new();
-            for policy in &table.policies {
-                if !applicable.iter().any(|applies| applies.name == policy.name) {
-                    continue;
-                }
-                let parsed = match &policy.qual {
-                    Ok(parsed) => parsed,
-                    Err(reason) => {
-                        let refusal = RlsRefusal::Uninlinable;
-                        self.rls_refusal_record(bound, *reference, keying, role, refusal);
-                        return Err(rls_refusal(CacheError::RlsUninlinable {
-                            policy: policy.name.clone(),
-                            reason: reason.clone(),
-                        }));
-                    }
-                };
-                let Some(fold) = folds.policies.iter().find(|fold| fold.name == policy.name) else {
-                    return Err(rls_refusal(CacheError::RlsNoContext));
-                };
-                let inlined = policy_inline(parsed, &fold.values, policy.permissive)
-                    .map_err(|e| rls_refusal(fold_error(e)))?;
-                calls.extend(parsed.inlined_calls.iter().cloned());
-                // The verdict is on the policy's functions and structure, the
-                // same whatever values the session folded in.
-                if let Err(e) =
-                    CacheableQuery::cacheable(&inlined.tree, &**self.function_catalog.load())
-                {
-                    let refusal = RlsRefusal::Uninlinable;
-                    self.rls_refusal_record(bound, *reference, keying, role, refusal);
-                    return Err(rls_refusal(CacheError::RlsUninlinable {
-                        policy: policy.name.clone(),
-                        reason: EcoString::from(e.to_string()),
-                    }));
-                }
-                policies.push(inlined);
-            }
-            let qualifier = reference_qualifier(bound.tree(), *reference);
-            let Some(predicate) = ReferencePredicate::new(qualifier, policies) else {
-                let refusal = RlsRefusal::DefaultDeny;
-                self.rls_refusal_record(bound, *reference, keying, role, refusal);
-                return Err(rls_refusal(CacheError::RlsDefaultDeny));
-            };
+            let predicate = self
+                .reference_predicate_build(&site, applicable, &mut calls)
+                .await?;
             predicates.insert(*reference, predicate);
         }
         if predicates.is_empty() {
@@ -803,6 +721,228 @@ impl WriterCore {
         let tree = rls_rewrite(bound, &predicates)?;
         Ok(Some(RlsInlined { tree, calls }))
     }
+
+    /// pgcache's role does not bypass the policies, so nothing secured is
+    /// inlined: remember it for the read's role, when the read names one.
+    fn rls_bypass_refuse(
+        &self,
+        bound: &ResolvedQuery,
+        keying: &KeyingSettings,
+        secured: &[(NodeId, Oid)],
+    ) -> Report<CacheError> {
+        if let Ok(read) = RlsRead::of(bound, keying) {
+            for (reference, relation_oid) in secured {
+                let site = SecuredReference {
+                    read,
+                    reference: *reference,
+                    relation_oid: *relation_oid,
+                };
+                self.rls_refusal_record(&site, RlsRefusal::RoleCannotBypass);
+            }
+        }
+        rls_refusal(CacheError::RlsRoleCannotBypass)
+    }
+
+    /// Load the policies of every secured relation the read names and the
+    /// writer has not loaded yet.
+    async fn rls_tables_ensure(&mut self, secured: &[(NodeId, Oid)]) -> CacheResult<()> {
+        for (_, relation_oid) in secured {
+            if !self.rls.tables.contains_key(relation_oid) {
+                self.rls_table_load(*relation_oid).await?;
+                self.rls_relations_publish();
+            }
+        }
+        Ok(())
+    }
+
+    /// The predicate one secured reference takes: the policies origin
+    /// applies to the read's role, each with the read's folded values in
+    /// place.
+    async fn reference_predicate_build(
+        &mut self,
+        site: &SecuredReference<'_>,
+        applicable: &[ApplicablePolicy],
+        calls: &mut Vec<InlinedCall>,
+    ) -> CacheResult<ReferencePredicate> {
+        let read = site.read;
+        let relation_oid = site.relation_oid;
+        if read.rls.row_security == Some(false) {
+            return Err(rls_refusal(CacheError::RlsRowSecurityOff));
+        }
+        // A policy created or altered since the load, its signal still in
+        // flight, would inline the old form: reload now, and the read is
+        // keyed afresh under the new publication.
+        let loaded = self
+            .rls
+            .tables
+            .get(&relation_oid)
+            .is_some_and(|table| policies_loaded(table, applicable));
+        if !loaded {
+            self.rls_table_reload(relation_oid).await?;
+            return Err(rls_refusal(CacheError::RlsNoContext));
+        }
+        let Some(table) = self.rls.tables.get(&relation_oid) else {
+            return Err(rls_refusal(CacheError::RlsUnsupported {
+                reason: "a secured relation's policies are not loaded",
+            }));
+        };
+        // The fold the proxy took from another publication of these
+        // policies pairs with nothing here: the read forwards once and
+        // is keyed afresh.
+        let Some(folds) = rls_relation_fold(read.rls, relation_oid, table.version) else {
+            return Err(rls_refusal(CacheError::RlsNoContext));
+        };
+        let mut policies = Vec::new();
+        for policy in &table.policies {
+            if !applicable.iter().any(|applies| applies.name == policy.name) {
+                continue;
+            }
+            let (inlined, inlined_calls) = self.policy_inlined(site, policy, folds)?;
+            calls.extend(inlined_calls.iter().cloned());
+            policies.push(inlined);
+        }
+        let qualifier = reference_qualifier(read.bound.tree(), site.reference);
+        let Some(predicate) = ReferencePredicate::new(qualifier, policies) else {
+            self.rls_refusal_record(site, RlsRefusal::DefaultDeny);
+            return Err(rls_refusal(CacheError::RlsDefaultDeny));
+        };
+        Ok(predicate)
+    }
+
+    /// One applicable policy with the read's folded values in place, and
+    /// the calls its sql function bodies replaced.
+    fn policy_inlined<'p>(
+        &self,
+        site: &SecuredReference<'_>,
+        policy: &'p RlsPolicy,
+        folds: &RlsRelationFold,
+    ) -> CacheResult<(InlinedPolicy, &'p [InlinedCall])> {
+        let parsed = match &policy.qual {
+            Ok(parsed) => parsed,
+            Err(reason) => return Err(self.policy_uninlinable(site, policy, reason.clone())),
+        };
+        let Some(fold) = folds.policies.iter().find(|fold| fold.name == policy.name) else {
+            return Err(rls_refusal(CacheError::RlsNoContext));
+        };
+        let inlined = policy_inline(parsed, &fold.values, policy.permissive)
+            .map_err(|e| rls_refusal(fold_error(e)))?;
+        // The verdict is on the policy's functions and structure, the
+        // same whatever values the session folded in.
+        if let Err(e) = CacheableQuery::cacheable(&inlined.tree, &**self.function_catalog.load()) {
+            return Err(self.policy_uninlinable(site, policy, EcoString::from(e.to_string())));
+        }
+        Ok((inlined, &parsed.inlined_calls))
+    }
+
+    fn policy_uninlinable(
+        &self,
+        site: &SecuredReference<'_>,
+        policy: &RlsPolicy,
+        reason: EcoString,
+    ) -> Report<CacheError> {
+        self.rls_refusal_record(site, RlsRefusal::Uninlinable);
+        rls_refusal(CacheError::RlsUninlinable {
+            policy: policy.name.clone(),
+            reason,
+        })
+    }
+}
+
+/// `qual` as the WHERE of a SELECT over the policy's table.
+fn policy_qual_sql(table: PolicyTable<'_>, qual: &str) -> String {
+    let mut sql = String::with_capacity(qual.len() + 48);
+    sql.push_str("SELECT 1 FROM ");
+    identifier_quote_into(table.schema, &mut sql);
+    sql.push('.');
+    identifier_quote_into(table.name, &mut sql);
+    sql.push_str(" WHERE ");
+    sql.push_str(qual);
+    sql
+}
+
+/// A second reference to the policy table is a different row set than the
+/// one the predicate filters; not modelled here.
+fn policy_self_reference_check(
+    qualified: &QueryTree,
+    table: PolicyTable<'_>,
+) -> Result<(), EcoString> {
+    let self_references = qualified
+        .table_names()
+        .filter(|(table_schema, table_name)| {
+            *table_schema == Some(table.schema) && *table_name == table.name
+        })
+        .count();
+    if self_references > 1 {
+        return Err("the policy reads its own table in a subquery".into());
+    }
+    Ok(())
+}
+
+/// A built-in setting is not tracked per connection the way a custom
+/// (dotted) one is, so its value at origin could differ from any the read
+/// is keyed under.
+fn policy_settings_check(bound: &ResolvedQuery) -> Result<(), EcoString> {
+    match query_tree_setting_names(bound.tree()).find(|name| !name.contains('.')) {
+        Some(name) => Err(format!("the policy reads the built-in setting {name}").into()),
+        None => Ok(()),
+    }
+}
+
+/// A bare table node under the schema its name resolves to.
+fn table_kind_qualified(
+    kind: &NodeKind,
+    schemas: &HashMap<EcoString, EcoString>,
+) -> Option<NodeKind> {
+    let NodeKind::Table {
+        schema,
+        name,
+        alias,
+        alias_column_count,
+    } = kind
+    else {
+        return None;
+    };
+    if !schema.is_empty() {
+        return None;
+    }
+    schemas.get(name).map(|resolved| NodeKind::Table {
+        schema: resolved.clone(),
+        name: name.clone(),
+        alias: alias.clone(),
+        alias_column_count: *alias_column_count,
+    })
+}
+
+/// A bare function call under the schema its candidates share.
+fn function_kind_qualified(
+    kind: &NodeKind,
+    functions: &HashMap<(EcoString, u32), EcoString>,
+) -> Option<NodeKind> {
+    let NodeKind::Function {
+        schema: None,
+        name,
+        arg_count,
+        agg_star,
+        agg_distinct,
+        order_count,
+        has_filter,
+        has_over,
+    } = kind
+    else {
+        return None;
+    };
+    functions
+        .get(&(name.clone(), *arg_count))
+        .map(|resolved| NodeKind::Function {
+            schema: Some(resolved.clone()),
+            name: name.clone(),
+            arg_count: *arg_count,
+            agg_star: *agg_star,
+            agg_distinct: *agg_distinct,
+            order_count: *order_count,
+            has_filter: *has_filter,
+            has_over: *has_over,
+        })
 }
 
 /// A bound policy qual (`SELECT 1 FROM <table> WHERE <qual>`) with the
@@ -871,22 +1011,6 @@ fn rls_relation_fold(rls: &RlsKeying, relation_oid: Oid, version: u64) -> Option
         .find(|fold| fold.relation_oid == relation_oid && fold.version == version)
 }
 
-/// `bound` with each reference's predicate ANDed onto the WHERE of the
-/// SELECT it belongs to.
-fn rls_rewrite(
-    bound: &ResolvedQuery,
-    predicates: &HashMap<NodeId, ReferencePredicate>,
-) -> CacheResult<QueryTree> {
-    let plan = select_plan(bound.tree(), predicates)?;
-    let mut inliner = Inliner {
-        builder: TreeBuilder::over(bound.tree()),
-        plan: &plan,
-        predicates,
-    };
-    inliner.emit(bound.tree().root().node_ref());
-    Ok(inliner.builder.finish().0)
-}
-
 /// Every base table reference of a secured relation: the `Table` node and
 /// its relation.
 fn secured_references(bound: &ResolvedQuery) -> Vec<(NodeId, Oid)> {
@@ -920,59 +1044,6 @@ fn reference_qualifier(tree: &QueryTree, reference: NodeId) -> EcoString {
         name.clone()
     } else {
         alias.clone()
-    }
-}
-
-/// Which SELECT each secured reference belongs to, and so takes its
-/// predicate in its WHERE. A reference on the nullable side of an outer
-/// join cannot take it there (origin filters the relation before the join
-/// preserves the other side's rows), so such a read is refused.
-fn select_plan(
-    tree: &QueryTree,
-    predicates: &HashMap<NodeId, ReferencePredicate>,
-) -> CacheResult<HashMap<NodeId, Vec<NodeId>>> {
-    let mut plan: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-    for node in tree.root().node_ref().subtree() {
-        if !matches!(node.kind(), NodeKind::Select { .. }) {
-            continue;
-        }
-        let select = Select::from_ref(node);
-        let mut references = Vec::new();
-        for source in select.from() {
-            source_references(source, false, &mut references);
-        }
-        for (reference, nullable) in references {
-            if !predicates.contains_key(&reference) {
-                continue;
-            }
-            if nullable {
-                return Err(rls_refusal(CacheError::RlsUnsupported {
-                    reason: "a secured relation on the nullable side of an outer join",
-                }));
-            }
-            plan.entry(select.id()).or_default().push(reference);
-        }
-    }
-    Ok(plan)
-}
-
-/// The base table references under `source` with whether each sits on a
-/// side an outer join can null.
-fn source_references(source: Source<'_>, nullable: bool, out: &mut Vec<(NodeId, bool)>) {
-    match source {
-        Source::Table(table) => out.push((table.id(), nullable)),
-        Source::Join(join) => {
-            let (left_nullable, right_nullable) = match join.join_type() {
-                JoinType::Inner => (false, false),
-                JoinType::Left => (false, true),
-                JoinType::Right => (true, false),
-                JoinType::Full => (true, true),
-            };
-            source_references(join.left(), nullable || left_nullable, out);
-            source_references(join.right(), nullable || right_nullable, out);
-        }
-        // A derived table's own SELECT is planned on its own.
-        Source::Subquery(_) | Source::CteRef(_) => {}
     }
 }
 
@@ -1034,254 +1105,6 @@ fn tree_emit_mapped(
         tree_emit_mapped(builder, child, map);
     }
     builder.close(open);
-}
-
-/// The rewrite: the base tree with each planned SELECT re-emitted, its
-/// WHERE extended by the predicates of the secured references it holds.
-struct Inliner<'t, 'p> {
-    builder: TreeBuilder<'t>,
-    plan: &'p HashMap<NodeId, Vec<NodeId>>,
-    predicates: &'p HashMap<NodeId, ReferencePredicate>,
-}
-
-impl<'t> Inliner<'t, '_> {
-    fn emit(&mut self, node: NodeRef<'t>) {
-        if let Some(references) = self.plan.get(&node.id()) {
-            self.select_emit(Select::from_ref(node), references);
-        } else if !self.plan_within(node) {
-            self.builder.keep(node.id());
-        } else {
-            let open = self.builder.open(node.kind().clone());
-            for child in node.children() {
-                self.emit(child);
-            }
-            self.builder.close(open);
-        }
-    }
-
-    /// Whether a planned SELECT lies under `node`.
-    fn plan_within(&self, node: NodeRef<'t>) -> bool {
-        let start = node.id().index();
-        let end = node.end() as usize;
-        self.plan
-            .keys()
-            .any(|select| select.index() > start && select.index() < end)
-    }
-
-    fn select_emit(&mut self, select: Select<'t>, references: &[NodeId]) {
-        let mut kind = select.node_ref().kind().clone();
-        if let NodeKind::Select { has_where, .. } = &mut kind {
-            *has_where = true;
-        }
-        let open = self.builder.open(kind);
-        for item in select.items().into_iter().flatten() {
-            self.emit(item.node_ref());
-        }
-        for source in select.from() {
-            self.emit(source.node_ref());
-        }
-        let existing = select.where_clause();
-        let count = usize::from(existing.is_some()) + references.len();
-        self.where_chain_emit(existing, references, count);
-        for column in select.group_by() {
-            self.emit(column.node_ref());
-        }
-        if let Some(having) = select.having() {
-            self.emit(having.node_ref());
-        }
-        self.builder.close(open);
-    }
-
-    /// The first `count` conjuncts (the existing WHERE, then one predicate
-    /// per reference) as a left-associated AND chain.
-    fn where_chain_emit(
-        &mut self,
-        existing: Option<Where<'t>>,
-        references: &[NodeId],
-        count: usize,
-    ) {
-        if count > 1 {
-            let open = self.builder.open(NodeKind::Binary { op: BinaryOp::And });
-            self.where_chain_emit(existing, references, count - 1);
-            self.conjunct_emit(existing, references, count - 1);
-            self.builder.close(open);
-        } else {
-            self.conjunct_emit(existing, references, 0);
-        }
-    }
-
-    /// Conjunct `index`: 0 is the existing WHERE when there is one, the
-    /// rest the references' predicates in order.
-    fn conjunct_emit(&mut self, existing: Option<Where<'t>>, references: &[NodeId], index: usize) {
-        let reference = match existing {
-            Some(existing) if index == 0 => {
-                self.emit(existing.node_ref());
-                return;
-            }
-            Some(_) => index - 1,
-            None => index,
-        };
-        let Some(predicate) = references
-            .get(reference)
-            .and_then(|reference| self.predicates.get(reference))
-        else {
-            debug_assert!(false, "every planned reference has a predicate");
-            self.builder
-                .leaf(NodeKind::Literal(crate::query::ast::LiteralValue::Boolean(
-                    true,
-                )));
-            return;
-        };
-        self.predicate_emit(predicate);
-    }
-
-    /// `(p1 OR p2 …) AND r1 AND r2 …`: the permissive policies ORed, the
-    /// restrictive ones ANDed on, as origin combines them.
-    fn predicate_emit(&mut self, predicate: &ReferencePredicate) {
-        let permissive: Vec<&InlinedPolicy> = predicate.permissive.iter().collect();
-        let restrictive: Vec<&InlinedPolicy> = predicate.restrictive.iter().collect();
-        let mut opens = Vec::with_capacity(restrictive.len());
-        for _ in &restrictive {
-            opens.push(self.builder.open(NodeKind::Binary { op: BinaryOp::And }));
-        }
-        self.policies_chain_emit(&permissive, BinaryOp::Or, &predicate.qualifier);
-        for (policy, open) in restrictive.iter().zip(opens.into_iter().rev()) {
-            self.policy_emit(policy, &predicate.qualifier);
-            self.builder.close(open);
-        }
-    }
-
-    fn policies_chain_emit(
-        &mut self,
-        policies: &[&InlinedPolicy],
-        op: BinaryOp,
-        qualifier: &EcoString,
-    ) {
-        let Some((last, init)) = policies.split_last() else {
-            return;
-        };
-        if init.is_empty() {
-            self.policy_emit(last, qualifier);
-            return;
-        }
-        let open = self.builder.open(NodeKind::Binary { op });
-        self.policies_chain_emit(init, op, qualifier);
-        self.policy_emit(last, qualifier);
-        self.builder.close(open);
-    }
-
-    /// A policy's WHERE, its own column references qualified by the
-    /// reference's name. A source inside the policy (a subquery's table or
-    /// alias) spelled like that name would capture them, so such a source
-    /// is renamed, with the references to it, before the policy is emitted.
-    fn policy_emit(&mut self, policy: &InlinedPolicy, qualifier: &EcoString) {
-        let Body::Select(select) = policy.tree.root().body() else {
-            debug_assert!(false, "a policy qual is parsed as a SELECT");
-            return;
-        };
-        let Some(where_clause) = select.where_clause() else {
-            debug_assert!(false, "a policy qual is parsed with a WHERE");
-            return;
-        };
-        let shadowed = where_clause
-            .node_ref()
-            .subtree()
-            .any(|node| source_qualifier(node.kind()).is_some_and(|name| name == qualifier));
-        let renamed = EcoString::from(SHADOW_RENAME);
-        tree_emit_mapped(&mut self.builder, where_clause.node_ref(), &|node| {
-            let kind = node.kind();
-            if let NodeKind::Column { column, .. } = kind
-                && policy.own_columns.contains(&node.id())
-            {
-                return Some(NodeKind::Column {
-                    table: Some(qualifier.clone()),
-                    column: column.clone(),
-                });
-            }
-            if !shadowed {
-                return None;
-            }
-            if let NodeKind::Column {
-                table: Some(table),
-                column,
-            } = kind
-                && table == qualifier
-            {
-                return Some(NodeKind::Column {
-                    table: Some(renamed.clone()),
-                    column: column.clone(),
-                });
-            }
-            if source_qualifier(kind) != Some(qualifier) {
-                return None;
-            }
-            source_renamed(kind, &renamed)
-        });
-    }
-}
-
-/// The alias a source inside a policy is renamed to when it would shadow
-/// the outer reference's qualifier. Not an identifier a client would write.
-const SHADOW_RENAME: &str = "__pgcache_rls";
-
-/// The name a FROM source's columns are qualified by, when the node is one.
-fn source_qualifier(kind: &NodeKind) -> Option<&EcoString> {
-    if let NodeKind::Table { name, alias, .. } = kind {
-        return Some(if alias.is_empty() { name } else { alias });
-    }
-    if let NodeKind::Subquery { alias, .. } | NodeKind::CteRef { alias, .. } = kind {
-        return alias.as_ref();
-    }
-    None
-}
-
-/// A FROM source under the alias `renamed`; `None` for any other node.
-fn source_renamed(kind: &NodeKind, renamed: &EcoString) -> Option<NodeKind> {
-    if let NodeKind::Table {
-        schema,
-        name,
-        alias_column_count,
-        ..
-    } = kind
-    {
-        return Some(NodeKind::Table {
-            schema: schema.clone(),
-            name: name.clone(),
-            alias: renamed.clone(),
-            alias_column_count: *alias_column_count,
-        });
-    }
-    if let NodeKind::Subquery {
-        lateral,
-        alias_column_count,
-        kind: subquery_kind,
-        ..
-    } = kind
-    {
-        return Some(NodeKind::Subquery {
-            lateral: *lateral,
-            alias: Some(renamed.clone()),
-            alias_column_count: *alias_column_count,
-            kind: *subquery_kind,
-        });
-    }
-    if let NodeKind::CteRef {
-        cte_name,
-        column_alias_count,
-        materialization,
-        alias_column_count,
-        ..
-    } = kind
-    {
-        return Some(NodeKind::CteRef {
-            cte_name: cte_name.clone(),
-            column_alias_count: *column_alias_count,
-            materialization: *materialization,
-            alias: Some(renamed.clone()),
-            alias_column_count: *alias_column_count,
-        });
-    }
-    None
 }
 
 #[cfg(test)]

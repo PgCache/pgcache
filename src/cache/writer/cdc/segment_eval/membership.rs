@@ -10,7 +10,7 @@ use tracing::{error, warn};
 
 use super::{PreparedEvalKey, RelationBatch, SegmentEvents, SegmentMembership, chunk_arrays_build};
 use crate::cache::update_query::{
-    MembershipEval, UpdateQueries, UpdateQuery, UpdateQueryKey, UpdateQueryKeySet,
+    EvalIndexKey, MembershipEval, UpdateQueries, UpdateQuery, UpdateQueryKey, UpdateQueryKeySet,
 };
 use crate::cache::writer::cdc::row_match::update_query_matches_locally;
 use crate::cache::writer::cdc::{PG_EVAL_CHUNK, PG_EVAL_ROW_CHUNK, WriterCdc};
@@ -128,6 +128,120 @@ fn batched_queries_file<'a>(
     }
 }
 
+/// The frame state the batch split reads, per fingerprint.
+struct CandidateGates<D, M> {
+    /// Whether a match must dirty the fingerprint's MV.
+    mv_dirtiable: D,
+    /// Whether the fingerprint is still maintained in place this frame.
+    maintained: M,
+}
+
+/// The batch split in progress, with the scratch state of the row being
+/// probed.
+struct BatchCollector<'a, D, M> {
+    update_queries: &'a UpdateQueries,
+    gates: CandidateGates<D, M>,
+    found: BatchCandidates<'a>,
+    sides: FingerprintMap<BatchSide>,
+    /// The row's LocalEval candidates.
+    local: Vec<UpdateQueryKey>,
+    /// The row's rest candidates no earlier row filed.
+    rest_unfiled: Vec<Fingerprint>,
+    has_rest: bool,
+}
+
+impl<'a, D, M> BatchCollector<'a, D, M>
+where
+    D: Fn(Fingerprint) -> bool,
+    M: Fn(Fingerprint) -> bool,
+{
+    fn new(update_queries: &'a UpdateQueries, gates: CandidateGates<D, M>) -> Self {
+        Self {
+            update_queries,
+            gates,
+            found: BatchCandidates::default(),
+            sides: FingerprintMap::default(),
+            local: Vec::new(),
+            rest_unfiled: Vec::new(),
+            has_rest: false,
+        }
+    }
+
+    fn row_begin(&mut self) {
+        self.local.clear();
+        self.rest_unfiled.clear();
+        self.has_rest = false;
+    }
+
+    fn candidate_visit(&mut self, candidate: EvalIndexKey) {
+        match candidate.membership {
+            MembershipEval::Local => self.local.push(candidate.update_query),
+            MembershipEval::Batched => self.batched_visit(candidate.update_query.fingerprint),
+            MembershipEval::PerRow => {}
+        }
+    }
+
+    fn batched_visit(&mut self, fingerprint: Fingerprint) {
+        match self.batched_side(fingerprint) {
+            BatchSide::Fresh => {}
+            BatchSide::Rest => {
+                self.has_rest = true;
+                self.rest_unfiled.push(fingerprint);
+            }
+            BatchSide::RestFiled => self.has_rest = true,
+        }
+    }
+
+    fn batched_side(&mut self, fingerprint: Fingerprint) -> BatchSide {
+        *self.sides.entry(fingerprint).or_insert_with(|| {
+            if !(self.gates.mv_dirtiable)(fingerprint) {
+                return BatchSide::Rest;
+            }
+            batched_queries_file(
+                &mut self.found.fresh,
+                &mut self.found.fresh_keys,
+                self.update_queries.queries_of(fingerprint),
+            );
+            BatchSide::Fresh
+        })
+    }
+
+    /// The per-row path's `if !matched` short-circuit: a locally-matched
+    /// row is upserted whatever the rest queries say.
+    fn matched_locally(&self, row: &[Option<ByteString>]) -> bool {
+        self.local
+            .iter()
+            .filter(|key| (self.gates.maintained)(key.fingerprint))
+            .filter_map(|key| {
+                self.update_queries
+                    .queries_of(key.fingerprint)
+                    .get(key.ordinal)
+            })
+            .any(|update_query| update_query_matches_locally(update_query, row))
+    }
+
+    fn row_finish(&mut self, row: &[Option<ByteString>]) {
+        let wanted = self.has_rest && !self.matched_locally(row);
+        if wanted {
+            self.rest_file();
+        }
+        self.found.rest_wanted.push(wanted);
+    }
+
+    fn rest_file(&mut self) {
+        for fingerprint in &self.rest_unfiled {
+            if let Some(side @ BatchSide::Rest) = self.sides.get_mut(fingerprint) {
+                *side = BatchSide::RestFiled;
+                batched_queries_file(
+                    &mut self.found.rest,
+                    &mut self.found.rest_keys,
+                    self.update_queries.queries_of(*fingerprint),
+                );
+            }
+        }
+    }
+}
+
 /// Probe the eval index for each row and collect the batch-evaluated update
 /// queries its candidates bring in. The decide pass asks the matrix only
 /// about a row's candidates, and the index never drops a true match
@@ -136,78 +250,79 @@ fn batched_queries_file<'a>(
 /// membership is decided, so a row a LocalEval candidate matches reads no
 /// rest query: under load a segment's rows share most candidates, and most
 /// rows are matched locally.
-fn batch_candidates_collect<'a>(
+fn batch_candidates_collect<'a, D, M>(
     update_queries: &'a UpdateQueries,
     table_metadata: &TableMetadata,
     rows: &[EventRow<'_>],
-    mv_dirtiable: impl Fn(Fingerprint) -> bool,
-    maintained: impl Fn(Fingerprint) -> bool,
-) -> BatchCandidates<'a> {
-    let mut found = BatchCandidates::default();
-    let mut sides: FingerprintMap<BatchSide> = FingerprintMap::default();
-    let mut local: Vec<UpdateQueryKey> = Vec::new();
-    let mut rest_unfiled: Vec<Fingerprint> = Vec::new();
+    gates: CandidateGates<D, M>,
+) -> BatchCandidates<'a>
+where
+    D: Fn(Fingerprint) -> bool,
+    M: Fn(Fingerprint) -> bool,
+{
+    let mut collector = BatchCollector::new(update_queries, gates);
     for (_, row) in rows {
-        local.clear();
-        rest_unfiled.clear();
-        let mut has_rest = false;
+        collector.row_begin();
         update_queries.eval_candidates_visit(
             |column| row_value_forms(table_metadata, ProbeRow::Complete(row), column),
-            |candidate| {
-                let fingerprint = candidate.update_query.fingerprint;
-                match candidate.membership {
-                    MembershipEval::Local => local.push(candidate.update_query),
-                    MembershipEval::Batched => {
-                        let side = *sides.entry(fingerprint).or_insert_with(|| {
-                            if mv_dirtiable(fingerprint) {
-                                batched_queries_file(
-                                    &mut found.fresh,
-                                    &mut found.fresh_keys,
-                                    update_queries.queries_of(fingerprint),
-                                );
-                                BatchSide::Fresh
-                            } else {
-                                BatchSide::Rest
-                            }
-                        });
-                        match side {
-                            BatchSide::Fresh => {}
-                            BatchSide::Rest => {
-                                has_rest = true;
-                                rest_unfiled.push(fingerprint);
-                            }
-                            BatchSide::RestFiled => has_rest = true,
-                        }
-                    }
-                    MembershipEval::PerRow => {}
-                }
-            },
+            |candidate| collector.candidate_visit(candidate),
         );
-        // The per-row path's `if !matched` short-circuit: a locally-matched
-        // row is upserted whatever the rest queries say.
-        let matched_locally = || {
-            local
-                .iter()
-                .filter(|key| maintained(key.fingerprint))
-                .filter_map(|key| update_queries.queries_of(key.fingerprint).get(key.ordinal))
-                .any(|update_query| update_query_matches_locally(update_query, row))
-        };
-        let wanted = has_rest && !matched_locally();
-        if wanted {
-            for fingerprint in &rest_unfiled {
-                if let Some(side @ BatchSide::Rest) = sides.get_mut(fingerprint) {
-                    *side = BatchSide::RestFiled;
-                    batched_queries_file(
-                        &mut found.rest,
-                        &mut found.rest_keys,
-                        update_queries.queries_of(*fingerprint),
-                    );
-                }
-            }
-        }
-        found.rest_wanted.push(wanted);
+        collector.row_finish(row);
     }
-    found
+    collector.found
+}
+
+/// One relation's membership-eval rows.
+struct RelationRows<'a> {
+    relation_oid: Oid,
+    rows: Vec<EventRow<'a>>,
+}
+
+/// The queries one membership statement batch evaluates, over their table.
+#[derive(Clone, Copy)]
+struct ChunkEval<'a> {
+    table_metadata: &'a TableMetadata,
+    queries: &'a [&'a UpdateQuery],
+}
+
+/// Record the rows a prepared membership statement returned for a query.
+fn prepared_hits_insert(
+    hits: &mut HashSet<(usize, UpdateQueryKey)>,
+    row_chunk: &[EventRow<'_>],
+    update_query: UpdateQueryKey,
+    result_rows: &[tokio_postgres::Row],
+) {
+    for row in result_rows {
+        let Ok(local_idx) = row.try_get::<_, i32>(0) else {
+            continue;
+        };
+        #[allow(clippy::cast_sign_loss)] // ordinals are 0..chunk len
+        if let Some(&(event_idx, _)) = row_chunk.get(local_idx as usize) {
+            hits.insert((event_idx, update_query));
+        }
+    }
+}
+
+/// Record the `(query ordinal, row ordinal)` rows an inlined statement
+/// returned.
+fn inline_hits_insert(
+    hits: &mut HashSet<(usize, UpdateQueryKey)>,
+    row_chunk: &[EventRow<'_>],
+    query_chunk: &[&UpdateQuery],
+    msgs: Vec<SimpleQueryMessage>,
+) {
+    for msg in msgs {
+        let SimpleQueryMessage::Row(row) = msg else {
+            continue;
+        };
+        let ordinal = row.get(0).and_then(|v| v.parse::<usize>().ok());
+        let local_idx = row.get(1).and_then(|v| v.parse::<usize>().ok());
+        let update_query = ordinal.and_then(|ordinal| query_chunk.get(ordinal));
+        let event = local_idx.and_then(|local_idx| row_chunk.get(local_idx));
+        if let (Some(update_query), Some(&(event_idx, _))) = (update_query, event) {
+            hits.insert((event_idx, update_query.key()));
+        }
+    }
 }
 
 impl WriterCdc {
@@ -228,7 +343,8 @@ impl WriterCdc {
     ) -> CacheResult<SegmentMembership> {
         let mut membership = SegmentMembership::default();
         for (relation_oid, rows) in segment_rows_bucket(segment) {
-            self.relation_membership_eval(core, relation_oid, rows, &mut membership)
+            let relation = RelationRows { relation_oid, rows };
+            self.relation_membership_eval(core, relation, &mut membership)
                 .await?;
         }
         Ok(membership)
@@ -237,10 +353,10 @@ impl WriterCdc {
     async fn relation_membership_eval(
         &mut self,
         core: &WriterCore,
-        relation_oid: Oid,
-        rows: Vec<EventRow<'_>>,
+        relation: RelationRows<'_>,
         membership: &mut SegmentMembership,
     ) -> CacheResult<()> {
+        let RelationRows { relation_oid, rows } = relation;
         let (Some(update_queries), Some(table_metadata)) = (
             core.cache.update_queries.get(&relation_oid),
             core.cache.tables.get1(&relation_oid),
@@ -261,19 +377,21 @@ impl WriterCdc {
 
         // Mirror the per-row fresh/rest split: dirtyable-MV queries (Fresh or
         // Building) are always fully evaluated (every match must dirty-mark)…
-        let found = batch_candidates_collect(
-            update_queries,
-            table_metadata,
-            &batch_rows,
-            |fingerprint| core.mv_dirty_eval_required(fingerprint),
-            |fingerprint| !core.frame_invalidations.contains(&fingerprint),
-        );
+        let gates = CandidateGates {
+            mv_dirtiable: |fingerprint| core.mv_dirty_eval_required(fingerprint),
+            maintained: |fingerprint| !core.frame_invalidations.contains(&fingerprint),
+        };
+        let found = batch_candidates_collect(update_queries, table_metadata, &batch_rows, gates);
         if found.is_empty() {
             return Ok(());
         }
 
         let batch = membership.relation_batch(relation_oid);
-        self.membership_chunks_eval(table_metadata, &found.fresh, &batch_rows, &mut batch.hits)
+        let fresh = ChunkEval {
+            table_metadata,
+            queries: &found.fresh,
+        };
+        self.membership_chunks_eval(fresh, &batch_rows, &mut batch.hits)
             .await?;
 
         // …while rest queries only decide the shared-table upsert, so they are
@@ -290,10 +408,14 @@ impl WriterCdc {
             })
             .map(|(row, _)| *row)
             .collect();
-        self.membership_chunks_eval(table_metadata, &found.rest, &rest_rows, &mut batch.hits)
+        let rest = ChunkEval {
+            table_metadata,
+            queries: &found.rest,
+        };
+        self.membership_chunks_eval(rest, &rest_rows, &mut batch.hits)
             .await?;
 
-        batch.coverage_record(found.fresh_keys, found.rest_keys, &batch_rows, &rest_rows);
+        batch.coverage_record(found, &batch_rows, &rest_rows);
         Ok(())
     }
 
@@ -303,28 +425,23 @@ impl WriterCdc {
     /// No-op when either side is empty.
     async fn membership_chunks_eval(
         &mut self,
-        table_metadata: &TableMetadata,
-        queries: &[&UpdateQuery],
+        eval: ChunkEval<'_>,
         rows: &[EventRow<'_>],
         hits: &mut HashSet<(usize, UpdateQueryKey)>,
     ) -> CacheResult<()> {
-        if queries.is_empty() {
+        if eval.queries.is_empty() {
             return Ok(());
         }
         for row_chunk in rows.chunks(PG_EVAL_ROW_CHUNK) {
             // Prepared per-query statements, pipelined (PGC-241 stage 4);
             // self-heal on failure: drop the cached statements and run the
             // inlined-VALUES form for this chunk (re-prepare on next use).
-            if let Err(e) = self
-                .membership_chunk_prepared(table_metadata, queries, row_chunk, hits)
-                .await
-            {
+            if let Err(e) = self.membership_chunk_prepared(eval, row_chunk, hits).await {
                 warn!(
                     "prepared membership eval failed; falling back to inline: {}",
                     error_chain_format(e.current_context()),
                 );
-                self.membership_chunk_inline(table_metadata, queries, row_chunk, hits)
-                    .await?;
+                self.membership_chunk_inline(eval, row_chunk, hits).await?;
             }
         }
         Ok(())
@@ -369,11 +486,11 @@ impl WriterCdc {
     /// which tokio-postgres pipelines on `cache_eval_conn` in one flush.
     async fn membership_chunk_prepared(
         &mut self,
-        table_metadata: &TableMetadata,
-        queries: &[&UpdateQuery],
+        eval: ChunkEval<'_>,
         row_chunk: &[EventRow<'_>],
         hits: &mut HashSet<(usize, UpdateQueryKey)>,
     ) -> CacheResult<()> {
+        let table_metadata = eval.table_metadata;
         let (ordinals, column_arrays) =
             chunk_arrays_build(table_metadata, row_chunk, |&(_, row)| row);
         let mut params: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(1 + column_arrays.len());
@@ -382,8 +499,9 @@ impl WriterCdc {
             params.push(array);
         }
 
-        let mut statements: Vec<(UpdateQueryKey, Statement)> = Vec::with_capacity(queries.len());
-        for update_query in queries {
+        let mut statements: Vec<(UpdateQueryKey, Statement)> =
+            Vec::with_capacity(eval.queries.len());
+        for update_query in eval.queries {
             let statement = self
                 .membership_statement(table_metadata, update_query)
                 .await?;
@@ -403,8 +521,11 @@ impl WriterCdc {
         let mut executed = 0u64;
         let mut first_error = None;
         for ((update_query, _), execution) in statements.iter().zip(executions) {
-            let result_rows = match execution {
-                Ok(rows) => rows,
+            match execution {
+                Ok(result_rows) => {
+                    executed += 1;
+                    prepared_hits_insert(hits, row_chunk, *update_query, &result_rows);
+                }
                 Err(e) => {
                     // Self-heal: drop the (likely stale) statement; the caller
                     // falls back to inline for this chunk.
@@ -413,17 +534,6 @@ impl WriterCdc {
                         update_query: *update_query,
                     });
                     first_error.get_or_insert(CacheError::PgError(e));
-                    continue;
-                }
-            };
-            executed += 1;
-            for row in result_rows {
-                let Ok(local_idx) = row.try_get::<_, i32>(0) else {
-                    continue;
-                };
-                #[allow(clippy::cast_sign_loss)] // ordinals are 0..chunk len
-                if let Some(&(event_idx, _)) = row_chunk.get(local_idx as usize) {
-                    hits.insert((event_idx, *update_query));
                 }
             }
         }
@@ -442,32 +552,18 @@ impl WriterCdc {
     /// prepared path fails (statement invalidated by DDL, etc.).
     async fn membership_chunk_inline(
         &mut self,
-        table_metadata: &TableMetadata,
-        queries: &[&UpdateQuery],
+        eval: ChunkEval<'_>,
         row_chunk: &[EventRow<'_>],
         hits: &mut HashSet<(usize, UpdateQueryKey)>,
     ) -> CacheResult<()> {
         let chunk_rows: Vec<&[Option<ByteString>]> =
             row_chunk.iter().map(|(_, row)| *row).collect();
-        for query_chunk in queries.chunks(PG_EVAL_CHUNK) {
-            self.pg_eval_buf.clear();
-            for (ordinal, update_query) in query_chunk.iter().enumerate() {
-                if ordinal > 0 {
-                    self.pg_eval_buf.push_str(" UNION ALL ");
-                }
-                // Ordinal is bounded by PG_EVAL_CHUNK (32): never wraps.
-                #[allow(clippy::cast_possible_wrap)]
-                membership_batch_into(
-                    &mut self.pg_eval_buf,
-                    update_query.branch()?,
-                    table_metadata,
-                    update_query.table,
-                    &chunk_rows,
-                    ordinal as i64,
-                )
-                .map_err(|e| e.context_transform(CacheError::from))?;
-            }
-
+        for query_chunk in eval.queries.chunks(PG_EVAL_CHUNK) {
+            let arms = ChunkEval {
+                table_metadata: eval.table_metadata,
+                queries: query_chunk,
+            };
+            self.membership_inline_sql(arms, &chunk_rows)?;
             let msgs = match self.cache_eval_conn.simple_query(&self.pg_eval_buf).await {
                 Ok(m) => m,
                 Err(e) => {
@@ -476,22 +572,34 @@ impl WriterCdc {
                 }
             };
             crate::metrics::handles().cdc.pg_eval_hits.increment(1);
-            for msg in msgs {
-                let SimpleQueryMessage::Row(row) = msg else {
-                    continue;
-                };
-                let (Some(ordinal), Some(local_idx)) = (
-                    row.get(0).and_then(|v| v.parse::<usize>().ok()),
-                    row.get(1).and_then(|v| v.parse::<usize>().ok()),
-                ) else {
-                    continue;
-                };
-                if let (Some(update_query), Some(&(event_idx, _))) =
-                    (query_chunk.get(ordinal), row_chunk.get(local_idx))
-                {
-                    hits.insert((event_idx, update_query.key()));
-                }
+            inline_hits_insert(hits, row_chunk, query_chunk, msgs);
+        }
+        Ok(())
+    }
+
+    /// Write one `UNION ALL` arm per query into `pg_eval_buf`, each tagged
+    /// with its ordinal in the chunk.
+    fn membership_inline_sql(
+        &mut self,
+        arms: ChunkEval<'_>,
+        chunk_rows: &[&[Option<ByteString>]],
+    ) -> CacheResult<()> {
+        self.pg_eval_buf.clear();
+        for (ordinal, update_query) in arms.queries.iter().enumerate() {
+            if ordinal > 0 {
+                self.pg_eval_buf.push_str(" UNION ALL ");
             }
+            // Ordinal is bounded by PG_EVAL_CHUNK (32): never wraps.
+            #[allow(clippy::cast_possible_wrap)]
+            membership_batch_into(
+                &mut self.pg_eval_buf,
+                update_query.branch()?,
+                arms.table_metadata,
+                update_query.table,
+                chunk_rows,
+                ordinal as i64,
+            )
+            .map_err(|e| e.context_transform(CacheError::from))?;
         }
         Ok(())
     }
@@ -502,8 +610,7 @@ impl RelationBatch {
     /// the decide pass knows when to consult `hits`.
     fn coverage_record(
         &mut self,
-        fresh_keys: UpdateQueryKeySet,
-        rest_keys: UpdateQueryKeySet,
+        found: BatchCandidates<'_>,
         batch_rows: &[EventRow<'_>],
         rest_rows: &[EventRow<'_>],
     ) {
@@ -511,8 +618,8 @@ impl RelationBatch {
             .extend(batch_rows.iter().map(|(event_idx, _)| *event_idx));
         self.rest_covered
             .extend(rest_rows.iter().map(|(event_idx, _)| *event_idx));
-        self.fresh_keys = fresh_keys;
-        self.rest_keys = rest_keys;
+        self.fresh_keys = found.fresh_keys;
+        self.rest_keys = found.rest_keys;
     }
 }
 
@@ -618,11 +725,9 @@ mod tests {
         fingerprints
     }
 
-    /// The membership batch evaluates only the batch-evaluated update queries
-    /// among its rows' eval-index candidates, and asks the rest queries only
-    /// about rows no maintained LocalEval candidate already matches.
-    #[test]
-    fn test_batch_candidates_follow_the_rows_eval_index_candidates() {
+    /// Two locally evaluated point queries and two batch-evaluated joins
+    /// over `items`.
+    fn queries_registered() -> UpdateQueries {
         let mut queries = UpdateQueries::new(Oid::from_raw(ITEMS_OID));
         register(
             &mut queries,
@@ -649,13 +754,33 @@ mod tests {
             "SELECT i.id FROM items i JOIN owners o ON o.id = i.owner_id WHERE i.kind = 'c'",
         );
         assert!(queries.batches_pg_eval());
+        queries
+    }
 
-        let table = items();
+    fn collect<'a>(
+        queries: &'a UpdateQueries,
+        rows: &[EventRow<'_>],
+        mv_dirtiable: impl Fn(Fingerprint) -> bool,
+        maintained: impl Fn(Fingerprint) -> bool,
+    ) -> BatchCandidates<'a> {
+        let gates = CandidateGates {
+            mv_dirtiable,
+            maintained,
+        };
+        batch_candidates_collect(queries, &items(), rows, gates)
+    }
+
+    /// The membership batch evaluates only the batch-evaluated update queries
+    /// among its rows' eval-index candidates, and asks the rest queries only
+    /// about rows no maintained LocalEval candidate already matches.
+    #[test]
+    fn test_batch_candidates_follow_the_rows_eval_index_candidates() {
+        let mut queries = queries_registered();
         let matched_locally = row("1", "a");
         let matched_nowhere = row("2", "z");
         let rows: Vec<EventRow<'_>> = vec![(0, &matched_locally), (1, &matched_nowhere)];
 
-        let found = batch_candidates_collect(&queries, &table, &rows, |_| false, |_| true);
+        let found = collect(&queries, &rows, |_| false, |_| true);
         assert!(found.fresh.is_empty());
         assert_eq!(
             fingerprints(&found.rest),
@@ -671,15 +796,32 @@ mod tests {
 
         // Rows a point query matches bring no rest query in: the batch has
         // nothing to send for them.
-        let found = batch_candidates_collect(&queries, &table, &rows[..1], |_| false, |_| true);
+        let found = collect(&queries, &rows[..1], |_| false, |_| true);
         assert!(found.is_empty());
         assert_eq!(found.rest_wanted, [false]);
 
+        // A row of kind 'c' brings its join in.
+        let kind_c = row("3", "c");
+        let found = collect(&queries, &[(0, &kind_c)], |_| false, |_| true);
+        assert_eq!(fingerprints(&found.rest), [JOIN_ANY, JOIN_KIND_C]);
+
+        queries.fingerprint_remove(JOIN_ANY);
+        queries.fingerprint_remove(JOIN_KIND_C);
+        assert!(!queries.batches_pg_eval());
+    }
+
+    /// The frame's state moves candidates between the sides of the batch.
+    #[test]
+    fn test_batch_candidates_follow_the_frame_gates() {
+        let queries = queries_registered();
+        let matched_locally = row("1", "a");
+        let matched_nowhere = row("2", "z");
+        let rows: Vec<EventRow<'_>> = vec![(0, &matched_locally), (1, &matched_nowhere)];
+
         // A dirtyable MV moves its query to the fresh side, evaluated for
         // every row; nothing is left for the rest pass.
-        let found = batch_candidates_collect(
+        let found = collect(
             &queries,
-            &table,
             &rows,
             |fingerprint| fingerprint == JOIN_ANY,
             |_| true,
@@ -690,23 +832,12 @@ mod tests {
 
         // A point query invalidated earlier in the frame no longer keeps its
         // row in the shared table.
-        let found = batch_candidates_collect(
+        let found = collect(
             &queries,
-            &table,
             &rows,
             |_| false,
             |fingerprint| fingerprint != POINT_A,
         );
         assert_eq!(found.rest_wanted, [true, true]);
-
-        // A row of kind 'c' brings its join in.
-        let kind_c = row("3", "c");
-        let found =
-            batch_candidates_collect(&queries, &table, &[(0, &kind_c)], |_| false, |_| true);
-        assert_eq!(fingerprints(&found.rest), [JOIN_ANY, JOIN_KIND_C]);
-
-        queries.fingerprint_remove(JOIN_ANY);
-        queries.fingerprint_remove(JOIN_KIND_C);
-        assert!(!queries.batches_pg_eval());
     }
 }

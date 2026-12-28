@@ -4,7 +4,8 @@ use std::thread;
 
 use arc_swap::ArcSwap;
 use tokio::runtime::Handle;
-use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_postgres::Client;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument};
@@ -19,9 +20,9 @@ use super::reg_gate::reg_gate_controller;
 use super::reset::cache_database_reset;
 use super::serve_pool::{serve_loop, serve_pool_bounds, serve_pool_controller};
 use crate::cache::cdc::CdcProcessorHandles;
-use crate::cache::messages::WriterNotify;
-use crate::cache::portal_snapshot::{PortalSnapshots, portal_snapshot_reaper};
-use crate::cache::query_cache::CacheDispatch;
+use crate::cache::messages::{QueryCommand, WriterNotify};
+use crate::cache::portal_snapshot::{PortalSnapshots, SnapshotRelease, portal_snapshot_reaper};
+use crate::cache::query_cache::{CacheDispatch, ServeJob};
 use crate::cache::reference_settings::{self, ReferenceSettings};
 use crate::cache::types::{CacheStateView, StreamRelations};
 use crate::cache::writer::{WriterChannels, WriterShared, writer_run};
@@ -29,11 +30,74 @@ use crate::cache::{
     CacheDispatchPublisher, CacheError, CacheResult, MapIntoReport, PinnedQuery, ReportExt,
     StatusRequest,
 };
-use crate::catalog::SharedFunctionCatalog;
+use crate::catalog::{SharedFunctionCatalog, TextOrder};
 use crate::pg;
 use crate::pg::cdc::{PgCdcError, replication_provision};
 use crate::result::error_chain_format;
 use crate::settings::Settings;
+
+/// A dedicated thread of one cache generation.
+pub(super) type GenerationThread<'scope> = thread::ScopedJoinHandle<'scope, CacheResult<()>>;
+
+/// What one generation of the cache subsystem is built from.
+pub(super) struct CacheSetup<'settings, 'pinned> {
+    pub(super) settings: &'settings Settings,
+    pub(super) handle: Handle,
+    pub(super) pinned: &'pinned [PinnedQuery],
+    pub(super) function_catalog: SharedFunctionCatalog,
+    pub(super) cache_cancel: CancellationToken,
+    pub(super) status_rx: Receiver<StatusRequest>,
+    pub(super) dispatch_publisher: CacheDispatchPublisher,
+}
+
+/// What setup reads from origin over one session.
+struct OriginFacts {
+    client: Client,
+    locale: DatabaseLocale,
+    reference: ReferenceSettings,
+}
+
+/// What the CDC thread runs with.
+struct CdcWorker {
+    handles: CdcProcessorHandles,
+    cancel: CancellationToken,
+    connected: Arc<AtomicBool>,
+}
+
+/// What the writer thread is given from outside the generation's wiring.
+struct WriterInputs {
+    function_catalog: SharedFunctionCatalog,
+    status_rx: Receiver<StatusRequest>,
+    database_text_order: TextOrder,
+}
+
+/// What the dispatch is created over.
+struct DispatchParts {
+    query_tx: UnboundedSender<QueryCommand>,
+    serve_tx: UnboundedSender<ServeJob>,
+    state_view: Arc<CacheStateView>,
+    cdc_connected: Arc<AtomicBool>,
+    watermark_nudge: Arc<Notify>,
+}
+
+/// One generation's shared state and channel ends, by the piece that owns
+/// them.
+struct GenerationParts {
+    writer_channels: WriterChannels,
+    writer_shared: WriterShared,
+    cdc: CdcWorker,
+    dispatch: DispatchParts,
+    tasks: RuntimeTasks,
+    notify_rx: UnboundedReceiver<WriterNotify>,
+}
+
+/// What the generation's runtime tasks are spawned with.
+struct RuntimeTasks {
+    state_view: Arc<CacheStateView>,
+    cancel: CancellationToken,
+    serve_rx: UnboundedReceiver<ServeJob>,
+    release_rx: UnboundedReceiver<SnapshotRelease>,
+}
 
 /// Build one generation of the cache subsystem.
 ///
@@ -51,90 +115,79 @@ use crate::settings::Settings;
 /// partial-spawn failure the already-spawned threads are cancelled and joined
 /// before returning `Err`.
 #[instrument(skip_all)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn cache_setup<'scope, 'env: 'scope, 'settings: 'scope>(
     scope: &'scope thread::Scope<'scope, 'env>,
-    settings: &'settings Settings,
-    handle: Handle,
-    pinned: &[PinnedQuery],
-    function_catalog: SharedFunctionCatalog,
-    cache_cancel: CancellationToken,
-    status_rx: Receiver<StatusRequest>,
-    dispatch_publisher: CacheDispatchPublisher,
-) -> CacheResult<Vec<thread::ScopedJoinHandle<'scope, CacheResult<()>>>> {
-    // Provision replication per generation: idempotent for the slot (created only
-    // if missing) and recreating the publication empty. On a restart this rebuilds
-    // a slot the origin lost, so the CDC thread can resume rather than zombie; if
-    // the origin is unreachable, this fails and the supervisor backs off and
-    // retries instead of bringing up a generation with dead CDC.
-    handle
-        .block_on(replication_provision(settings))
-        .map_err(|r| {
-            // The context is collapsed below; the cause is only known here.
-            error!(
-                "provisioning replication on origin failed: {}",
-                error_chain_format(r.current_context()),
-            );
-            r.context_transform(|error| match error {
-                PgCdcError::SchemaSignal { defect } => CacheError::SchemaSignal { defect },
-                PgCdcError::IoError(_) | PgCdcError::PgError(_) => CacheError::CdcFailure,
-            })
-        })
-        .attach_loc("provisioning replication on origin")?;
+    setup: CacheSetup<'settings, '_>,
+) -> CacheResult<Vec<GenerationThread<'scope>>> {
+    let CacheSetup {
+        settings,
+        handle,
+        pinned,
+        function_catalog,
+        cache_cancel,
+        status_rx,
+        dispatch_publisher,
+    } = setup;
+    replication_provision_run(settings, &handle)?;
+    let origin = origin_facts_read(settings, &handle)?;
+    info!("origin database locale: {}", origin.locale.describe());
+    let database_text_order = origin.locale.text_order();
+    cache_database_reset(settings, &origin.locale).attach_loc("resetting cache database")?;
+    let reference = cache_database_check(settings, &handle, origin)?;
+    reference_install(reference);
 
-    // One origin session reads what setup needs from origin: the database
-    // locale the cache database is created under (PGC-587, text served from
-    // cache has to sort as origin sorts it) and the literal-semantics settings
-    // every pgcache session is pinned to (origin's defaults for the role
-    // pgcache connects as, PGC-287 class 2).
-    let origin_facts: CacheResult<(Client, DatabaseLocale, ReferenceSettings)> =
-        handle.block_on(async {
-            let client = pg::connect(&settings.origin, "reference settings")
-                .await
-                .map_into_report::<CacheError>()?;
-            let locale = DatabaseLocale::probe(&client)
-                .await
-                .attach_loc("reading origin's database locale")?;
-            let reference = ReferenceSettings::probe(&client)
-                .await
-                .attach_loc("reading the reference session settings from origin")?;
-            Ok((client, locale, reference))
-        });
-    let (origin_client, origin_locale, reference) =
-        origin_facts.attach_loc("reading origin's locale and reference settings")?;
-    info!("origin database locale: {}", origin_locale.describe());
-    let database_text_order = origin_locale.text_order();
+    let writer = WriterInputs {
+        function_catalog,
+        status_rx,
+        database_text_order,
+    };
+    let parts = generation_parts_build(settings, &handle, &cache_cancel, writer)?;
 
-    cache_database_reset(settings, &origin_locale).attach_loc("resetting cache database")?;
+    let writer_handle =
+        writer_thread_spawn(scope, settings, parts.writer_channels, parts.writer_shared)?;
+    let cdc_handle = match cdc_thread_spawn(scope, settings, parts.cdc) {
+        Ok(h) => h,
+        Err(e) => {
+            // Writer is already up; tear it down and reap before bailing.
+            cache_cancel.cancel();
+            let _ = writer_handle.join();
+            return Err(e);
+        }
+    };
 
-    let cache_check: CacheResult<()> = handle.block_on(async {
-        let cache_client = pg::connect(&settings.cache, "reference locales")
-            .await
-            .map_into_report::<CacheError>()?;
-        reference.locales_check(&cache_client).await?;
-        // Same collation name on both sides is not the same order: the
-        // host's libc or ICU build decides, so sort a sample and compare.
-        let cache_locale = DatabaseLocale::probe(&cache_client)
-            .await
-            .attach_loc("reading the cache database locale")?;
-        collation_probe(&origin_client, &cache_client, &origin_locale, &cache_locale)
-            .await
-            .attach_loc("comparing text ordering between origin and the cache database")
-    });
-    cache_check.attach_loc("checking the cache database against origin's locale")?;
-    drop(origin_client);
-    info!(
-        "reference session settings: TimeZone={} DateStyle=ISO,{} IntervalStyle={} \
-         lc_monetary={} lc_numeric={} lc_time={}",
-        reference.timezone,
-        reference.literals.date_order.as_str(),
-        reference.intervalstyle,
-        reference.locales[0],
-        reference.locales[1],
-        reference.locales[2]
-    );
-    reference_settings::install(reference);
+    // Remaining fallible setup; on error, tear down both threads and reap.
+    let dispatch = match handle.block_on(dispatch_start(settings, pinned, parts.dispatch)) {
+        Ok(dispatch) => dispatch,
+        Err(e) => {
+            cache_cancel.cancel();
+            let _ = writer_handle.join();
+            let _ = cdc_handle.join();
+            return Err(e);
+        }
+    };
 
+    // Publish the cache for connection tasks to dispatch against inline.
+    dispatch_publisher.publish(dispatch.clone());
+
+    runtime_tasks_spawn(settings, &handle, parts.tasks);
+    handle.spawn(coalesce_drain(
+        dispatch,
+        parts.notify_rx,
+        cache_cancel,
+        dispatch_publisher,
+    ));
+
+    Ok(vec![writer_handle, cdc_handle])
+}
+
+/// Create the generation's shared state and channels, and hand each end to
+/// the piece that owns it.
+fn generation_parts_build(
+    settings: &Settings,
+    handle: &Handle,
+    cache_cancel: &CancellationToken,
+    writer: WriterInputs,
+) -> CacheResult<GenerationParts> {
     let (release_tx, release_rx) = unbounded_channel();
     let state_view = Arc::new(CacheStateView::new(
         settings.dynamic.clone(),
@@ -153,35 +206,181 @@ pub(super) fn cache_setup<'scope, 'env: 'scope, 'settings: 'scope>(
 
     // Lets the writer prompt the CDC thread for an immediate keepalive when a
     // populated query is gated on the apply watermark (PGC-250 Slice B).
-    let watermark_nudge = Arc::new(tokio::sync::Notify::new());
+    let watermark_nudge = Arc::new(Notify::new());
 
-    // Writer thread (owns Cache, serializes all mutations). Gets a child of the
-    // subsystem cancel so a subsystem teardown propagates to it.
-    let settings_writer = settings.clone();
-    let state_view_writer = Arc::clone(&state_view);
-    let stream_relations_writer = Arc::clone(&stream_relations);
-    let cancel_writer = cache_cancel.child_token();
-    let watermark_nudge_writer = Arc::clone(&watermark_nudge);
-    let shared_runtime_writer = handle.clone();
-    let writer_handle = thread::Builder::new()
+    Ok(GenerationParts {
+        // Owns Cache, serializes all mutations. Gets a child of the subsystem
+        // cancel so a subsystem teardown propagates to it.
+        writer_channels: WriterChannels {
+            query_rx,
+            cdc_rx: cdc_cmd_rx,
+            status_rx: writer.status_rx,
+            cancel: cache_cancel.child_token(),
+        },
+        writer_shared: WriterShared {
+            state_view: Arc::clone(&state_view),
+            stream_relations: Arc::clone(&stream_relations),
+            notify_tx,
+            watermark_nudge: Arc::clone(&watermark_nudge),
+            runtime: handle.clone(),
+            function_catalog: writer.function_catalog,
+            database_text_order: writer.database_text_order,
+        },
+        // Sends CdcCommand to the writer and sets the cdc_connected flag.
+        // Holds the subsystem cancel (not a child) so a fatal CDC error tears
+        // down the whole cache subsystem.
+        cdc: CdcWorker {
+            handles: CdcProcessorHandles {
+                cdc_tx: cdc_cmd_tx,
+                stream_relations,
+                watermark_nudge: Arc::clone(&watermark_nudge),
+                received_lsn: Arc::clone(&state_view.received_lsn),
+                keepalives: Arc::clone(&state_view.keepalives),
+            },
+            cancel: cache_cancel.clone(),
+            connected: Arc::clone(&cdc_connected),
+        },
+        dispatch: DispatchParts {
+            query_tx,
+            serve_tx,
+            state_view: Arc::clone(&state_view),
+            cdc_connected,
+            watermark_nudge,
+        },
+        tasks: RuntimeTasks {
+            state_view,
+            cancel: cache_cancel.clone(),
+            serve_rx,
+            release_rx,
+        },
+        notify_rx,
+    })
+}
+
+async fn dispatch_start(
+    settings: &Settings,
+    pinned: &[PinnedQuery],
+    parts: DispatchParts,
+) -> CacheResult<CacheDispatch> {
+    let dispatch = CacheDispatch::new(
+        settings,
+        parts.query_tx,
+        parts.serve_tx,
+        parts.state_view,
+        parts.cdc_connected,
+        parts.watermark_nudge,
+    )
+    .await
+    .attach_loc("creating query cache")?;
+    dispatch
+        .pinned_queries_register(pinned)
+        .await
+        .attach_loc("registering pinned queries")?;
+    Ok(dispatch)
+}
+
+/// Provision replication per generation: idempotent for the slot (created only
+/// if missing) and recreating the publication empty. On a restart this rebuilds
+/// a slot the origin lost, so the CDC thread can resume rather than zombie; if
+/// the origin is unreachable, this fails and the supervisor backs off and
+/// retries instead of bringing up a generation with dead CDC.
+fn replication_provision_run(settings: &Settings, handle: &Handle) -> CacheResult<()> {
+    handle
+        .block_on(replication_provision(settings))
+        .map_err(|r| {
+            // The context is collapsed below; the cause is only known here.
+            error!(
+                "provisioning replication on origin failed: {}",
+                error_chain_format(r.current_context()),
+            );
+            r.context_transform(|error| match error {
+                PgCdcError::SchemaSignal { defect } => CacheError::SchemaSignal { defect },
+                PgCdcError::IoError(_) | PgCdcError::PgError(_) => CacheError::CdcFailure,
+            })
+        })
+        .attach_loc("provisioning replication on origin")
+}
+
+/// One origin session reads what setup needs from origin: the database
+/// locale the cache database is created under (PGC-587, text served from
+/// cache has to sort as origin sorts it) and the literal-semantics settings
+/// every pgcache session is pinned to (origin's defaults for the role
+/// pgcache connects as, PGC-287 class 2).
+fn origin_facts_read(settings: &Settings, handle: &Handle) -> CacheResult<OriginFacts> {
+    let origin_facts: CacheResult<OriginFacts> = handle.block_on(async {
+        let client = pg::connect(&settings.origin, "reference settings")
+            .await
+            .map_into_report::<CacheError>()?;
+        let locale = DatabaseLocale::probe(&client)
+            .await
+            .attach_loc("reading origin's database locale")?;
+        let reference = ReferenceSettings::probe(&client)
+            .await
+            .attach_loc("reading the reference session settings from origin")?;
+        Ok(OriginFacts {
+            client,
+            locale,
+            reference,
+        })
+    });
+    origin_facts.attach_loc("reading origin's locale and reference settings")
+}
+
+/// Check the freshly created cache database against origin's locale, and
+/// hand back the reference settings once it agrees.
+fn cache_database_check(
+    settings: &Settings,
+    handle: &Handle,
+    origin: OriginFacts,
+) -> CacheResult<ReferenceSettings> {
+    let OriginFacts {
+        client: origin_client,
+        locale: origin_locale,
+        reference,
+    } = origin;
+    let cache_check: CacheResult<()> = handle.block_on(async {
+        let cache_client = pg::connect(&settings.cache, "reference locales")
+            .await
+            .map_into_report::<CacheError>()?;
+        reference.locales_check(&cache_client).await?;
+        // Same collation name on both sides is not the same order: the
+        // host's libc or ICU build decides, so sort a sample and compare.
+        let cache_locale = DatabaseLocale::probe(&cache_client)
+            .await
+            .attach_loc("reading the cache database locale")?;
+        collation_probe(&origin_client, &cache_client, &origin_locale, &cache_locale)
+            .await
+            .attach_loc("comparing text ordering between origin and the cache database")
+    });
+    cache_check.attach_loc("checking the cache database against origin's locale")?;
+    Ok(reference)
+}
+
+fn reference_install(reference: ReferenceSettings) {
+    info!(
+        "reference session settings: TimeZone={} DateStyle=ISO,{} IntervalStyle={} \
+         lc_monetary={} lc_numeric={} lc_time={}",
+        reference.timezone,
+        reference.literals.date_order.as_str(),
+        reference.intervalstyle,
+        reference.locales[0],
+        reference.locales[1],
+        reference.locales[2]
+    );
+    reference_settings::install(reference);
+}
+
+fn writer_thread_spawn<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    settings: &Settings,
+    channels: WriterChannels,
+    shared: WriterShared,
+) -> CacheResult<GenerationThread<'scope>> {
+    let settings = settings.clone();
+    thread::Builder::new()
         .name("cache writer".to_owned())
         .spawn_scoped(scope, move || {
-            let channels = WriterChannels {
-                query_rx,
-                cdc_rx: cdc_cmd_rx,
-                status_rx,
-                cancel: cancel_writer,
-            };
-            let shared = WriterShared {
-                state_view: state_view_writer,
-                stream_relations: stream_relations_writer,
-                notify_tx,
-                watermark_nudge: watermark_nudge_writer,
-                runtime: shared_runtime_writer,
-                function_catalog,
-                database_text_order,
-            };
-            let result = writer_run(&settings_writer, channels, shared);
+            let result = writer_run(&settings, channels, shared);
             if let Err(ref e) = result {
                 error!(
                     "writer thread exiting with error: {}",
@@ -191,27 +390,26 @@ pub(super) fn cache_setup<'scope, 'env: 'scope, 'settings: 'scope>(
             result
         })
         .map_into_report::<CacheError>()
-        .attach_loc("spawning writer thread")?;
+        .attach_loc("spawning writer thread")
+}
 
-    // CDC thread (sends CdcCommand to writer, sets the cdc_connected flag).
-    // Holds the subsystem cancel (not a child) so a fatal CDC error tears down
-    // the whole cache subsystem.
-    let cdc_handles = CdcProcessorHandles {
-        cdc_tx: cdc_cmd_tx,
-        stream_relations: Arc::clone(&stream_relations),
-        watermark_nudge: Arc::clone(&watermark_nudge),
-        received_lsn: Arc::clone(&state_view.received_lsn),
-        keepalives: Arc::clone(&state_view.keepalives),
-    };
-    let cancel_cdc = cache_cancel.clone();
-    let cdc_connected_cdc = Arc::clone(&cdc_connected);
-    let keepalives_cdc = Arc::clone(&state_view.keepalives);
-    let cdc_handle = match thread::Builder::new()
+fn cdc_thread_spawn<'scope, 'settings: 'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    settings: &'settings Settings,
+    worker: CdcWorker,
+) -> CacheResult<GenerationThread<'scope>> {
+    let CdcWorker {
+        handles,
+        cancel,
+        connected,
+    } = worker;
+    let keepalives = Arc::clone(&handles.keepalives);
+    thread::Builder::new()
         .name("cdc worker".to_owned())
         .spawn_scoped(scope, move || {
-            let result = cdc_run(settings, cdc_handles, cancel_cdc, cdc_connected_cdc);
+            let result = cdc_run(settings, handles, cancel, connected);
             // No answer comes to a first page still waiting on the stream.
-            keepalives_cdc.close();
+            keepalives.close();
             if let Err(ref e) = result {
                 error!(
                     "cdc thread exiting with error: {}",
@@ -219,55 +417,25 @@ pub(super) fn cache_setup<'scope, 'env: 'scope, 'settings: 'scope>(
                 );
             }
             result
-        }) {
-        Ok(h) => h,
-        Err(e) => {
-            // Writer is already up; tear it down and reap before bailing.
-            cache_cancel.cancel();
-            let _ = writer_handle.join();
-            return Err(e)
-                .map_into_report::<CacheError>()
-                .attach_loc("spawning CDC thread");
-        }
-    };
+        })
+        .map_into_report::<CacheError>()
+        .attach_loc("spawning CDC thread")
+}
 
-    // Remaining fallible setup; on error, tear down both threads and reap.
-    let dispatch = match handle.block_on(async {
-        let dispatch = CacheDispatch::new(
-            settings,
-            query_tx,
-            serve_tx,
-            Arc::clone(&state_view),
-            cdc_connected,
-            watermark_nudge,
-        )
-        .await
-        .attach_loc("creating query cache")?;
-        dispatch
-            .pinned_queries_register(pinned)
-            .await
-            .attach_loc("registering pinned queries")?;
-        Ok(dispatch)
-    }) {
-        Ok(dispatch) => dispatch,
-        Err(e) => {
-            cache_cancel.cancel();
-            let _ = writer_handle.join();
-            let _ = cdc_handle.join();
-            return Err(e);
-        }
-    };
-
-    // Publish the cache for connection tasks to dispatch against inline.
-    dispatch_publisher.publish(dispatch.clone());
-
-    // Worker dispatcher serves cache queries (spread across runtime threads);
-    // the coalesce-drain task dispatches coalesced waiters when the writer
-    // reports a query Ready/Failed. There is no central dispatcher.
+/// Spawn the generation's tasks on the shared runtime: the worker dispatcher
+/// serving cache queries (spread across runtime threads), the monitors and
+/// the pool controllers. There is no central dispatcher.
+fn runtime_tasks_spawn(settings: &Settings, handle: &Handle, tasks: RuntimeTasks) {
+    let RuntimeTasks {
+        state_view,
+        cancel,
+        serve_rx,
+        release_rx,
+    } = tasks;
     handle.spawn(serve_loop(
         settings.clone(),
         serve_rx,
-        cache_cancel.clone(),
+        cancel.clone(),
         Arc::clone(&state_view),
     ));
     let shared_buffers = handle.block_on(shared_buffers_bytes_query(settings));
@@ -279,37 +447,26 @@ pub(super) fn cache_setup<'scope, 'env: 'scope, 'settings: 'scope>(
         Arc::clone(&state_view),
         settings.dynamic.clone(),
         CountCapEstimator::new(shared_buffers, serve_pool_max),
-        cache_cancel.clone(),
+        cancel.clone(),
     ));
-    handle.spawn(cpu_monitor(Arc::clone(&state_view), cache_cancel.clone()));
+    handle.spawn(cpu_monitor(Arc::clone(&state_view), cancel.clone()));
     handle.spawn(portal_snapshot_reaper(
         settings.cache.clone(),
         release_rx,
-        cache_cancel.clone(),
+        cancel.clone(),
     ));
     handle.spawn(serve_pool_controller(
         Arc::clone(&state_view),
         settings.num_workers,
-        cache_cancel.clone(),
+        cancel.clone(),
     ));
-    handle.spawn(reg_gate_controller(
-        Arc::clone(&state_view),
-        cache_cancel.clone(),
-    ));
+    handle.spawn(reg_gate_controller(Arc::clone(&state_view), cancel.clone()));
     handle.spawn(population_pool_controller(
-        Arc::clone(&state_view),
+        state_view,
         settings.population_workers_min,
         settings.population_workers_max,
-        cache_cancel.clone(),
+        cancel,
     ));
-    handle.spawn(coalesce_drain(
-        dispatch,
-        notify_rx,
-        cache_cancel,
-        dispatch_publisher,
-    ));
-
-    Ok(vec![writer_handle, cdc_handle])
 }
 
 /// Cold task that drains coalesced waiters when the writer reports a query

@@ -34,6 +34,62 @@ pub(super) struct MembershipRow<'a> {
 struct FallbackQueues<'a> {
     fresh: &'a [UpdateQueryKey],
     rest: &'a [UpdateQueryKey],
+    /// Nothing matched the row yet, so `rest` decides the upsert.
+    rest_decides: bool,
+}
+
+/// The relation a row is evaluated against.
+struct RelationEval<'a> {
+    core: &'a WriterCore,
+    update_queries: &'a UpdateQueries,
+    table_metadata: &'a TableMetadata,
+}
+
+/// Where one PgEval candidate's membership of a row is decided.
+enum CandidateTriage {
+    /// The segment matrix covers it, and it matched.
+    Matched,
+    /// The segment matrix covers it, and it did not match.
+    Unmatched,
+    /// Uncovered, a dirtyable Fresh MV the change can touch: every match
+    /// must be reported.
+    Fresh,
+    /// Uncovered, evaluated only to decide the upsert.
+    Rest,
+}
+
+/// A batch-covered query reads the segment matrix here, no round-trip
+/// (`frame_invalidations` is already applied; the matrix is built
+/// unfiltered). An uncovered one queues for per-row evaluation.
+fn candidate_triage(
+    relation: &RelationEval<'_>,
+    row: &MembershipRow<'_>,
+    update_query: &UpdateQuery,
+) -> CandidateTriage {
+    let RelationEval {
+        core,
+        update_queries,
+        ..
+    } = *relation;
+    let key = update_query.key();
+    let fingerprint = update_query.fingerprint;
+    let touched = || row.relevance.touches(update_queries, fingerprint);
+    let Some(view) = row.batch.as_ref().filter(|view| view.covers(key)) else {
+        let fresh = core.mv_dirty_eval_required(fingerprint) && touched();
+        return if fresh {
+            CandidateTriage::Fresh
+        } else {
+            CandidateTriage::Rest
+        };
+    };
+    if !view.hit(key) {
+        return CandidateTriage::Unmatched;
+    }
+    trace!("update_queries batched pg-eval matched fingerprint {fingerprint}");
+    if touched() {
+        core.mv_dirty_mark(fingerprint);
+    }
+    CandidateTriage::Matched
 }
 
 /// LocalEval: Rust evaluation over the candidates. Cheap, so always evaluated
@@ -145,13 +201,14 @@ impl WriterCdc {
 
         let mut matched = local_eval_match(core, update_queries, row);
 
-        // One pass over the PgEval candidates. A batch-covered query reads
-        // the segment matrix here, no round-trip (`frame_invalidations` is
-        // already applied; the matrix is built unfiltered). An uncovered one
-        // queues for per-row evaluation: a dirtyable Fresh MV the change can
-        // touch apart, since every match of it must be reported, the rest
-        // only to decide the upsert. The queues are the writer's scratch, so
-        // steady state allocates nothing for them.
+        // One pass over the PgEval candidates, queueing the uncovered ones.
+        // The queues are the writer's scratch, so steady state allocates
+        // nothing for them.
+        let relation = RelationEval {
+            core,
+            update_queries,
+            table_metadata,
+        };
         let mut fresh_keys = std::mem::take(&mut self.fresh_keys);
         let mut rest_keys = std::mem::take(&mut self.rest_keys);
         fresh_keys.clear();
@@ -159,49 +216,41 @@ impl WriterCdc {
         for update_query in maintained_candidates(core, update_queries, row.candidates)
             .filter(|q| q.eval_strategy == UpdateEvalStrategy::PgEval)
         {
-            let key = update_query.key();
-            let fingerprint = update_query.fingerprint;
-            if let Some(view) = row.batch.as_ref().filter(|view| view.covers(key)) {
-                if view.hit(key) {
-                    trace!("update_queries batched pg-eval matched fingerprint {fingerprint}");
-                    if row.relevance.touches(update_queries, fingerprint) {
-                        core.mv_dirty_mark(fingerprint);
-                    }
-                    matched = true;
-                }
-            } else if core.mv_dirty_eval_required(fingerprint)
-                && row.relevance.touches(update_queries, fingerprint)
-            {
-                fresh_keys.push(key);
-            } else {
-                rest_keys.push(key);
+            match candidate_triage(&relation, row, update_query) {
+                CandidateTriage::Matched => matched = true,
+                CandidateTriage::Unmatched => {}
+                CandidateTriage::Fresh => fresh_keys.push(update_query.key()),
+                CandidateTriage::Rest => rest_keys.push(update_query.key()),
             }
         }
         let queues = FallbackQueues {
             fresh: &fresh_keys,
             rest: &rest_keys,
+            rest_decides: !matched,
         };
-        let result = self
-            .pg_eval_fallback(core, update_queries, table_metadata, row, queues, matched)
-            .await;
+        let result = self.pg_eval_fallback(&relation, row, queues).await;
         self.fresh_keys = fresh_keys;
         self.rest_keys = rest_keys;
-        result
+        let pg_hit = result?;
+        Ok(matched || pg_hit)
     }
 
     /// Per-row fallback for non-batchable shapes and uncovered rows:
     /// `fresh` in full so each match dirty-marks its MV, `rest` only until
     /// something matches, since one match is enough for the upsert.
+    /// Returns whether the cache database matched the row.
     async fn pg_eval_fallback(
         &mut self,
-        core: &WriterCore,
-        update_queries: &UpdateQueries,
-        table_metadata: &TableMetadata,
+        relation: &RelationEval<'_>,
         row: &MembershipRow<'_>,
         queues: FallbackQueues<'_>,
-        mut matched: bool,
     ) -> CacheResult<bool> {
-        let mut pg_hit = self
+        let RelationEval {
+            core,
+            update_queries,
+            table_metadata,
+        } = *relation;
+        let fresh_hit = self
             .pg_eval_matches(
                 update_queries,
                 queues.fresh,
@@ -210,18 +259,15 @@ impl WriterCdc {
                 |hit| core.mv_dirty_mark(hit),
             )
             .await?;
-        matched |= pg_hit;
-        if !matched
-            && self
-                .pg_eval_any(update_queries, queues.rest, table_metadata, row.row_data)
-                .await?
-        {
-            matched = true;
-            pg_hit = true;
-        }
+        let rest_wanted = queues.rest_decides && !fresh_hit;
+        let pg_hit = fresh_hit
+            || (rest_wanted
+                && self
+                    .pg_eval_any(update_queries, queues.rest, table_metadata, row.row_data)
+                    .await?);
         if pg_hit {
             crate::metrics::handles().cdc.pg_eval_hits.increment(1);
         }
-        Ok(matched)
+        Ok(pg_hit)
     }
 }

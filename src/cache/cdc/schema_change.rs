@@ -151,75 +151,93 @@ pub(super) fn schema_change_parse(content: &[u8]) -> Result<SchemaChange, serde_
     match serde_json::from_slice::<Payload>(content)? {
         Payload::Ddl { objects } => {
             change.privileges_changed = true;
-            for object in objects {
-                let tag = object.tag.as_str();
-                let object_type = object.object_type.as_str();
-                if object_type == VIEW {
-                    change.views_changed = true;
-                    continue;
-                }
-                if object_type == POLICY {
-                    match object.identity.as_deref().and_then(policy_table_parse) {
-                        Some(table) => change.policies_changed.push(table),
-                        None => trace!(tag, "policy object without a table identity"),
-                    }
-                    continue;
-                }
-                if is_function(object_type) {
-                    match object.oid {
-                        Some(oid) => change.functions_changed.push(FunctionOid::from_raw(oid)),
-                        None => trace!(tag, "function object without an oid"),
-                    }
-                    continue;
-                }
-                if relocates_functions(tag, object_type) {
-                    change.functions_relocated = true;
-                    if object_type == SCHEMA
-                        && let Some(oid) = object.oid
-                    {
-                        change.schemas_altered.push(Oid::from_raw(oid));
-                    }
-                    continue;
-                }
-                match (tag, object.oid, object.parent) {
-                    (ALTER_TABLE, Some(oid), _) if is_table(object_type) => {
-                        change.altered_tables.push(Oid::from_raw(oid));
-                    }
-                    (CREATE_TABLE | CREATE_FOREIGN_TABLE, Some(oid), Some(parent))
-                        if is_table(object_type) =>
-                    {
-                        change.partitions_created.push(PartitionCreated {
-                            partition: Oid::from_raw(oid),
-                            parent: Oid::from_raw(parent),
-                        });
-                    }
-                    _ => trace!(tag, object_type, "schema change on an untracked object"),
-                }
+            for object in &objects {
+                change.ddl_object_record(object);
             }
         }
         Payload::Drop { objects } => {
             change.privileges_changed = true;
-            for object in objects {
-                if object.object_type == VIEW {
-                    change.views_changed = true;
-                } else if object.object_type == POLICY {
-                    if let Some(table) = object.identity.as_deref().and_then(policy_table_parse) {
-                        change.policies_changed.push(table);
-                    }
-                } else if let Some(oid) = object.oid
-                    && is_table(&object.object_type)
-                {
-                    change.dropped_tables.push(Oid::from_raw(oid));
-                } else if let Some(oid) = object.oid
-                    && is_function(&object.object_type)
-                {
-                    change.functions_changed.push(FunctionOid::from_raw(oid));
-                }
+            for object in &objects {
+                change.dropped_object_record(object);
             }
         }
         Payload::Truncate {} => {}
     }
     Ok(change)
+}
+
+impl SchemaChange {
+    /// Record what a DDL command did to one object.
+    fn ddl_object_record(&mut self, object: &DdlObject) {
+        let tag = object.tag.as_str();
+        let object_type = object.object_type.as_str();
+        if object_type == VIEW {
+            self.views_changed = true;
+        } else if object_type == POLICY {
+            self.ddl_policy_record(object);
+        } else if is_function(object_type) {
+            self.ddl_function_record(object);
+        } else if relocates_functions(tag, object_type) {
+            self.functions_relocated = true;
+            let schema = object.oid.filter(|_| object_type == SCHEMA);
+            self.schemas_altered.extend(schema.map(Oid::from_raw));
+        } else {
+            self.ddl_table_record(object);
+        }
+    }
+
+    fn ddl_policy_record(&mut self, object: &DdlObject) {
+        match object.identity.as_deref().and_then(policy_table_parse) {
+            Some(table) => self.policies_changed.push(table),
+            None => trace!(
+                tag = object.tag.as_str(),
+                "policy object without a table identity"
+            ),
+        }
+    }
+
+    fn ddl_function_record(&mut self, object: &DdlObject) {
+        match object.oid {
+            Some(oid) => self.functions_changed.push(FunctionOid::from_raw(oid)),
+            None => trace!(tag = object.tag.as_str(), "function object without an oid"),
+        }
+    }
+
+    /// Record an altered table, or a partition created under a parent.
+    fn ddl_table_record(&mut self, object: &DdlObject) {
+        let tag = object.tag.as_str();
+        let object_type = object.object_type.as_str();
+        match (tag, object.oid, object.parent) {
+            (ALTER_TABLE, Some(oid), _) if is_table(object_type) => {
+                self.altered_tables.push(Oid::from_raw(oid));
+            }
+            (CREATE_TABLE | CREATE_FOREIGN_TABLE, Some(oid), Some(parent))
+                if is_table(object_type) =>
+            {
+                self.partitions_created.push(PartitionCreated {
+                    partition: Oid::from_raw(oid),
+                    parent: Oid::from_raw(parent),
+                });
+            }
+            _ => trace!(tag, object_type, "schema change on an untracked object"),
+        }
+    }
+
+    /// Record one object a command dropped.
+    fn dropped_object_record(&mut self, object: &DroppedObject) {
+        let object_type = object.object_type.as_str();
+        if object_type == VIEW {
+            self.views_changed = true;
+        } else if object_type == POLICY {
+            let table = object.identity.as_deref().and_then(policy_table_parse);
+            self.policies_changed.extend(table);
+        } else if is_table(object_type) {
+            self.dropped_tables.extend(object.oid.map(Oid::from_raw));
+        } else if is_function(object_type) {
+            self.functions_changed
+                .extend(object.oid.map(FunctionOid::from_raw));
+        }
+    }
 }
 
 #[cfg(test)]

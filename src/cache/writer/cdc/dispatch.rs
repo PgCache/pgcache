@@ -26,6 +26,37 @@ use crate::pg::Lsn;
 use crate::result::error_chain_format;
 use crate::settings::Settings;
 
+/// A row change as the stream carries it.
+enum RowChange {
+    Insert(Vec<CdcValue>),
+    Update {
+        key_data: Vec<CdcValue>,
+        row_data: Vec<CdcValue>,
+    },
+    Delete(Vec<CdcValue>),
+}
+
+impl RowChange {
+    /// The change in the layout of a cached table above the partition.
+    fn remapped(&self, map: &ColumnMap) -> Self {
+        match self {
+            Self::Insert(row_data) => Self::Insert(row_remap(map, row_data)),
+            Self::Update { key_data, row_data } => Self::Update {
+                key_data: row_remap(map, key_data),
+                row_data: row_remap(map, row_data),
+            },
+            Self::Delete(row_data) => Self::Delete(row_remap(map, row_data)),
+        }
+    }
+}
+
+/// A partition and a cached table above it.
+#[derive(Clone, Copy)]
+struct StreamTarget {
+    stream: Oid,
+    cached: Oid,
+}
+
 /// Where a row change lands, by the relation it streams under.
 enum StreamRoute {
     /// A cached table with no cached table above it.
@@ -168,6 +199,37 @@ fn truncate_command_event(core: &mut WriterCore, relation_oids: Vec<Oid>) -> Opt
     Some(FrameRowEvent::Truncate { relation_oids })
 }
 
+/// Any DDL may give a refused table what it lacked, or make its name
+/// resolve to another relation: every session key resolves afresh.
+fn schema_resolutions_reset(core: &mut WriterCore, change: &SchemaChange) {
+    core.state_view.refusals.schema_changed();
+    core.schema_resolutions.clear();
+    core.state_view.aliases.clear();
+    // Any DDL may change who reads what: an owner or schema change as
+    // much as a GRANT, and tags are not worth enumerating (PGC-463).
+    if change.privileges_changed {
+        core.state_view.privileges.ddl_applied(core.frame_xid);
+    }
+}
+
+/// A function's body or definition changed (PGC-578): the entries
+/// computed by the old one go, then the catalog is read afresh so
+/// the next registration and the proxy judge by the new one. A
+/// created function has an oid no entry recorded; the alias clear
+/// covers it, since every session then resolves afresh and one
+/// whose path now reaches it is refused at resolution. A relocation
+/// names no function; the reload finds the identities that changed.
+async fn functions_changed_reload(core: &mut WriterCore, change: &SchemaChange) -> CacheResult<()> {
+    if change.functions_changed.is_empty() && !change.functions_relocated {
+        return Ok(());
+    }
+    let changed: HashSet<FunctionOid> = change.functions_changed.iter().copied().collect();
+    core.cache_functions_invalidate(&changed)
+        .await
+        .attach_loc("a function changed on origin")?;
+    core.function_catalog_reload().await
+}
+
 impl WriterCdc {
     /// Handle a CDC command, dispatching to the appropriate method.
     pub(crate) async fn cdc_command_handle(
@@ -190,55 +252,25 @@ impl WriterCdc {
             CdcCommand::Insert {
                 relation_oid,
                 row_data,
-            } => match self.stream_route(core, relation_oid).await? {
-                StreamRoute::Table => {
-                    self.insert_command_event(core, relation_oid, row_data)
-                        .await?
-                }
-                StreamRoute::Partition(targets) => {
-                    for (target, map) in targets {
-                        let row_data = row_remap(&map, &row_data);
-                        let event = self.insert_command_event(core, target, row_data).await?;
-                        self.frame_row_push_some(core, event).await?;
-                    }
-                    None
-                }
-                StreamRoute::Unrouted => None,
-            },
+            } => {
+                let change = RowChange::Insert(row_data);
+                self.row_change_route(core, relation_oid, change).await?
+            }
             CdcCommand::Update {
                 relation_oid,
                 key_data,
                 row_data,
-            } => match self.stream_route(core, relation_oid).await? {
-                StreamRoute::Table => update_command_event(core, relation_oid, key_data, row_data),
-                StreamRoute::Partition(targets) => {
-                    for (target, map) in targets {
-                        let event = update_command_event(
-                            core,
-                            target,
-                            row_remap(&map, &key_data),
-                            row_remap(&map, &row_data),
-                        );
-                        self.frame_row_push_some(core, event).await?;
-                    }
-                    None
-                }
-                StreamRoute::Unrouted => None,
-            },
+            } => {
+                let change = RowChange::Update { key_data, row_data };
+                self.row_change_route(core, relation_oid, change).await?
+            }
             CdcCommand::Delete {
                 relation_oid,
                 row_data,
-            } => match self.stream_route(core, relation_oid).await? {
-                StreamRoute::Table => delete_command_event(core, relation_oid, row_data),
-                StreamRoute::Partition(targets) => {
-                    for (target, map) in targets {
-                        let event = delete_command_event(core, target, row_remap(&map, &row_data));
-                        self.frame_row_push_some(core, event).await?;
-                    }
-                    None
-                }
-                StreamRoute::Unrouted => None,
-            },
+            } => {
+                let change = RowChange::Delete(row_data);
+                self.row_change_route(core, relation_oid, change).await?
+            }
             CdcCommand::Truncate { relation_oids } => {
                 let relation_oids = self.truncate_route(core, relation_oids).await?;
                 truncate_command_event(core, relation_oids)
@@ -267,6 +299,48 @@ impl WriterCdc {
         core.publication_dirty_drain().await?;
         cmd_handle.record(handle_start.elapsed().as_secs_f64());
         Ok(())
+    }
+
+    /// Turn a row change into its frame event where it lands: the cached
+    /// table itself, or each cached table holding the partition it streams
+    /// under, whose events are pushed here.
+    async fn row_change_route(
+        &mut self,
+        core: &mut WriterCore,
+        relation_oid: Oid,
+        change: RowChange,
+    ) -> CacheResult<Option<FrameRowEvent>> {
+        match self.stream_route(core, relation_oid).await? {
+            StreamRoute::Table => self.row_change_event(core, relation_oid, change).await,
+            StreamRoute::Partition(targets) => {
+                for (target, map) in targets {
+                    let event = self
+                        .row_change_event(core, target, change.remapped(&map))
+                        .await?;
+                    self.frame_row_push_some(core, event).await?;
+                }
+                Ok(None)
+            }
+            StreamRoute::Unrouted => Ok(None),
+        }
+    }
+
+    async fn row_change_event(
+        &mut self,
+        core: &mut WriterCore,
+        relation_oid: Oid,
+        change: RowChange,
+    ) -> CacheResult<Option<FrameRowEvent>> {
+        match change {
+            RowChange::Insert(row_data) => {
+                self.insert_command_event(core, relation_oid, row_data)
+                    .await
+            }
+            RowChange::Update { key_data, row_data } => {
+                Ok(update_command_event(core, relation_oid, key_data, row_data))
+            }
+            RowChange::Delete(row_data) => Ok(delete_command_event(core, relation_oid, row_data)),
+        }
     }
 
     async fn insert_command_event(
@@ -335,8 +409,11 @@ impl WriterCdc {
             match core.stream_column_map(stream_oid, target) {
                 Ok(map) => routed.push((target, map)),
                 Err(mismatch) => {
-                    self.stream_target_forget(core, stream_oid, target, mismatch)
-                        .await?;
+                    let target = StreamTarget {
+                        stream: stream_oid,
+                        cached: target,
+                    };
+                    self.stream_target_forget(core, target, mismatch).await?;
                 }
             }
         }
@@ -346,17 +423,16 @@ impl WriterCdc {
     async fn stream_target_forget(
         &mut self,
         core: &mut WriterCore,
-        stream_oid: Oid,
-        target: Oid,
+        target: StreamTarget,
         mismatch: LayoutMismatch,
     ) -> CacheResult<()> {
         warn!(
-            relation_oid = %stream_oid,
-            cached_oid = %target,
+            relation_oid = %target.stream,
+            cached_oid = %target.cached,
             "a partition's rows cannot be applied to a cached table ({}): evicting its queries",
             mismatch.reason()
         );
-        self.cached_relation_forget(core, target)
+        self.cached_relation_forget(core, target.cached)
             .await
             .attach_loc("partition layout does not fit a cached table")
     }
@@ -422,22 +498,43 @@ impl WriterCdc {
             .filter(|target| *target != stream_oid)
             .collect();
         if !above.is_empty() {
-            for target in above {
-                match core.stream_column_map(stream_oid, target) {
-                    Ok(_) => core.replica_identity_narrow(target, layout.replica_identity_full),
-                    Err(mismatch) => {
-                        self.stream_target_forget(core, stream_oid, target, mismatch)
-                            .await?;
-                    }
-                }
-            }
+            self.stream_targets_check(core, layout, above).await?;
             return Ok(!cached);
         }
         if cached {
             return Ok(false);
         }
-        // A partition no create signal announced (attached): the cached
-        // tables above it were populated without it in their tree.
+        self.unannounced_partition_forget(core, stream_oid).await
+    }
+
+    /// Check a partition's layout against every cached table above it.
+    async fn stream_targets_check(
+        &mut self,
+        core: &mut WriterCore,
+        layout: &TableMetadata,
+        above: Vec<Oid>,
+    ) -> CacheResult<()> {
+        let stream = layout.relation_oid;
+        for cached in above {
+            match core.stream_column_map(stream, cached) {
+                Ok(_) => core.replica_identity_narrow(cached, layout.replica_identity_full),
+                Err(mismatch) => {
+                    let target = StreamTarget { stream, cached };
+                    self.stream_target_forget(core, target, mismatch).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A partition no create signal announced (attached): the cached
+    /// tables above it were populated without it in their tree. Returns
+    /// whether a cached table is above it.
+    async fn unannounced_partition_forget(
+        &mut self,
+        core: &mut WriterCore,
+        stream_oid: Oid,
+    ) -> CacheResult<bool> {
         let ancestors = core
             .query_table_ancestors_get(stream_oid)
             .await
@@ -656,16 +753,7 @@ impl WriterCdc {
         core: &mut WriterCore,
         change: SchemaChange,
     ) -> CacheResult<()> {
-        // Any DDL may give a refused table what it lacked, or make its name
-        // resolve to another relation: every session key resolves afresh.
-        core.state_view.refusals.schema_changed();
-        core.schema_resolutions.clear();
-        core.state_view.aliases.clear();
-        // Any DDL may change who reads what: an owner or schema change as
-        // much as a GRANT, and tags are not worth enumerating (PGC-463).
-        if change.privileges_changed {
-            core.state_view.privileges.ddl_applied(core.frame_xid);
-        }
+        schema_resolutions_reset(core, &change);
         let children: Vec<Oid> = change
             .partitions_created
             .iter()
@@ -673,22 +761,44 @@ impl WriterCdc {
             .chain(change.altered_tables.iter().copied())
             .collect();
         self.inheritance_parents_forget(core, &children).await?;
-        for created in change.partitions_created {
-            core.table_partition_add(created)
+        for created in &change.partitions_created {
+            core.table_partition_add(*created)
                 .await
                 .attach_loc("a partition created under a cached table")?;
         }
-        let signalled = change
+        self.signalled_tables_forget(core, &change).await?;
+        self.altered_schemas_forget(core, &change.schemas_altered)
+            .await?;
+        if change.views_changed {
+            let cached: Vec<Oid> = core
+                .cache
+                .tables
+                .iter()
+                .map(|table| table.relation_oid)
+                .collect();
+            core.write_aliases_reload(&cached)
+                .await
+                .attach_loc("a view changed on origin")?;
+        }
+        self.policies_changed_reload(core, &change).await?;
+        functions_changed_reload(core, &change).await
+    }
+
+    /// Forget every cached table an altered or dropped relation lands on.
+    async fn signalled_tables_forget(
+        &mut self,
+        core: &mut WriterCore,
+        change: &SchemaChange,
+    ) -> CacheResult<()> {
+        let altered = change
             .altered_tables
             .iter()
-            .map(|oid| (*oid, SchemaChangeKind::Altered))
-            .chain(
-                change
-                    .dropped_tables
-                    .iter()
-                    .map(|oid| (*oid, SchemaChangeKind::Dropped)),
-            );
-        for (relation_oid, kind) in signalled {
+            .map(|oid| (*oid, SchemaChangeKind::Altered));
+        let dropped = change
+            .dropped_tables
+            .iter()
+            .map(|oid| (*oid, SchemaChangeKind::Dropped));
+        for (relation_oid, kind) in altered.chain(dropped) {
             // A forgotten table leaves `cache.tables`, so a second signal on
             // the same tree in one command resolves to nothing.
             for cached_oid in core.tables_over_relation(relation_oid) {
@@ -710,9 +820,17 @@ impl WriterCdc {
                 core.publication_oids.remove(&relation_oid);
             }
         }
-        // `ALTER SCHEMA ... RENAME` changes the name every table in it is
-        // cached and registered under, with no table object reported.
-        for namespace_oid in &change.schemas_altered {
+        Ok(())
+    }
+
+    /// `ALTER SCHEMA ... RENAME` changes the name every table in it is
+    /// cached and registered under, with no table object reported.
+    async fn altered_schemas_forget(
+        &mut self,
+        core: &mut WriterCore,
+        schemas_altered: &[Oid],
+    ) -> CacheResult<()> {
+        for namespace_oid in schemas_altered {
             for cached_oid in core
                 .tables_in_namespace(*namespace_oid)
                 .await
@@ -728,20 +846,17 @@ impl WriterCdc {
                     .attach_loc("schema change on a cached table's schema")?;
             }
         }
-        if change.views_changed {
-            let cached: Vec<Oid> = core
-                .cache
-                .tables
-                .iter()
-                .map(|table| table.relation_oid)
-                .collect();
-            core.write_aliases_reload(&cached)
-                .await
-                .attach_loc("a view changed on origin")?;
-        }
-        // A policy change reshapes the inlined form of every read over its
-        // table (PGC-113): evict them and reload the policies. An altered
-        // table's row-security flags, owner or policies may have changed too.
+        Ok(())
+    }
+
+    /// A policy change reshapes the inlined form of every read over its
+    /// table (PGC-113): evict them and reload the policies. An altered
+    /// table's row-security flags, owner or policies may have changed too.
+    async fn policies_changed_reload(
+        &mut self,
+        core: &mut WriterCore,
+        change: &SchemaChange,
+    ) -> CacheResult<()> {
         let mut rls_reload: Vec<Oid> = Vec::new();
         for (schema, name) in &change.policies_changed {
             let cached = core
@@ -750,11 +865,11 @@ impl WriterCdc {
                 .get2(&(schema.as_str(), name.as_str()))
                 .map(|table| table.relation_oid);
             let relation_oid = match cached {
-                Some(oid) => oid,
-                None => match core.rls_table_oid_lookup(schema, name).await? {
-                    Some(oid) => oid,
-                    None => continue,
-                },
+                Some(oid) => Some(oid),
+                None => core.rls_table_oid_lookup(schema, name).await?,
+            };
+            let Some(relation_oid) = relation_oid else {
+                continue;
             };
             if cached.is_some() {
                 self.cached_relation_forget(core, relation_oid)
@@ -772,20 +887,6 @@ impl WriterCdc {
             core.rls_table_reload(relation_oid)
                 .await
                 .attach_loc("reloading a secured relation's policies")?;
-        }
-        // A function's body or definition changed (PGC-578): the entries
-        // computed by the old one go, then the catalog is read afresh so
-        // the next registration and the proxy judge by the new one. A
-        // created function has an oid no entry recorded; the alias clear
-        // above covers it, since every session then resolves afresh and one
-        // whose path now reaches it is refused at resolution. A relocation
-        // names no function; the reload finds the identities that changed.
-        if !change.functions_changed.is_empty() || change.functions_relocated {
-            let changed: HashSet<FunctionOid> = change.functions_changed.iter().copied().collect();
-            core.cache_functions_invalidate(&changed)
-                .await
-                .attach_loc("a function changed on origin")?;
-            core.function_catalog_reload().await?;
         }
         Ok(())
     }

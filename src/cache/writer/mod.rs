@@ -1,4 +1,5 @@
 mod cache_index;
+mod cache_table;
 mod cdc;
 mod core;
 mod deadlock;
@@ -18,6 +19,8 @@ mod status;
 mod stream_route;
 mod subsumption;
 mod table;
+mod table_catalog;
+mod table_collation;
 
 pub(super) use self::core::WriterShared;
 pub(super) use self::event_loop::{WriterChannels, writer_run};

@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::CacheGeneration;
-use super::setup::cache_setup;
+use super::setup::{CacheSetup, cache_setup};
 use crate::cache::{CacheDispatchUpdater, CacheResult, PinnedQuery, StatusRequest};
 use crate::catalog::SharedFunctionCatalog;
 use crate::proxy::StatusSenderUpdater;
@@ -37,16 +37,16 @@ pub fn cache_generation_start<'scope, 'env: 'scope, 'settings: 'scope>(
 ) -> CacheResult<CacheGeneration<'scope>> {
     let cancel = root_cancel.child_token();
     let (status_tx, status_rx) = channel::<StatusRequest>(2);
-    let handles = cache_setup(
-        scope,
+    let setup = CacheSetup {
         settings,
         handle,
         pinned,
-        Arc::clone(function_catalog),
-        cancel.clone(),
+        function_catalog: Arc::clone(function_catalog),
+        cache_cancel: cancel.clone(),
         status_rx,
-        dispatch_updater.publisher(),
-    )?;
+        dispatch_publisher: dispatch_updater.publisher(),
+    };
+    let handles = cache_setup(scope, setup)?;
     status_updater.sender_update(status_tx);
     Ok(CacheGeneration { cancel, handles })
 }
