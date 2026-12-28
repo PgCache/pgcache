@@ -25,7 +25,7 @@ use crate::cache::query::CacheableQuery;
 use crate::cache::refusals::RlsRefusal;
 use crate::cache::types::{RlsPolicyTerms, RlsRelationTerms, RlsRelations};
 use crate::cache::{CacheError, CacheResult, MapIntoReport, Report, ReportExt};
-use crate::catalog::{Catalog, is_sql_form};
+use crate::catalog::{Catalog, FunctionCall, is_sql_form};
 use crate::oid::Oid;
 use crate::pg::identifier_quote_into;
 use crate::query::ast::rope::{NodeKind, NodeRef, QueryTree, TreeBuilder, View};
@@ -619,9 +619,12 @@ impl WriterCore {
             if is_sql_form(name) || schemas.contains_key(&key) {
                 continue;
             }
-            let mut candidates = catalog
-                .on_path(None, name, *arg_count, &path)
-                .map(|row| row.schema.as_str());
+            let call = FunctionCall {
+                schema: None,
+                name,
+                arg_count: *arg_count,
+            };
+            let mut candidates = catalog.on_path(call, &path).map(|row| row.schema.as_str());
             let Some(first) = candidates.next() else {
                 return Err(format!(
                     "the policy calls {name}, which no function on the writer's search_path answers"

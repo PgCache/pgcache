@@ -14,15 +14,19 @@ use crate::query::constraints::TableRanges;
 use crate::query::join_region::JoinRegion;
 
 mod analyze;
+#[cfg(test)]
+mod fixtures;
+mod limit;
+mod prepare;
 mod subsume;
 mod update_classify;
 
+pub use analyze::{AdmissionDepth, AdmissionQuery, query_admission_analyze};
+pub use limit::{base_query_prepare, order_total, population_max_limit};
 #[cfg(feature = "proxy")]
-pub(crate) use analyze::shape_gate_classify;
-pub use analyze::{
-    AdmissionDepth, AdmissionQuery, CanonicalResolution, base_query_prepare, order_total,
-    population_max_limit, query_admission_analyze, query_decorrelate_checked, query_pushdown,
-    query_resolve_canonical,
+pub(crate) use prepare::shape_gate_classify;
+pub use prepare::{
+    CanonicalResolution, query_decorrelate_checked, query_pushdown, query_resolve_canonical,
 };
 pub use subsume::{
     SubsumptionCover, SubsumptionReference, subsumption_covered, subsumption_pending_parent,

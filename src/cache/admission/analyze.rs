@@ -9,36 +9,20 @@ use std::sync::Arc;
 use ecow::EcoString;
 
 use super::update_classify::{
-    limit_order_keys_collect, limit_window_columns_collect, order_key, pg_batchable_classify,
+    limit_order_keys_collect, limit_window_columns_collect, pg_batchable_classify,
     predicate_columns_collect, update_eval_strategy_classify,
 };
 use super::{AdmissionAnalysis, TableAdmission};
-use crate::cache::mv_shape::select_reshapes;
-#[cfg(feature = "proxy")]
-use crate::cache::mv_shape::{ShapeGate, shape_classify};
-use crate::cache::query::limit_rows_needed;
+use crate::cache::CacheResult;
 use crate::cache::update_query::{OrderByKey, UpdateEvalStrategy, UpdateQuery, UpdateQuerySource};
-use crate::cache::{CacheError, CacheResult};
 use crate::catalog::{Catalog, ColumnMask};
 use crate::oid::Oid;
 use crate::query::Fingerprint;
-use crate::query::ast::JoinType;
-use crate::query::ast::rope::{
-    Body, LimitCount, NodeKind, QueryTree, Select, Source, TreeBuilder, View,
-};
 use crate::query::compiled_predicate::CompiledPredicate;
-use crate::query::decorrelate::query_decorrelate;
 use crate::query::join_region::JoinRegion;
-use crate::query::literal_settings::LiteralSettings;
-use crate::query::resolve::ResolveResult;
-use crate::query::resolve::{
-    ColumnBinding, QueryBranch, ResolvedQuery, SlotId, query_tree_resolve,
-};
-use crate::query::transform::{
-    LiteralCanonOutcome, PgEvalTemplate, query_literals_canonicalise, query_predicate_pushdown,
-};
+use crate::query::resolve::{QueryBranch, ResolvedQuery};
+use crate::query::transform::PgEvalTemplate;
 use crate::query::update::{TableUpdateQuery, query_table_update_queries};
-use crate::result::ReportExt;
 
 /// How much of each [`TableAdmission`] to build. The writer needs the full
 /// [`UpdateQuery`] including its CDC-eval caches; offline analysis
@@ -48,202 +32,6 @@ use crate::result::ReportExt;
 pub enum AdmissionDepth {
     Full,
     DecisionOnly,
-}
-
-/// The query without its root LIMIT, and max_limit for population. Set
-/// operations force max_limit = None since population runs per-branch.
-pub fn base_query_prepare(query: &QueryTree) -> (QueryTree, Option<u64>) {
-    let root = query.root();
-    let max_limit = match root.body() {
-        Body::SetOp(_) => None,
-        Body::Select(_) | Body::Values(_) => limit_rows_needed(root),
-    };
-    (query_tree_without_limit(query), max_limit)
-}
-
-/// The population cap: the root's LIMIT plus OFFSET when the population form
-/// (`decorrelated` when there is one) is a plain projection over base tables,
-/// alone or joined inner, whose ORDER BY the capped read can render. A shape
-/// that computes its result gets none, whether or not its ORDER BY can be
-/// served: its rows map to no bounded set of source rows (ADR-060).
-pub fn population_max_limit(
-    bound: &ResolvedQuery,
-    decorrelated: Option<&ResolvedQuery>,
-    aggregate_functions: &HashSet<EcoString>,
-    user_max_limit: Option<u64>,
-) -> Option<u64> {
-    let population = decorrelated.unwrap_or(bound);
-    population
-        .select()
-        .filter(|select| {
-            select_cappable(*select, aggregate_functions)
-                && population
-                    .tree()
-                    .root()
-                    .order_by()
-                    .all(|clause| population.order_by_source(*select, clause).is_some())
-        })
-        .and(user_max_limit)
-}
-
-/// Whether the query's ORDER BY puts its rows in one order wherever it runs:
-/// a plain projection over base tables joined inner whose ORDER BY names
-/// every primary-key column of every table reference, so no two rows tie.
-/// The first rows read from the cache are then the first rows origin's own
-/// run returns (ADR-076).
-pub fn order_total(bound: &ResolvedQuery, aggregate_functions: &HashSet<EcoString>) -> bool {
-    let Some(select) = bound
-        .select()
-        .filter(|select| select_cappable(*select, aggregate_functions))
-    else {
-        return false;
-    };
-    let bindings = bound.bindings();
-    let keys: Vec<ColumnBinding> = bound
-        .tree()
-        .root()
-        .order_by()
-        .filter_map(|clause| order_key(bound, clause, select))
-        .collect();
-    let ranked = |slot: SlotId, column: &EcoString| {
-        keys.iter().any(|key| {
-            key.slot == slot
-                && bindings
-                    .binding_column(key)
-                    .is_some_and(|ranked| ranked.name == *column)
-        })
-    };
-    select.direct_tables().into_iter().all(|table| {
-        bindings
-            .source(table.id())
-            .and_then(|slot| Some((slot, bindings.slot(slot)?.table())))
-            .is_some_and(|(slot, metadata)| {
-                !metadata.primary_key_columns.is_empty()
-                    && metadata
-                        .primary_key_columns
-                        .iter()
-                        .all(|column| ranked(slot, column))
-            })
-    })
-}
-
-/// Whether a branch's top N maps to a bounded set of each table's rows: a
-/// plain projection over base tables joined inner (ADR-060, PGC-570). A
-/// reshaping select computes its rows, and an outer join's NULL-filled side
-/// is read widened (PGC-556), which a window does not compose with; both
-/// populate whole.
-fn select_cappable(select: Select<'_>, aggregate_functions: &HashSet<EcoString>) -> bool {
-    !select_reshapes(select, aggregate_functions) && select.from().all(source_is_inner_base_tables)
-}
-
-fn source_is_inner_base_tables(source: Source<'_>) -> bool {
-    match source {
-        Source::Table(_) => true,
-        Source::Join(join) => {
-            join.join_type() == JoinType::Inner
-                && source_is_inner_base_tables(join.left())
-                && source_is_inner_base_tables(join.right())
-        }
-        Source::Subquery(_) | Source::CteRef(_) => false,
-    }
-}
-
-/// `query` with its root LIMIT/OFFSET dropped: the root re-emitted without
-/// the limit children, everything under it kept. The tree itself when it
-/// has none.
-fn query_tree_without_limit(query: &QueryTree) -> QueryTree {
-    let root = query.root();
-    let NodeKind::Query {
-        cte_count,
-        order_by_count,
-        ..
-    } = *root.node_ref().kind()
-    else {
-        return query.clone();
-    };
-    if !root.has_limit() {
-        return query.clone();
-    }
-    let mut builder = TreeBuilder::over(query);
-    let open = builder.open_from(
-        NodeKind::Query {
-            cte_count,
-            order_by_count,
-            limit_count: LimitCount::Absent,
-            has_limit_offset: false,
-        },
-        root.id(),
-    );
-    for cte in root.ctes() {
-        builder.keep(cte.id());
-    }
-    builder.keep(root.body().id());
-    for clause in root.order_by() {
-        builder.keep(clause.id());
-    }
-    builder.close(open);
-    builder.finish().0
-}
-
-/// The identity-bearing form of a query.
-pub struct CanonicalResolution {
-    /// The canonical plain tree with its bindings (ADR-057).
-    pub bound: Arc<ResolvedQuery>,
-    pub literals: LiteralCanonOutcome,
-}
-
-/// Resolve `base_query` on `search_path` and canonicalise its date-time
-/// literals under `settings`.
-pub fn query_resolve_canonical(
-    base_query: QueryTree,
-    tables: &Catalog,
-    search_path: &[&str],
-    settings: &LiteralSettings,
-) -> ResolveResult<CanonicalResolution> {
-    let bindings = query_tree_resolve(&base_query, tables, search_path)?;
-    let (tree, bindings, literals) = query_literals_canonicalise(base_query, bindings, settings);
-    Ok(CanonicalResolution {
-        bound: Arc::new(ResolvedQuery::new(tree, bindings)),
-        literals,
-    })
-}
-
-/// Predicate pushdown (ADR-012) on the bound query; the query comes back as
-/// it was when nothing moves.
-pub fn query_pushdown(bound: Arc<ResolvedQuery>) -> Arc<ResolvedQuery> {
-    match query_predicate_pushdown(&bound) {
-        Some(pushed) => Arc::new(pushed),
-        None => bound,
-    }
-}
-
-/// Decorrelation (ADR-014 to ADR-017) on the bound query; `None` when there
-/// is nothing to decorrelate. Runs once at registration for the shape gate,
-/// admission and population alike.
-pub fn query_decorrelate_checked(
-    bound: &ResolvedQuery,
-    aggregate_functions: &HashSet<EcoString>,
-) -> CacheResult<Option<ResolvedQuery>> {
-    query_decorrelate(bound, aggregate_functions)
-        .map_err(|e| e.context_transform(CacheError::from))
-        .attach_loc("decorrelating correlated subqueries")
-}
-
-/// Classify a query's shape for MV eligibility on its decorrelated form
-/// when it has one, so the shape classified is the shape population and
-/// rebuild see. A query whose SELECT list the serve must recompute per hit
-/// (a stable call, PGC-589) is `Recompute` whatever its shape.
-#[cfg(feature = "proxy")]
-pub(crate) fn shape_gate_classify(
-    bound: &ResolvedQuery,
-    decorrelated: Option<&ResolvedQuery>,
-    aggregate_functions: &HashSet<EcoString>,
-    recompute_per_hit: bool,
-) -> ShapeGate {
-    if recompute_per_hit {
-        return ShapeGate::Recompute;
-    }
-    shape_classify(decorrelated.unwrap_or(bound), aggregate_functions)
 }
 
 /// The query as admission reads it: as registered, and decorrelated when
@@ -479,104 +267,15 @@ impl AdmissionContext<'_> {
 
 #[cfg(test)]
 mod tests {
-    use iddqd::BiHashMap;
-    use postgres_types::Type;
-
     use super::*;
+    use crate::cache::admission::fixtures::catalog;
     use crate::cache::admission::{
         CandidateState, SubsumerCandidate, SubsumerSource, SubsumptionReference,
-        subsumption_covered, subsumption_pending_parent, subsumption_references,
+        query_decorrelate_checked, subsumption_covered, subsumption_pending_parent,
+        subsumption_references,
     };
-    use crate::catalog::{
-        ColumnCollation, ColumnMetadata, ColumnPosition, TableMetadata, TypeModifier,
-    };
-    use crate::oid::TypeOid;
     use crate::query::constraints::{TableRanges, table_constraints_subsumed};
     use crate::query::join_region::query_join_region;
-
-    fn catalog() -> Catalog {
-        let int_column = |name: &str, position: i16| ColumnMetadata {
-            name: name.into(),
-            position: ColumnPosition::from_raw(position),
-            type_oid: TypeOid::from_raw(23),
-            data_type: Type::INT4,
-            type_name: "int4".into(),
-            cache_type_name: "int4".into(),
-            type_modifier: TypeModifier::NONE,
-            is_primary_key: position == 1,
-            collation: ColumnCollation::BYTES,
-        };
-        let mut tables = BiHashMap::new();
-        for (oid, name) in (1001..).zip(["a", "b", "c"]) {
-            tables.insert_overwrite(
-                TableMetadata::for_test(
-                    name,
-                    oid,
-                    [int_column("id", 1), int_column("x", 2), int_column("y", 3)],
-                )
-                .into(),
-            );
-        }
-        tables
-    }
-
-    /// A query whose SELECT list the serve must recompute per hit is
-    /// `Recompute` whatever its shape (PGC-589); otherwise the shape decides.
-    #[test]
-    fn test_shape_gate_recompute_per_hit_overrides_the_shape() {
-        let tables = catalog();
-        let aggregate_functions = HashSet::from([EcoString::from("count")]);
-        for sql in [
-            "SELECT id, x FROM a WHERE id = 1",
-            "SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE a.x = 1",
-        ] {
-            let bound = ResolvedQuery::parse_resolve(sql, &tables, &["public"]).expect("resolve");
-            assert_eq!(
-                shape_gate_classify(&bound, None, &aggregate_functions, true),
-                ShapeGate::Recompute,
-                "{sql}"
-            );
-            assert_ne!(
-                shape_gate_classify(&bound, None, &aggregate_functions, false),
-                ShapeGate::Recompute,
-                "{sql}"
-            );
-        }
-    }
-
-    /// A total order needs every primary-key column of every table
-    /// reference among the ORDER BY's plain columns, over a shape whose rows
-    /// are its tables' rows.
-    #[test]
-    fn test_order_total() {
-        let tables = catalog();
-        let aggregate_functions = HashSet::from([EcoString::from("count")]);
-        #[rustfmt::skip]
-        let cases = [
-            ("SELECT x FROM a ORDER BY id", true),
-            ("SELECT x FROM a ORDER BY x, id DESC", true),
-            ("SELECT id AS k, x FROM a ORDER BY k", true),
-            ("SELECT id, x FROM a ORDER BY 1", true),
-            ("SELECT * FROM a ORDER BY 1", true),
-            ("SELECT a.x FROM a JOIN b ON b.x = a.id ORDER BY a.id, b.id", true),
-            ("SELECT s.x FROM a s JOIN a t ON t.x = s.id ORDER BY s.id, t.id", true),
-            ("SELECT x FROM a WHERE x IN (SELECT y FROM b) ORDER BY id", true),
-            ("SELECT x FROM a", false),
-            ("SELECT x FROM a ORDER BY x", false),
-            ("SELECT x FROM a ORDER BY id + 0", false),
-            ("SELECT a.x FROM a JOIN b ON b.x = a.id ORDER BY a.id", false),
-            ("SELECT s.x FROM a s JOIN a t ON t.x = s.id ORDER BY s.id", false),
-            ("SELECT a.x FROM a LEFT JOIN b ON b.x = a.id ORDER BY a.id, b.id", false),
-            ("SELECT DISTINCT id FROM a ORDER BY id", false),
-            ("SELECT id, count(*) FROM a GROUP BY id ORDER BY id", false),
-            ("SELECT id FROM (SELECT id FROM a) d ORDER BY id", false),
-            ("SELECT id FROM a UNION SELECT id FROM b ORDER BY id", false),
-        ];
-        for (sql, expected) in cases {
-            let bound = ResolvedQuery::parse_resolve(sql, &tables, &["public"]).expect("resolve");
-            assert_eq!(order_total(&bound, &aggregate_functions), expected, "{sql}");
-        }
-    }
 
     fn admission_analysis(sql: &str) -> AdmissionAnalysis {
         let tables = catalog();
@@ -690,70 +389,6 @@ mod tests {
                 .map(|(table, shape)| (table.to_string(), *shape))
                 .collect();
             assert_eq!(subsumer_shapes(sql), expected, "{sql}");
-        }
-    }
-
-    /// The population cap goes to a plain projection whose ORDER BY the read
-    /// can render, judged on the decorrelated form (ADR-060).
-    #[test]
-    fn test_population_max_limit() {
-        let tables = catalog();
-        let aggregate_functions = HashSet::from([EcoString::from("count")]);
-        for (sql, capped) in [
-            ("SELECT id, x FROM a ORDER BY x DESC LIMIT 3", true),
-            ("SELECT * FROM a ORDER BY 3 LIMIT 3", true),
-            ("SELECT x FROM a ORDER BY 2 LIMIT 3", false),
-            (
-                "SELECT x, count(*) FROM a GROUP BY x ORDER BY x LIMIT 3",
-                false,
-            ),
-            // A plain projection over an inner join is capped: each table's
-            // read projects its rows from the join's top N (PGC-570).
-            (
-                "SELECT a.id FROM a JOIN b ON b.id = a.x ORDER BY b.y LIMIT 3",
-                true,
-            ),
-            (
-                "SELECT a.id FROM a JOIN b ON b.id = a.x JOIN a c ON c.id = b.id ORDER BY b.y, c.x LIMIT 3",
-                true,
-            ),
-            (
-                "SELECT a.id FROM a, b WHERE b.id = a.x ORDER BY b.y LIMIT 3",
-                true,
-            ),
-            (
-                "SELECT a.id FROM a JOIN b ON b.id = a.x ORDER BY 2 LIMIT 3",
-                false,
-            ),
-            (
-                "SELECT DISTINCT a.id FROM a JOIN b ON b.id = a.x ORDER BY a.id LIMIT 3",
-                false,
-            ),
-            // Outer joins stay uncapped: a NULL-filled side is read widened
-            // (PGC-556), which a window does not compose with.
-            (
-                "SELECT a.id FROM a LEFT JOIN b ON b.id = a.x ORDER BY a.id LIMIT 3",
-                false,
-            ),
-            (
-                "SELECT a.id FROM a JOIN (SELECT id FROM b) d ON d.id = a.x ORDER BY a.id LIMIT 3",
-                false,
-            ),
-            // Decorrelated to a join with DISTINCT, which computes.
-            (
-                "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.x) ORDER BY id LIMIT 3",
-                false,
-            ),
-        ] {
-            let bound = ResolvedQuery::parse_resolve(sql, &tables, &["public"]).expect("resolve");
-            let decorrelated =
-                query_decorrelate_checked(&bound, &aggregate_functions).expect("decorrelate");
-            assert_eq!(
-                population_max_limit(&bound, decorrelated.as_ref(), &aggregate_functions, Some(3))
-                    .is_some(),
-                capped,
-                "{sql}"
-            );
         }
     }
 

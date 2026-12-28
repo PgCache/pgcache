@@ -5,42 +5,13 @@ use ecow::EcoString;
 
 use super::CacheabilityError;
 use super::limit::limit_unsupported_form;
-#[cfg(feature = "proxy")]
-use crate::catalog::{FunctionCatalog, schema_is_builtin};
 use crate::catalog::{FunctionFacts, FunctionVolatility, is_settings_stable};
 use crate::query::ast::rope::{
-    Body, Case, FrameBound, Function, Join, JoinQual, NodeKind, Operator, Query, QueryTree, Scalar,
-    ScalarKind, Select, SelectItem, Source, Where, WhereKind, Window,
+    Body, Case, FrameBound, Function, Join, JoinQual, Operator, Query, Scalar, ScalarKind, Select,
+    SelectItem, Source, Where, WhereKind, Window,
 };
 use crate::query::ast::{Deparse, JoinType, LiteralValue, ScalarOp};
 use crate::query::transform::{scalar_is_term_fragment, where_subquery_is_term_fragment};
-
-/// Reject queries that reference a PostgreSQL system catalog: a `pg_`
-/// prefix on the schema or the table name, anywhere in the tree.
-pub(super) fn references_system_catalog(tree: &QueryTree) -> Result<(), CacheabilityError> {
-    for node in tree.nodes() {
-        let NodeKind::Table { schema, name, .. } = &node.kind else {
-            continue;
-        };
-        let schema = (!schema.is_empty()).then_some(schema);
-        if schema.is_some_and(|schema| pg_prefixed(schema)) || pg_prefixed(name) {
-            let relation = match schema {
-                Some(schema) => EcoString::from(format!("{schema}.{name}")),
-                None => name.clone(),
-            };
-            return Err(CacheabilityError::SystemCatalogReference { relation });
-        }
-    }
-    Ok(())
-}
-
-/// Whether `s` begins with PostgreSQL's reserved `pg_` prefix, ASCII
-/// case-insensitively and without allocating.
-fn pg_prefixed(s: &str) -> bool {
-    s.as_bytes()
-        .get(..3)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"pg_"))
-}
 
 /// Where in the query tree a cacheability check is being evaluated.
 ///
@@ -309,15 +280,15 @@ fn operator_volatility_check(
     operator: Operator<'_>,
     ctx: ExprContext,
 ) -> Result<(), CacheabilityError> {
-    if let ScalarOp::Json(op) = operator.op()
-        && !op.is_immutable()
-        && !matches!(ctx, ExprContext::SelectList)
-    {
-        return Err(CacheabilityError::NonImmutableOperator {
-            operator: op.as_ref().into(),
-        });
+    let ScalarOp::Json(op) = operator.op() else {
+        return Ok(());
+    };
+    if op.is_immutable() || matches!(ctx, ExprContext::SelectList) {
+        return Ok(());
     }
-    Ok(())
+    Err(CacheabilityError::NonImmutableOperator {
+        operator: op.as_ref().into(),
+    })
 }
 
 /// A function call: immutable, or an allowlisted stable builtin in the
@@ -330,27 +301,7 @@ fn function_cacheable(
     ctx: ExprContext,
     functions: &dyn FunctionFacts,
 ) -> Result<(), CacheabilityError> {
-    let schema = function.schema().map(EcoString::as_str);
-    let name = function.name();
-    let arg_count = u32::try_from(function.args().len()).unwrap_or(u32::MAX);
-    match functions.call_volatility(schema, name, arg_count) {
-        Some(FunctionVolatility::Immutable) => {}
-        Some(FunctionVolatility::Volatile) => {
-            return Err(CacheabilityError::VolatileFunction {
-                function: name.to_lowercase(),
-            });
-        }
-        Some(FunctionVolatility::Stable)
-            if matches!(ctx, ExprContext::SelectList)
-                && schema.is_none_or(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
-                && is_settings_stable(name)
-                && functions.call_only_builtins(schema, name, arg_count) => {}
-        Some(FunctionVolatility::Stable) | None => {
-            return Err(CacheabilityError::NonImmutableFunction {
-                function: name.to_lowercase(),
-            });
-        }
-    }
+    call_volatility_check(function, ctx, functions)?;
     for arg in function.args() {
         scalar_cacheable(arg, ctx, functions)?;
     }
@@ -366,6 +317,46 @@ fn function_cacheable(
         window_cacheable(window, functions)?;
     }
     Ok(())
+}
+
+fn call_volatility_check(
+    function: Function<'_>,
+    ctx: ExprContext,
+    functions: &dyn FunctionFacts,
+) -> Result<(), CacheabilityError> {
+    let schema = function.schema().map(EcoString::as_str);
+    let name = function.name();
+    match functions.call_volatility(schema, name, call_arg_count(function)) {
+        Some(FunctionVolatility::Immutable) => Ok(()),
+        Some(FunctionVolatility::Volatile) => Err(CacheabilityError::VolatileFunction {
+            function: name.to_lowercase(),
+        }),
+        Some(FunctionVolatility::Stable) if stable_call_recomputed(function, ctx, functions) => {
+            Ok(())
+        }
+        Some(FunctionVolatility::Stable) | None => Err(CacheabilityError::NonImmutableFunction {
+            function: name.to_lowercase(),
+        }),
+    }
+}
+
+fn call_arg_count(function: Function<'_>) -> u32 {
+    u32::try_from(function.args().len()).unwrap_or(u32::MAX)
+}
+
+/// Whether a stable call is one the serve recomputes per hit: in the
+/// query's own SELECT list, an allowlisted builtin no user function shadows.
+fn stable_call_recomputed(
+    function: Function<'_>,
+    ctx: ExprContext,
+    functions: &dyn FunctionFacts,
+) -> bool {
+    let schema = function.schema().map(EcoString::as_str);
+    let name = function.name();
+    matches!(ctx, ExprContext::SelectList)
+        && schema.is_none_or(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
+        && is_settings_stable(name)
+        && functions.call_only_builtins(schema, name, call_arg_count(function))
 }
 
 /// A window's PARTITION BY, ORDER BY and frame offsets decide which rows a
@@ -409,69 +400,6 @@ fn case_cacheable(
     Ok(())
 }
 
-/// Whether the query calls a stable function or operator: one the serve
-/// must evaluate per hit, since a materialized result or a memoized
-/// response would freeze its value (PGC-589). On a cacheable query such a
-/// call stands in the SELECT list, the one place the rule admits it.
-#[cfg(any(feature = "proxy", test))]
-pub(crate) fn query_tree_has_stable_call(tree: &QueryTree, functions: &dyn FunctionFacts) -> bool {
-    tree.nodes().any(|node| {
-        if let NodeKind::Function {
-            schema,
-            name,
-            arg_count,
-            ..
-        } = &node.kind
-        {
-            return functions.call_volatility(schema.as_deref(), name, *arg_count)
-                == Some(FunctionVolatility::Stable);
-        }
-        matches!(&node.kind, NodeKind::Operator { op, .. } if matches!(op, ScalarOp::Json(op) if !op.is_immutable()))
-    })
-}
-
-/// Whether the query contains any function that can modify the database:
-/// a VOLATILE function, or one absent from the catalog (unknown, so
-/// conservatively volatile). Every function anywhere in the tree counts,
-/// under the worst of the name's overloads in any schema. The built-in
-/// calls of `exempt` are left out: `set_config` is volatile yet writes no
-/// table, and its effect on the session is tracked by name, so a SELECT
-/// calling nothing else volatile is no write for the read-after-write gate.
-#[cfg(feature = "proxy")]
-pub(crate) fn query_tree_has_volatile_function_except(
-    tree: &QueryTree,
-    functions: &FunctionCatalog,
-    exempt: Option<&str>,
-) -> bool {
-    tree.nodes().any(|node| {
-        let NodeKind::Function { schema, name, .. } = &node.kind else {
-            return false;
-        };
-        if exempt.is_some_and(|exempt| name.eq_ignore_ascii_case(exempt))
-            && schema_is_builtin(schema.as_deref())
-        {
-            return false;
-        }
-        !matches!(
-            functions.name_worst_volatility(name),
-            Some(FunctionVolatility::Immutable | FunctionVolatility::Stable)
-        )
-    })
-}
-
-/// Whether any call in the tree may run code that is not PostgreSQL's own
-/// (see [`FunctionCatalog::call_may_run_user_code`]): such code can change the
-/// session's settings or role without the statement text saying so.
-#[cfg(feature = "proxy")]
-pub(crate) fn query_tree_has_user_function(tree: &QueryTree, functions: &FunctionCatalog) -> bool {
-    tree.nodes().any(|node| {
-        let NodeKind::Function { schema, name, .. } = &node.kind else {
-            return false;
-        };
-        functions.call_may_run_user_code(schema.as_deref(), name)
-    })
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -479,7 +407,7 @@ mod tests {
 
     use super::*;
     use crate::cache::query::CacheableQuery;
-    use crate::catalog::{FunctionRow, PathFunctions};
+    use crate::catalog::{FunctionCatalog, FunctionRow, PathFunctions};
     use crate::query::ast::query_tree_parse;
 
     /// A test catalog of common builtins.
@@ -1340,23 +1268,6 @@ mod tests {
         assert!(CacheableQuery::cacheable(&tree, &on_public).is_ok());
     }
 
-    /// The scan the shape gate reads: a stable call or operator anywhere in
-    /// a cacheable query means the serve must recompute the result per hit.
-    #[test]
-    fn test_query_tree_has_stable_call() {
-        let functions = test_function_catalog();
-        let has = |sql: &str| {
-            query_tree_has_stable_call(&query_tree_parse(sql).expect("convert"), &functions)
-        };
-        assert!(has("SELECT now(), id FROM a"));
-        assert!(has(
-            "SELECT count(*), to_char(max(created_at), 'YYYY') FROM a"
-        ));
-        assert!(has("SELECT data || '{}' FROM docs"));
-        assert!(!has("SELECT lower(name), count(*) FROM a GROUP BY name"));
-        assert!(!has("SELECT data -> 'a' FROM docs"));
-    }
-
     /// A session term stands inside a fragment the proxy folds to a literal
     /// under the session's values (PGC-580), so it is cacheable wherever a
     /// literal is: a predicate, the SELECT list, an argument, the
@@ -1446,81 +1357,6 @@ mod tests {
             assert!(
                 result.is_ok(),
                 "should be cacheable: {sql} (err: {result:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn test_system_catalog_reference_uncacheable() {
-        // psql's \d and friends query system catalogs, which can't be logically
-        // replicated or registered against the cache db.
-        let cases = [
-            "SELECT * FROM pg_catalog.pg_class",
-            "SELECT relname FROM pg_class",
-            "SELECT * FROM pg_namespace WHERE nspname = 'public'",
-            "SELECT * FROM pg_catalog.pg_attribute a JOIN pg_class c ON a.attrelid = c.oid",
-            "SELECT * FROM users WHERE id IN (SELECT oid FROM pg_class)",
-            "SELECT n.nspname FROM PG_NAMESPACE n",
-        ];
-        for sql in cases {
-            let result = check_cacheable(sql);
-            assert!(
-                matches!(
-                    result,
-                    Err(CacheabilityError::SystemCatalogReference { .. })
-                ),
-                "should reject system catalog reference: {sql} (got {result:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn test_non_catalog_table_cacheable() {
-        // A user table whose name merely contains "pg" is not a catalog reference.
-        let sql = "SELECT * FROM pgbench_accounts WHERE aid = 1";
-        let result = check_cacheable(sql);
-        assert!(
-            result.is_ok(),
-            "table name containing 'pg' should be cacheable: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_locking_clause_uncacheable() {
-        // All locking clause variants should be rejected at the AST level
-        let cases = [
-            "SELECT * FROM orders WHERE id = 1 FOR UPDATE",
-            "SELECT * FROM orders WHERE id = 1 FOR SHARE",
-            "SELECT * FROM orders WHERE id = 1 FOR NO KEY UPDATE",
-            "SELECT * FROM orders WHERE id = 1 FOR KEY SHARE",
-            "SELECT * FROM orders WHERE id = 1 FOR UPDATE NOWAIT",
-            "SELECT * FROM orders WHERE id = 1 FOR UPDATE SKIP LOCKED",
-        ];
-
-        for sql in cases {
-            let result = query_tree_parse(sql);
-            assert!(result.is_err(), "should reject locking clause: {sql}");
-        }
-    }
-
-    #[test]
-    fn test_locking_clause_in_subquery_uncacheable() {
-        let cases = [
-            // FROM subquery
-            "SELECT * FROM (SELECT * FROM orders FOR UPDATE) sub WHERE sub.id = 1",
-            // WHERE EXISTS subquery
-            "SELECT * FROM orders o WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id FOR UPDATE)",
-            // WHERE IN subquery
-            "SELECT * FROM orders WHERE id IN (SELECT id FROM orders FOR SHARE)",
-            // Scalar subquery in SELECT list
-            "SELECT (SELECT count(*) FROM items FOR UPDATE) FROM orders WHERE id = 1",
-        ];
-
-        for sql in cases {
-            let result = query_tree_parse(sql);
-            assert!(
-                result.is_err(),
-                "should reject locking clause in subquery: {sql}"
             );
         }
     }

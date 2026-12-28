@@ -559,6 +559,16 @@ pub(crate) mod tests {
     /// What the converter rejects.
     const REJECTED: &[&str] = &[
         "SELECT a FROM t FOR UPDATE",
+        "SELECT a FROM t WHERE a = 1 FOR SHARE",
+        "SELECT a FROM t WHERE a = 1 FOR NO KEY UPDATE",
+        "SELECT a FROM t WHERE a = 1 FOR KEY SHARE",
+        "SELECT a FROM t WHERE a = 1 FOR UPDATE NOWAIT",
+        "SELECT a FROM t WHERE a = 1 FOR UPDATE SKIP LOCKED",
+        // A locking clause is rejected inside a subquery too.
+        "SELECT * FROM (SELECT * FROM t FOR UPDATE) sub WHERE sub.a = 1",
+        "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.c = t.a FOR UPDATE)",
+        "SELECT * FROM t WHERE a IN (SELECT c FROM u FOR SHARE)",
+        "SELECT (SELECT count(*) FROM u FOR UPDATE) FROM t WHERE a = 1",
         "WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r",
         "SELECT sum(a) OVER w FROM t",
         "SELECT a FROM t ORDER BY sum(b) OVER w",

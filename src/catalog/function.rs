@@ -12,8 +12,8 @@ use ecow::EcoString;
 #[cfg(feature = "proxy")]
 use tokio_postgres::{Client, Error};
 
+use super::function_names::{is_sql_form, schema_is_builtin};
 use crate::oid::{FunctionOid, TypeOid};
-use crate::query::ast::SQL_FORM_FUNCTIONS;
 use crate::query::transform::{
     FunctionBody, FunctionSource, InlinedCall, TypeCasts, function_body_parse,
 };
@@ -120,6 +120,15 @@ impl FunctionRow {
     }
 }
 
+/// A call as a query spells it: its schema when it is qualified, its name
+/// and how many arguments it passes.
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionCall<'a> {
+    pub schema: Option<&'a str>,
+    pub name: &'a str,
+    pub arg_count: u32,
+}
+
 /// The catalog as the proxy and the writer share it: the writer stores a
 /// fresh one on a function-change signal, every reader loads the current.
 pub type SharedFunctionCatalog = Arc<ArcSwap<FunctionCatalog>>;
@@ -219,8 +228,13 @@ impl FunctionFacts for PathFunctions<'_> {
         if schema.is_none_or(|schema| schema == "pg_catalog") && is_sql_form(name) {
             return Some(FunctionVolatility::Immutable);
         }
+        let call = FunctionCall {
+            schema,
+            name,
+            arg_count,
+        };
         self.catalog
-            .on_path(schema, name, arg_count, self.search_path)
+            .on_path(call, self.search_path)
             .map(|row| row.volatility)
             .max()
     }
@@ -229,10 +243,12 @@ impl FunctionFacts for PathFunctions<'_> {
         if schema.is_none_or(|schema| schema == "pg_catalog") && is_sql_form(name) {
             return true;
         }
-        let mut candidates = self
-            .catalog
-            .on_path(schema, name, arg_count, self.search_path)
-            .peekable();
+        let call = FunctionCall {
+            schema,
+            name,
+            arg_count,
+        };
+        let mut candidates = self.catalog.on_path(call, self.search_path).peekable();
         candidates.peek().is_some() && candidates.all(|row| row.oid.is_builtin())
     }
 }
@@ -397,16 +413,15 @@ impl FunctionCatalog {
     /// is unknown.
     pub fn on_path<'s>(
         &'s self,
-        schema: Option<&'s str>,
-        name: &str,
-        arg_count: u32,
+        call: FunctionCall<'s>,
         search_path: &'s [&'s str],
     ) -> impl Iterator<Item = &'s FunctionRow> + use<'s> {
-        self.candidates(schema, name, arg_count).filter(move |row| {
-            schema.is_some()
-                || row.schema == "pg_catalog"
-                || search_path.contains(&row.schema.as_str())
-        })
+        self.candidates(call.schema, call.name, call.arg_count)
+            .filter(move |row| {
+                call.schema.is_some()
+                    || row.schema == "pg_catalog"
+                    || search_path.contains(&row.schema.as_str())
+            })
     }
 
     /// The least cacheable volatility among the builtin functions a call can
@@ -446,65 +461,6 @@ impl FunctionCatalog {
         let mut rows = self.named(name).peekable();
         rows.peek().is_none() || rows.any(|row| !row.oid.is_builtin())
     }
-}
-
-/// Whether a call's schema names PostgreSQL's own functions: unqualified
-/// (`pg_catalog` is searched first) or `pg_catalog` itself.
-pub fn schema_is_builtin(schema: Option<&str>) -> bool {
-    schema.is_none_or(|schema| schema == "pg_catalog")
-}
-
-/// Whether `name` is a form the parser spells as a function call without a
-/// `pg_proc` row behind it (`coalesce`, `nullif`, ...): evaluated by the
-/// executor itself, so immutable and present on every PostgreSQL.
-pub fn is_sql_form(name: &str) -> bool {
-    SQL_FORM_FUNCTIONS
-        .iter()
-        .any(|form| form.eq_ignore_ascii_case(name))
-}
-
-/// The STABLE builtins a cached SELECT list may call (PGC-589): their
-/// result depends only on the clock and on the session settings the serve
-/// applies (`TimeZone`, `DateStyle`, `IntervalStyle`, the `lc_*` locales),
-/// so the cache database evaluates them per hit to the session's answer.
-/// Every other stable builtin reads connection or server state
-/// (`current_database`, `pg_backend_pid`, `has_table_privilege`, ...) that
-/// the cache connection gets wrong, and a user-defined stable function
-/// usually reads tables the cache holds only in part.
-const SETTINGS_STABLE_FUNCTIONS: &[&str] = &[
-    "now",
-    "transaction_timestamp",
-    "statement_timestamp",
-    // `age` is left out: `age(xid)` reads the transaction counter and shares
-    // the name and arity with `age(timestamptz)`.
-    "date_bin",
-    "date_part",
-    "date_trunc",
-    "extract",
-    "make_timestamptz",
-    "timezone",
-    "to_char",
-    "to_date",
-    "to_number",
-    "to_timestamp",
-    "concat",
-    "concat_ws",
-    "format",
-    "json_agg",
-    "json_agg_strict",
-    "json_object_agg",
-    "json_object_agg_strict",
-    "json_object_agg_unique",
-    "json_object_agg_unique_strict",
-    "jsonb_agg",
-    "jsonb_agg_strict",
-];
-
-/// Whether `name` is one of the stable builtins a SELECT list may call.
-pub(crate) fn is_settings_stable(name: &str) -> bool {
-    SETTINGS_STABLE_FUNCTIONS
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(name))
 }
 
 fn lowercased(name: &str) -> EcoString {
@@ -568,23 +524,16 @@ impl FunctionCatalog {
 mod tests {
     use super::*;
 
-    fn row(
-        oid: u32,
-        schema: &str,
-        name: &str,
-        arg_count: u16,
-        default_count: u16,
-        variadic: bool,
-        volatility: FunctionVolatility,
-    ) -> FunctionRow {
+    /// An immutable function of exactly `arg_count` arguments.
+    fn row(oid: u32, schema: &str, name: &str, arg_count: u16) -> FunctionRow {
         FunctionRow {
             oid: FunctionOid::from_raw(oid),
             schema: EcoString::from(schema),
             name: EcoString::from(name),
             arg_count,
-            default_count,
-            variadic,
-            volatility,
+            default_count: 0,
+            variadic: false,
+            volatility: FunctionVolatility::Immutable,
             language: EcoString::from("sql"),
             security_definer: false,
             returns_set: false,
@@ -596,71 +545,47 @@ mod tests {
         }
     }
 
+    fn stable(row: FunctionRow) -> FunctionRow {
+        FunctionRow {
+            volatility: FunctionVolatility::Stable,
+            ..row
+        }
+    }
+
+    /// `row` with a sql body of `text` over `integer` parameters.
+    fn with_body(row: FunctionRow, text: &str) -> FunctionRow {
+        let source = FunctionSource {
+            text: EcoString::from(text),
+            strict: false,
+            has_config: false,
+            arg_names: Vec::new(),
+            arg_types: vec![EcoString::from("integer"); usize::from(row.arg_count)],
+            return_type: EcoString::from("integer"),
+        };
+        FunctionRow {
+            source: Some(source),
+            ..row
+        }
+    }
+
     fn catalog() -> FunctionCatalog {
         FunctionCatalog::from_rows(vec![
-            row(
-                100,
-                "pg_catalog",
-                "lower",
-                1,
-                0,
-                false,
-                FunctionVolatility::Immutable,
-            ),
-            row(
-                20000,
-                "app",
-                "lower",
-                1,
-                0,
-                false,
-                FunctionVolatility::Stable,
-            ),
-            row(
-                101,
-                "pg_catalog",
-                "concat",
-                1,
-                0,
-                true,
-                FunctionVolatility::Immutable,
-            ),
-            row(
-                102,
-                "pg_catalog",
-                "substring",
-                3,
-                1,
-                false,
-                FunctionVolatility::Immutable,
-            ),
-            row(
-                103,
-                "pg_catalog",
-                "now",
-                0,
-                0,
-                false,
-                FunctionVolatility::Stable,
-            ),
-            row(
-                20001,
-                "app",
-                "RI_Check",
-                2,
-                0,
-                false,
-                FunctionVolatility::Volatile,
-            ),
-            row(
-                20002,
-                "app",
-                "lower",
-                2,
-                0,
-                false,
-                FunctionVolatility::Immutable,
-            ),
+            row(100, "pg_catalog", "lower", 1),
+            stable(row(20000, "app", "lower", 1)),
+            FunctionRow {
+                variadic: true,
+                ..row(101, "pg_catalog", "concat", 1)
+            },
+            FunctionRow {
+                default_count: 1,
+                ..row(102, "pg_catalog", "substring", 3)
+            },
+            stable(row(103, "pg_catalog", "now", 0)),
+            FunctionRow {
+                volatility: FunctionVolatility::Volatile,
+                ..row(20001, "app", "RI_Check", 2)
+            },
+            row(20002, "app", "lower", 2),
         ])
     }
 
@@ -727,11 +652,13 @@ mod tests {
     #[test]
     fn test_on_path_candidates() {
         let c = catalog();
-        let oids = |schema, name, n, path: &[&str]| {
-            let mut oids: Vec<u32> = c
-                .on_path(schema, name, n, path)
-                .map(|row| row.oid.get())
-                .collect();
+        let oids = |schema, name, arg_count, path: &[&str]| {
+            let call = FunctionCall {
+                schema,
+                name,
+                arg_count,
+            };
+            let mut oids: Vec<u32> = c.on_path(call, path).map(|row| row.oid.get()).collect();
             oids.sort_unstable();
             oids
         };
@@ -784,29 +711,19 @@ mod tests {
     #[test]
     fn test_procedures_are_not_call_candidates() {
         let c = FunctionCatalog::from_rows(vec![
-            row(
-                20_000,
-                "app",
-                "f",
-                1,
-                0,
-                false,
-                FunctionVolatility::Immutable,
-            ),
+            row(20_000, "app", "f", 1),
             FunctionRow {
                 kind: FunctionKind::Procedure,
-                ..row(
-                    20_001,
-                    "app",
-                    "f",
-                    1,
-                    0,
-                    false,
-                    FunctionVolatility::Volatile,
-                )
+                volatility: FunctionVolatility::Volatile,
+                ..row(20_001, "app", "f", 1)
             },
         ]);
-        assert_eq!(c.on_path(None, "f", 1, &["app"]).count(), 1);
+        let call = FunctionCall {
+            schema: None,
+            name: "f",
+            arg_count: 1,
+        };
+        assert_eq!(c.on_path(call, &["app"]).count(), 1);
         let on = PathFunctions {
             catalog: &c,
             search_path: &["app"],
@@ -824,15 +741,7 @@ mod tests {
     /// A qualifying schema is matched like the name, without regard to case.
     #[test]
     fn test_qualified_schema_matches_regardless_of_case() {
-        let c = FunctionCatalog::from_rows(vec![row(
-            20_000,
-            "app",
-            "f",
-            1,
-            0,
-            false,
-            FunctionVolatility::Immutable,
-        )]);
+        let c = FunctionCatalog::from_rows(vec![row(20_000, "app", "f", 1)]);
         assert_eq!(c.candidates(Some("APP"), "F", 1).count(), 1);
         assert_eq!(c.candidates(Some("other"), "f", 1).count(), 0);
         assert_eq!(
@@ -871,84 +780,13 @@ mod tests {
     /// as it is, and so does a function without a body.
     #[test]
     fn test_inline_body_needs_one_candidate() {
-        let sql = |text: &str| FunctionSource {
-            text: EcoString::from(text),
-            strict: false,
-            has_config: false,
-            arg_names: Vec::new(),
-            arg_types: vec![EcoString::from("integer")],
-            return_type: EcoString::from("integer"),
-        };
         let c = FunctionCatalog::from_rows(vec![
-            FunctionRow {
-                source: Some(sql("select $1 + 1")),
-                ..row(
-                    20_000,
-                    "app",
-                    "incr",
-                    1,
-                    0,
-                    false,
-                    FunctionVolatility::Stable,
-                )
-            },
-            FunctionRow {
-                source: Some(sql("select $1")),
-                ..row(
-                    100,
-                    "pg_catalog",
-                    "abs",
-                    1,
-                    0,
-                    false,
-                    FunctionVolatility::Immutable,
-                )
-            },
-            FunctionRow {
-                source: Some(sql("select $1 - 1")),
-                ..row(
-                    20_001,
-                    "app",
-                    "abs",
-                    1,
-                    0,
-                    false,
-                    FunctionVolatility::Stable,
-                )
-            },
-            FunctionRow {
-                source: Some(sql("select $1 * 2")),
-                ..row(
-                    20_002,
-                    "app",
-                    "twice",
-                    1,
-                    0,
-                    false,
-                    FunctionVolatility::Stable,
-                )
-            },
-            FunctionRow {
-                source: Some(sql("select $1 * 2")),
-                ..row(
-                    20_003,
-                    "other",
-                    "twice",
-                    1,
-                    0,
-                    false,
-                    FunctionVolatility::Stable,
-                )
-            },
-            row(
-                20_004,
-                "app",
-                "opaque",
-                1,
-                0,
-                false,
-                FunctionVolatility::Stable,
-            ),
+            with_body(stable(row(20_000, "app", "incr", 1)), "select $1 + 1"),
+            with_body(row(100, "pg_catalog", "abs", 1), "select $1"),
+            with_body(stable(row(20_001, "app", "abs", 1)), "select $1 - 1"),
+            with_body(stable(row(20_002, "app", "twice", 1)), "select $1 * 2"),
+            with_body(stable(row(20_003, "other", "twice", 1)), "select $1 * 2"),
+            stable(row(20_004, "app", "opaque", 1)),
         ]);
         let oid = |schema, name| c.inline_body(schema, name, 1).map(|body| body.oid.get());
         assert_eq!(oid(None, "incr"), Some(20_000));
@@ -966,19 +804,8 @@ mod tests {
     /// after a redefinition of the function no longer vouches for it.
     #[test]
     fn test_inlined_call_is_current_until_the_row_changes() {
-        let sql = |text: &str| FunctionSource {
-            text: EcoString::from(text),
-            strict: false,
-            has_config: false,
-            arg_names: Vec::new(),
-            arg_types: Vec::new(),
-            return_type: EcoString::from("integer"),
-        };
         let catalog_with = |text: &str| {
-            FunctionCatalog::from_rows(vec![FunctionRow {
-                source: Some(sql(text)),
-                ..row(20_000, "app", "f", 0, 0, false, FunctionVolatility::Stable)
-            }])
+            FunctionCatalog::from_rows(vec![with_body(stable(row(20_000, "app", "f", 0)), text)])
         };
         let before = catalog_with("select 1");
         let body = before.inline_body(None, "f", 0).expect("body");
@@ -992,16 +819,8 @@ mod tests {
         assert!(before.inlined_call_is_current(&call));
         assert!(!catalog_with("select 2").inlined_call_is_current(&call));
         assert!(
-            !FunctionCatalog::from_rows(vec![row(
-                20_000,
-                "app",
-                "f",
-                0,
-                0,
-                false,
-                FunctionVolatility::Stable,
-            )])
-            .inlined_call_is_current(&call),
+            !FunctionCatalog::from_rows(vec![stable(row(20_000, "app", "f", 0))])
+                .inlined_call_is_current(&call),
             "the body is gone"
         );
     }

@@ -17,16 +17,20 @@ use crate::query::transform::{
 
 mod cacheability;
 mod digested;
+#[cfg(any(feature = "proxy", test))]
+mod function_scan;
 mod limit;
 mod request;
 mod substituted;
+mod system_catalog;
 
-use cacheability::{query_cacheable, references_system_catalog};
+use cacheability::query_cacheable;
 #[cfg(feature = "proxy")]
-pub(crate) use cacheability::{
+pub(crate) use function_scan::{
     query_tree_has_stable_call, query_tree_has_user_function,
     query_tree_has_volatile_function_except,
 };
+use system_catalog::references_system_catalog;
 
 pub use digested::DigestedQuery;
 pub use limit::{RowLimit, limit_is_sufficient, limit_rows_needed};

@@ -8,7 +8,8 @@
 //! This module knows the shape; the values come at fold time.
 
 use crate::query::ast::rope::{
-    Body, NodeKind, NodeRef, Query, QueryTree, Scalar, ScalarKind, SelectItem, View, WhereSubquery,
+    Body, Function, NodeKind, NodeRef, Operator, Query, QueryTree, Scalar, ScalarKind, Select,
+    SelectItem, View, WhereSubquery,
 };
 use crate::query::ast::{JsonOp, LiteralValue, NodeId, ScalarOp, SessionTerm, SubLinkType};
 
@@ -68,58 +69,11 @@ pub(crate) fn query_tree_term_fragments(tree: &QueryTree) -> Vec<NodeId> {
 /// `Some(has_term)` when every node of `expr` is fold-able.
 fn fragment_shape(expr: Scalar<'_>) -> Option<bool> {
     match expr.kind() {
-        ScalarKind::Literal(literal) => match literal.value() {
-            // A built-in setting (`timezone`) changes under `SET` without
-            // the proxy tracking a custom shadow for it; only a dotted,
-            // customized name folds (ADR-062).
-            LiteralValue::SessionTerm(SessionTerm::CurrentSetting { name, .. }) => {
-                name.contains('.').then_some(true)
-            }
-            LiteralValue::SessionTerm(SessionTerm::CurrentUser | SessionTerm::SessionUser) => {
-                Some(true)
-            }
-            LiteralValue::String(_)
-            | LiteralValue::StringWithCast(..)
-            | LiteralValue::Integer(_)
-            | LiteralValue::Numeric(_)
-            | LiteralValue::Float(_)
-            | LiteralValue::Boolean(_)
-            | LiteralValue::Null
-            | LiteralValue::NullWithCast(_) => Some(false),
-            LiteralValue::Array(..) => None,
-        },
+        ScalarKind::Literal(literal) => literal_shape(literal.value()),
         ScalarKind::TypeCast(cast) => fragment_shape(cast.expr()),
-        ScalarKind::Function(function) => {
-            let name = function.name();
-            if function.schema().is_some()
-                || !(name.eq_ignore_ascii_case("coalesce") || name.eq_ignore_ascii_case("nullif"))
-            {
-                return None;
-            }
-            let mut has_term = false;
-            for arg in function.args() {
-                has_term |= fragment_shape(arg)?;
-            }
-            Some(has_term)
-        }
-        ScalarKind::Operator(operator) => {
-            let ScalarOp::Json(op) = operator.op() else {
-                return None;
-            };
-            if !matches!(
-                op,
-                JsonOp::Field | JsonOp::FieldText | JsonOp::Path | JsonOp::PathText
-            ) {
-                return None;
-            }
-            let left = fragment_shape(operator.left())?;
-            let right = fragment_shape(operator.right())?;
-            Some(left || right)
-        }
-        ScalarKind::Subquery(subquery) => {
-            let item = bare_select_item(subquery.query())?;
-            fragment_shape(item)
-        }
+        ScalarKind::Function(function) => function_shape(function),
+        ScalarKind::Operator(operator) => operator_shape(operator),
+        ScalarKind::Subquery(subquery) => fragment_shape(bare_select_item(subquery.query())?),
         ScalarKind::Column(_)
         | ScalarKind::Placeholder(_)
         | ScalarKind::Case(_)
@@ -127,21 +81,73 @@ fn fragment_shape(expr: Scalar<'_>) -> Option<bool> {
     }
 }
 
+fn literal_shape(value: &LiteralValue) -> Option<bool> {
+    match value {
+        // A built-in setting (`timezone`) changes under `SET` without the
+        // proxy tracking a custom shadow for it; only a dotted, customized
+        // name folds (ADR-062).
+        LiteralValue::SessionTerm(SessionTerm::CurrentSetting { name, .. }) => {
+            name.contains('.').then_some(true)
+        }
+        LiteralValue::SessionTerm(SessionTerm::CurrentUser | SessionTerm::SessionUser) => {
+            Some(true)
+        }
+        LiteralValue::String(_)
+        | LiteralValue::StringWithCast(..)
+        | LiteralValue::Integer(_)
+        | LiteralValue::Numeric(_)
+        | LiteralValue::Float(_)
+        | LiteralValue::Boolean(_)
+        | LiteralValue::Null
+        | LiteralValue::NullWithCast(_) => Some(false),
+        LiteralValue::Array(..) => None,
+    }
+}
+
+fn function_shape(function: Function<'_>) -> Option<bool> {
+    if !function_folds(function) {
+        return None;
+    }
+    let mut has_term = false;
+    for arg in function.args() {
+        has_term |= fragment_shape(arg)?;
+    }
+    Some(has_term)
+}
+
+/// Whether the call is one the fold evaluates: `coalesce` or `nullif`,
+/// unqualified.
+fn function_folds(function: Function<'_>) -> bool {
+    let name = function.name();
+    function.schema().is_none()
+        && (name.eq_ignore_ascii_case("coalesce") || name.eq_ignore_ascii_case("nullif"))
+}
+
+fn operator_shape(operator: Operator<'_>) -> Option<bool> {
+    let ScalarOp::Json(op) = operator.op() else {
+        return None;
+    };
+    if !matches!(
+        op,
+        JsonOp::Field | JsonOp::FieldText | JsonOp::Path | JsonOp::PathText
+    ) {
+        return None;
+    }
+    let left = fragment_shape(operator.left())?;
+    let right = fragment_shape(operator.right())?;
+    Some(left || right)
+}
+
 /// The single expression of a `SELECT <expr>` with no FROM and no other
 /// clause, the form the documented `(select auth.uid())` wrapper takes.
 pub(super) fn bare_select_item(query: Query<'_>) -> Option<Scalar<'_>> {
-    if query.ctes().next().is_some() || query.order_by().next().is_some() || query.has_limit() {
+    if !query_is_bare(query) {
         return None;
     }
     let Body::Select(select) = query.body() else {
         return None;
     };
-    if select.distinct()
-        || select.from().next().is_some()
-        || select.where_clause().is_some()
-        || select.group_by().next().is_some()
-        || select.having().is_some()
-    {
+    if !select_is_bare(select) {
         return None;
     }
     let mut items = select.items()?;
@@ -153,6 +159,21 @@ pub(super) fn bare_select_item(query: Query<'_>) -> Option<Scalar<'_>> {
         SelectItem::Expr(expr) => Some(expr.expr()),
         SelectItem::Star(_) => None,
     }
+}
+
+/// Whether nothing stands around the query's body: no CTE, ORDER BY or
+/// LIMIT.
+fn query_is_bare(query: Query<'_>) -> bool {
+    query.ctes().next().is_none() && query.order_by().next().is_none() && !query.has_limit()
+}
+
+/// Whether the SELECT is its item list alone.
+fn select_is_bare(select: Select<'_>) -> bool {
+    !select.distinct()
+        && select.from().next().is_none()
+        && select.where_clause().is_none()
+        && select.group_by().next().is_none()
+        && select.having().is_none()
 }
 
 #[cfg(test)]

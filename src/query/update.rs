@@ -10,7 +10,8 @@ use crate::cache::{SubqueryKind, UpdateQuerySource};
 use crate::catalog::TableMetadata;
 use crate::oid::Oid;
 use crate::query::ast::rope::{
-    Body, JoinQual, Query, Scalar, ScalarKind, Select, SelectItem, Source, Table, Where, WhereKind,
+    Body, Case, Function, JoinQual, Query, Scalar, ScalarKind, Select, SelectItem, Source, Table,
+    Where, WhereKind,
 };
 use crate::query::ast::{SubLinkType, UnaryOp};
 #[cfg(feature = "proxy")]
@@ -88,6 +89,43 @@ pub(crate) struct ReadRelation {
     pub(crate) ranges: Option<Vec<ReferenceRanges>>,
 }
 
+#[cfg(feature = "proxy")]
+impl ReadRelation {
+    /// One more reference to the relation: its ranges join the others', and
+    /// a reference the model can't project drops them all.
+    fn reference_record(&mut self, predicates: Option<Arc<RelationPredicates>>) {
+        match (predicates, &mut self.ranges) {
+            (Some(predicates), Some(references)) => {
+                references.push(predicates.ranges.clone());
+            }
+            (Some(_), None) => {}
+            (None, ranges) => *ranges = None,
+        }
+    }
+}
+
+/// Every base relation `bound` binds, with no reference recorded yet.
+#[cfg(feature = "proxy")]
+fn relations_seed(
+    bound: &ResolvedQuery,
+    columns: &HashMap<Oid, HashSet<EcoString>>,
+) -> HashMap<Oid, ReadRelation> {
+    let mut relations: HashMap<Oid, ReadRelation> = HashMap::new();
+    for slot in bound.bindings().slots() {
+        if let TableSlot::Base { table, .. } = slot {
+            relations
+                .entry(table.relation_oid)
+                .or_insert_with(|| ReadRelation {
+                    schema: table.schema.clone(),
+                    name: table.name.clone(),
+                    columns: columns.get(&table.relation_oid).cloned(),
+                    ranges: Some(Vec::new()),
+                });
+        }
+    }
+    relations
+}
+
 /// The base relations a read touches, by OID, for the read-after-write
 /// gate (PGC-542): the exact relations the writer resolved the read's names
 /// to, so same-named tables in different schemas stay apart. A reference's
@@ -111,30 +149,11 @@ impl ReadRelations {
     /// `columns` are the read's referenced columns per relation, as
     /// `privilege_needs` collects them.
     pub(crate) fn build(bound: &ResolvedQuery, columns: &HashMap<Oid, HashSet<EcoString>>) -> Self {
-        let mut relations: HashMap<Oid, ReadRelation> = HashMap::new();
-        for slot in bound.bindings().slots() {
-            if let TableSlot::Base { table, .. } = slot {
-                relations
-                    .entry(table.relation_oid)
-                    .or_insert_with(|| ReadRelation {
-                        schema: table.schema.clone(),
-                        name: table.name.clone(),
-                        columns: columns.get(&table.relation_oid).cloned(),
-                        ranges: Some(Vec::new()),
-                    });
-            }
-        }
+        let mut relations = relations_seed(bound, columns);
         let base = query_base_references(bound);
         for reference in base.references {
-            let Some(relation) = relations.get_mut(&reference.table.relation_oid) else {
-                continue;
-            };
-            match (reference.predicates, &mut relation.ranges) {
-                (Some(predicates), Some(references)) => {
-                    references.push(predicates.ranges.clone());
-                }
-                (Some(_), None) => {}
-                (None, ranges) => *ranges = None,
+            if let Some(relation) = relations.get_mut(&reference.table.relation_oid) {
+                relation.reference_record(reference.predicates);
             }
         }
         for table in base.uncovered {
@@ -260,28 +279,35 @@ fn query_branches_collect<'t>(
     match query.body() {
         Body::Select(select) => {
             branches.push((select, outer_source));
-            for source in select.from() {
-                source_branches_collect(source, branches, negated);
-            }
-            if let Some(where_clause) = select.where_clause() {
-                where_branches_collect(where_clause, branches, negated);
-            }
-            if let Some(having) = select.having() {
-                where_branches_collect(having, branches, negated);
-            }
-            if let Some(items) = select.items() {
-                for item in items {
-                    if let SelectItem::Expr(expr) = item {
-                        scalar_branches_collect(expr.expr(), branches);
-                    }
-                }
-            }
+            select_branches_collect(select, branches, negated);
         }
         Body::SetOp(set_op) => {
             query_branches_collect(set_op.left(), branches, outer_source, negated);
             query_branches_collect(set_op.right(), branches, outer_source, negated);
         }
         Body::Values(_) => {}
+    }
+}
+
+/// The subqueries of `select`'s own clauses.
+fn select_branches_collect<'t>(
+    select: Select<'t>,
+    branches: &mut Vec<(Select<'t>, UpdateQuerySource)>,
+    negated: bool,
+) {
+    for source in select.from() {
+        source_branches_collect(source, branches, negated);
+    }
+    if let Some(where_clause) = select.where_clause() {
+        where_branches_collect(where_clause, branches, negated);
+    }
+    if let Some(having) = select.having() {
+        where_branches_collect(having, branches, negated);
+    }
+    for item in select.items().into_iter().flatten() {
+        if let SelectItem::Expr(expr) = item {
+            scalar_branches_collect(expr.expr(), branches);
+        }
     }
 }
 
@@ -407,37 +433,8 @@ fn scalar_branches_collect<'t>(
 ) {
     match expr.kind() {
         ScalarKind::Column(_) | ScalarKind::Literal(_) | ScalarKind::Placeholder(_) => {}
-        ScalarKind::Function(function) => {
-            for arg in function.args() {
-                scalar_branches_collect(arg, branches);
-            }
-            for clause in function.agg_order() {
-                scalar_branches_collect(clause.expr(), branches);
-            }
-            if let Some(filter) = function.filter() {
-                where_branches_collect_as_scalar(filter, branches);
-            }
-            if let Some(over) = function.over() {
-                for partition in over.partition_by() {
-                    scalar_branches_collect(partition, branches);
-                }
-                for clause in over.order_by() {
-                    scalar_branches_collect(clause.expr(), branches);
-                }
-            }
-        }
-        ScalarKind::Case(case) => {
-            if let Some(arg) = case.arg() {
-                scalar_branches_collect(arg, branches);
-            }
-            for when in case.whens() {
-                where_branches_collect_as_scalar(when.condition(), branches);
-                scalar_branches_collect(when.result(), branches);
-            }
-            if let Some(default) = case.default() {
-                scalar_branches_collect(default, branches);
-            }
-        }
+        ScalarKind::Function(function) => function_branches_collect(function, branches),
+        ScalarKind::Case(case) => case_branches_collect(case, branches),
         ScalarKind::Operator(operator) => {
             scalar_branches_collect(operator.left(), branches);
             scalar_branches_collect(operator.right(), branches);
@@ -452,6 +449,42 @@ fn scalar_branches_collect<'t>(
             }
         }
         ScalarKind::TypeCast(cast) => scalar_branches_collect(cast.expr(), branches),
+    }
+}
+
+fn function_branches_collect<'t>(
+    function: Function<'t>,
+    branches: &mut Vec<(Select<'t>, UpdateQuerySource)>,
+) {
+    for arg in function.args() {
+        scalar_branches_collect(arg, branches);
+    }
+    for clause in function.agg_order() {
+        scalar_branches_collect(clause.expr(), branches);
+    }
+    if let Some(filter) = function.filter() {
+        where_branches_collect_as_scalar(filter, branches);
+    }
+    if let Some(over) = function.over() {
+        for partition in over.partition_by() {
+            scalar_branches_collect(partition, branches);
+        }
+        for clause in over.order_by() {
+            scalar_branches_collect(clause.expr(), branches);
+        }
+    }
+}
+
+fn case_branches_collect<'t>(case: Case<'t>, branches: &mut Vec<(Select<'t>, UpdateQuerySource)>) {
+    if let Some(arg) = case.arg() {
+        scalar_branches_collect(arg, branches);
+    }
+    for when in case.whens() {
+        where_branches_collect_as_scalar(when.condition(), branches);
+        scalar_branches_collect(when.result(), branches);
+    }
+    if let Some(default) = case.default() {
+        scalar_branches_collect(default, branches);
     }
 }
 
@@ -533,94 +566,98 @@ mod tests {
         tables
     }
 
-    /// Every base-table reference of a read contributes its own filters'
-    /// ranges under its table, whatever else the read does: an unrecognized
-    /// conjunct, a derived table, a join, a subquery, a set operation or a
-    /// CTE (its body once per reference to it). A table with an unfiltered
-    /// reference, a self-join's other side, is left out. The NULL-filled
-    /// side of an anti-join takes nothing from the WHERE (its `IS NULL`
-    /// holds on the padding) but does carry the preserved side's filter over
-    /// the ON equality: only a row matching a preserved row in the result
-    /// can change it (PGC-512).
     #[cfg(feature = "proxy")]
-    #[test]
-    fn test_read_ranges() {
-        let equal = |column: &str, value: i64| {
-            vec![(column.to_owned(), format!("Equal(Integer({value}))"))]
-        };
-        let expected = |tables: Vec<(&str, Vec<ReferenceLines>)>| {
-            let mut tables: ReadLines = tables
+    fn equal(column: &str, value: i64) -> ReferenceLines {
+        vec![(column.to_owned(), format!("Equal(Integer({value}))"))]
+    }
+
+    /// A read with the references expected of each of its tables.
+    #[cfg(feature = "proxy")]
+    type ReadCase = (&'static str, Vec<(&'static str, Vec<ReferenceLines>)>);
+
+    /// Each case's read has exactly the ranges listed for it, per table.
+    #[cfg(feature = "proxy")]
+    fn read_ranges_expect(cases: Vec<ReadCase>) {
+        for (sql, tables) in cases {
+            let mut expected: ReadLines = tables
                 .into_iter()
                 .map(|(table, mut references)| {
                     references.sort();
                     (table.to_owned(), references)
                 })
                 .collect();
-            tables.sort();
-            tables
-        };
-        let cases = [
+            expected.sort();
+            assert_eq!(read_ranges_of(sql), expected, "{sql}");
+        }
+    }
+
+    /// Every base-table reference of a read contributes its own filters'
+    /// ranges under its table, whatever else the read does: an unrecognized
+    /// conjunct, a derived table, a join or a subquery. A table with an
+    /// unfiltered reference, a self-join's other side, is left out. The
+    /// NULL-filled side of an anti-join takes nothing from the WHERE (its
+    /// `IS NULL` holds on the padding) but does carry the preserved side's
+    /// filter over the ON equality: only a row matching a preserved row in
+    /// the result can change it (PGC-512).
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn test_read_ranges() {
+        read_ranges_expect(vec![
             (
                 "SELECT * FROM t WHERE id = 5",
-                expected(vec![("t", vec![equal("id", 5)])]),
+                vec![("t", vec![equal("id", 5)])],
             ),
             (
                 "SELECT * FROM t WHERE id = 5 AND x + 1 = 2",
-                expected(vec![("t", vec![equal("id", 5)])]),
+                vec![("t", vec![equal("id", 5)])],
             ),
             (
                 "SELECT * FROM (SELECT * FROM t WHERE id = 1) d",
-                expected(vec![("t", vec![equal("id", 1)])]),
+                vec![("t", vec![equal("id", 1)])],
             ),
             (
                 "SELECT * FROM t JOIN u ON u.id = t.id WHERE t.id = 5",
-                expected(vec![
-                    ("t", vec![equal("id", 5)]),
-                    ("u", vec![equal("id", 5)]),
-                ]),
+                vec![("t", vec![equal("id", 5)]), ("u", vec![equal("id", 5)])],
             ),
             (
                 "SELECT * FROM t a JOIN t b ON b.id = a.x WHERE a.id = 5",
-                expected(vec![]),
+                vec![],
             ),
             (
                 "SELECT * FROM t WHERE id = 5 AND x IN (SELECT id FROM u WHERE id = 7)",
-                expected(vec![
-                    ("t", vec![equal("id", 5)]),
-                    ("u", vec![equal("id", 7)]),
-                ]),
+                vec![("t", vec![equal("id", 5)]), ("u", vec![equal("id", 7)])],
             ),
             (
                 "SELECT * FROM t LEFT JOIN u ON u.id = t.id WHERE u.id IS NULL AND t.id = 5",
-                expected(vec![
-                    ("t", vec![equal("id", 5)]),
-                    ("u", vec![equal("id", 5)]),
-                ]),
+                vec![("t", vec![equal("id", 5)]), ("u", vec![equal("id", 5)])],
             ),
             (
                 "SELECT * FROM t LEFT JOIN u ON u.id = t.x WHERE u.id IS NULL",
-                expected(vec![]),
+                vec![],
             ),
+        ]);
+    }
+
+    /// Each branch of a set operation contributes its references' ranges,
+    /// and a CTE body contributes once per reference to it.
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn test_read_ranges_across_branches() {
+        read_ranges_expect(vec![
             (
                 "SELECT id FROM t WHERE id = 1 UNION SELECT id FROM t WHERE id = 2",
-                expected(vec![("t", vec![equal("id", 1), equal("id", 2)])]),
+                vec![("t", vec![equal("id", 1), equal("id", 2)])],
             ),
             (
                 "SELECT id FROM t WHERE id = 1 EXCEPT SELECT id FROM u WHERE x = 2",
-                expected(vec![
-                    ("t", vec![equal("id", 1)]),
-                    ("u", vec![equal("x", 2)]),
-                ]),
+                vec![("t", vec![equal("id", 1)]), ("u", vec![equal("x", 2)])],
             ),
             (
                 "WITH c AS (SELECT id FROM t WHERE id = 1) \
                  SELECT id FROM c UNION ALL SELECT id FROM c",
-                expected(vec![("t", vec![equal("id", 1), equal("id", 1)])]),
+                vec![("t", vec![equal("id", 1), equal("id", 1)])],
             ),
-        ];
-        for (sql, expected) in cases {
-            assert_eq!(read_ranges_of(sql), expected, "{sql}");
-        }
+        ]);
     }
 
     /// Relations are keyed by OID, so two same-named tables in different
@@ -1059,167 +1096,74 @@ mod tests {
         );
     }
 
-    /// IN inside IN: every inner table is Inclusion.
+    /// A nested subquery's kind follows the negation it sits under.
     #[test]
-    fn test_update_query_source_nested_in_in() {
-        sources_expect(
-            "SELECT name FROM products \
-             WHERE store_id IN ( \
-                 SELECT id FROM stores \
-                 WHERE region_id IN ( \
-                     SELECT id FROM regions WHERE name = 'East' \
-                 ) \
-             )",
-            &[
-                ("products", FromClause),
-                (
-                    "stores",
-                    UpdateQuerySource::Subquery(SubqueryKind::Inclusion),
-                ),
-                (
-                    "regions",
-                    UpdateQuerySource::Subquery(SubqueryKind::Inclusion),
-                ),
-            ],
-        );
-    }
-
-    /// NOT IN inside IN: the outer IN isn't negated, so the inner NOT IN is
-    /// Exclusion.
-    #[test]
-    fn test_update_query_source_nested_not_in_inside_in() {
-        sources_expect(
-            "SELECT name FROM products \
-             WHERE store_id IN ( \
-                 SELECT id FROM stores \
-                 WHERE region_id NOT IN ( \
-                     SELECT region_id FROM excluded_regions \
-                 ) \
-             )",
-            &[
-                ("products", FromClause),
-                (
-                    "stores",
-                    UpdateQuerySource::Subquery(SubqueryKind::Inclusion),
-                ),
-                (
-                    "excluded_regions",
-                    UpdateQuerySource::Subquery(SubqueryKind::Exclusion),
-                ),
-            ],
-        );
-    }
-
-    /// IN inside NOT IN: the NOT IN sets negated, which the inner IN
-    /// inherits, flipping its Inclusion to Exclusion.
-    #[test]
-    fn test_update_query_source_nested_in_inside_not_in() {
-        sources_expect(
-            "SELECT name FROM products \
-             WHERE id NOT IN ( \
-                 SELECT product_id FROM blacklist \
-                 WHERE category_id IN ( \
-                     SELECT id FROM categories WHERE name = 'Restricted' \
-                 ) \
-             )",
-            &[
-                ("products", FromClause),
-                (
-                    "blacklist",
-                    UpdateQuerySource::Subquery(SubqueryKind::Exclusion),
-                ),
-                (
-                    "categories",
-                    UpdateQuerySource::Subquery(SubqueryKind::Exclusion),
-                ),
-            ],
-        );
-    }
-
-    /// NOT IN inside NOT IN: the double negation flips the inner table back
-    /// to Inclusion.
-    #[test]
-    fn test_update_query_source_nested_not_in_inside_not_in() {
-        sources_expect(
-            "SELECT name FROM products \
-             WHERE id NOT IN ( \
-                 SELECT product_id FROM blacklist \
-                 WHERE category_id NOT IN ( \
-                     SELECT id FROM excluded_categories \
-                 ) \
-             )",
-            &[
-                ("products", FromClause),
-                (
-                    "blacklist",
-                    UpdateQuerySource::Subquery(SubqueryKind::Exclusion),
-                ),
-                (
-                    "excluded_categories",
-                    UpdateQuerySource::Subquery(SubqueryKind::Inclusion),
-                ),
-            ],
-        );
+    fn test_update_query_source_nested_subqueries() {
+        const INCLUSION: UpdateQuerySource = UpdateQuerySource::Subquery(SubqueryKind::Inclusion);
+        const EXCLUSION: UpdateQuerySource = UpdateQuerySource::Subquery(SubqueryKind::Exclusion);
+        #[rustfmt::skip]
+        let cases: &[(&str, &[(&str, UpdateQuerySource)])] = &[
+            // IN inside IN: every inner table is Inclusion.
+            ("SELECT name FROM products WHERE store_id IN ( \
+                  SELECT id FROM stores WHERE region_id IN ( \
+                      SELECT id FROM regions WHERE name = 'East'))",
+             &[("products", FromClause), ("stores", INCLUSION), ("regions", INCLUSION)]),
+            // NOT IN inside IN: the outer IN isn't negated, so the inner
+            // NOT IN is Exclusion.
+            ("SELECT name FROM products WHERE store_id IN ( \
+                  SELECT id FROM stores WHERE region_id NOT IN ( \
+                      SELECT region_id FROM excluded_regions))",
+             &[("products", FromClause), ("stores", INCLUSION), ("excluded_regions", EXCLUSION)]),
+            // IN inside NOT IN: the NOT IN sets negated, which the inner IN
+            // inherits, flipping its Inclusion to Exclusion.
+            ("SELECT name FROM products WHERE id NOT IN ( \
+                  SELECT product_id FROM blacklist WHERE category_id IN ( \
+                      SELECT id FROM categories WHERE name = 'Restricted'))",
+             &[("products", FromClause), ("blacklist", EXCLUSION), ("categories", EXCLUSION)]),
+            // NOT IN inside NOT IN: the double negation flips the inner
+            // table back to Inclusion.
+            ("SELECT name FROM products WHERE id NOT IN ( \
+                  SELECT product_id FROM blacklist WHERE category_id NOT IN ( \
+                      SELECT id FROM excluded_categories))",
+             &[("products", FromClause), ("blacklist", EXCLUSION), ("excluded_categories", INCLUSION)]),
+        ];
+        for (sql, expected) in cases {
+            sources_expect(sql, expected);
+        }
     }
 
     // ==================== Outer Join Source Tests ====================
 
-    /// The preserved side is FromClause; the terminal optional side is
-    /// OuterJoinTerminal.
+    /// Each table of an outer join takes its source from its role.
     #[test]
-    fn test_update_query_source_terminal_left_join() {
-        sources_expect(
-            "SELECT a.id, b.name FROM a LEFT JOIN b ON a.id = b.a_id WHERE a.id = 1",
-            &[("a", FromClause), ("b", OuterJoinTerminal)],
-        );
-    }
-
-    /// An optional side mentioned above its join is OuterJoinOptional.
-    #[test]
-    fn test_update_query_source_non_terminal_left_join() {
-        sources_expect(
-            "SELECT * FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.status IS NULL",
-            &[("a", FromClause), ("b", OuterJoinOptional)],
-        );
-    }
-
-    /// `b` is non-terminal, its columns being in the outer LEFT JOIN's
-    /// condition; `c` appears only in its own ON, so it is terminal.
-    #[test]
-    fn test_update_query_source_chained_outer_joins() {
-        sources_expect(
-            "SELECT * FROM a LEFT JOIN b ON a.id = b.a_id LEFT JOIN c ON b.x = c.x WHERE a.id = 1",
-            &[
-                ("a", FromClause),
-                ("b", OuterJoinOptional),
-                ("c", OuterJoinTerminal),
-            ],
-        );
-    }
-
-    /// Both inner-joined tables are FromClause; the LEFT-joined `c` is the
-    /// terminal optional side.
-    #[test]
-    fn test_update_query_source_mixed_inner_left() {
-        sources_expect(
-            "SELECT * FROM a JOIN b ON a.id = b.a_id LEFT JOIN c ON b.id = c.b_id WHERE a.id = 1",
-            &[
-                ("a", FromClause),
-                ("b", FromClause),
-                ("c", OuterJoinTerminal),
-            ],
-        );
-    }
-
-    /// An inner join's ON above a LEFT join rejects NULL for `b`, which
-    /// reduces the LEFT join to an inner one, so `b` is maintained as an
-    /// inner-join table.
-    #[test]
-    fn test_update_query_source_reduced_by_inner_join() {
-        sources_expect(
-            "SELECT * FROM a LEFT JOIN b ON a.id = b.a_id JOIN c ON b.val = c.val WHERE a.id = 1",
-            &[("a", FromClause), ("b", FromClause), ("c", FromClause)],
-        );
+    fn test_update_query_source_outer_joins() {
+        #[rustfmt::skip]
+        let cases: &[(&str, &[(&str, UpdateQuerySource)])] = &[
+            // The preserved side is FromClause; the terminal optional side
+            // is OuterJoinTerminal.
+            ("SELECT a.id, b.name FROM a LEFT JOIN b ON a.id = b.a_id WHERE a.id = 1",
+             &[("a", FromClause), ("b", OuterJoinTerminal)]),
+            // An optional side mentioned above its join is OuterJoinOptional.
+            ("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.status IS NULL",
+             &[("a", FromClause), ("b", OuterJoinOptional)]),
+            // `b` is non-terminal, its columns being in the outer LEFT
+            // JOIN's condition; `c` appears only in its own ON, so it is
+            // terminal.
+            ("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id LEFT JOIN c ON b.x = c.x WHERE a.id = 1",
+             &[("a", FromClause), ("b", OuterJoinOptional), ("c", OuterJoinTerminal)]),
+            // Both inner-joined tables are FromClause; the LEFT-joined `c`
+            // is the terminal optional side.
+            ("SELECT * FROM a JOIN b ON a.id = b.a_id LEFT JOIN c ON b.id = c.b_id WHERE a.id = 1",
+             &[("a", FromClause), ("b", FromClause), ("c", OuterJoinTerminal)]),
+            // An inner join's ON above a LEFT join rejects NULL for `b`,
+            // which reduces the LEFT join to an inner one, so `b` is
+            // maintained as an inner-join table.
+            ("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id JOIN c ON b.val = c.val WHERE a.id = 1",
+             &[("a", FromClause), ("b", FromClause), ("c", FromClause)]),
+        ];
+        for (sql, expected) in cases {
+            sources_expect(sql, expected);
+        }
     }
 
     /// Each table reference's source, in FROM order, from its own outer-join

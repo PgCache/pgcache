@@ -119,64 +119,91 @@ fn bound_merge(slot: &mut Option<RangeBound>, side: BoundSide, candidate: RangeB
     }
 }
 
+/// A range decided before every constraint has been read.
+enum Settled {
+    Unknown,
+    Empty,
+}
+
+impl From<Settled> for ColumnRange {
+    fn from(settled: Settled) -> Self {
+        match settled {
+            Settled::Unknown => Self::Unknown,
+            Settled::Empty => Self::Empty,
+        }
+    }
+}
+
+/// A column's constraints sorted by what they say.
+#[derive(Default)]
+struct ConstraintParts<'a> {
+    comparisons: Vec<(BinaryOp, &'a ConstraintValue)>,
+    in_set: Option<&'a [ConstraintValue]>,
+    null_test: Option<NullTest>,
+}
+
+fn constraints_partition<'a>(
+    constraints: &[&'a TableConstraint],
+) -> Result<ConstraintParts<'a>, Settled> {
+    let mut parts = ConstraintParts::default();
+    for constraint in constraints {
+        match &constraint.kind {
+            ColumnConstraintKind::Comparison { op, value }
+            | ColumnConstraintKind::CastComparison { op, value, .. } => {
+                parts.comparisons.push((*op, value));
+            }
+            ColumnConstraintKind::AnyOf(values) => {
+                // Several sets on one column would intersect; rare enough
+                // to leave unknown.
+                if parts.in_set.replace(values.as_slice()).is_some() {
+                    return Err(Settled::Unknown);
+                }
+            }
+            ColumnConstraintKind::NullTest(test) => {
+                let previous = parts.null_test.replace(*test);
+                if previous.is_some_and(|existing| existing != *test) {
+                    return Err(Settled::Empty);
+                }
+            }
+        }
+    }
+    Ok(parts)
+}
+
+/// The range a NULL test decides on its own; `None` when the column's
+/// comparisons and set still have the say.
+fn null_test_range(null_test: Option<NullTest>, value_constrained: bool) -> Option<ColumnRange> {
+    match null_test {
+        // A comparison or set admits no NULL, so beside one nothing is left.
+        Some(NullTest::IsNull) if value_constrained => Some(ColumnRange::Empty),
+        Some(NullTest::IsNull) => Some(ColumnRange::Null),
+        // Every comparison already rejects NULL; alone it is the unbounded range.
+        Some(NullTest::IsNotNull) if !value_constrained => Some(ColumnRange::Range {
+            lower: None,
+            upper: None,
+            not_equal: Vec::new(),
+        }),
+        Some(NullTest::IsNotNull) | None => None,
+    }
+}
+
 /// Build a ColumnRange from all constraints on a single column.
 pub(crate) fn column_range_build(constraints: &[&TableConstraint]) -> ColumnRange {
     if constraints.is_empty() {
         return ColumnRange::Unconstrained;
     }
-
-    // Separate comparisons from in-sets
-    let mut comparisons: Vec<(BinaryOp, &ConstraintValue)> = Vec::new();
-    let mut in_set: Option<&[ConstraintValue]> = None;
-    let mut null_test: Option<NullTest> = None;
-
-    for tc in constraints {
-        match &tc.kind {
-            ColumnConstraintKind::Comparison { op, value }
-            | ColumnConstraintKind::CastComparison { op, value, .. } => {
-                comparisons.push((*op, value));
-            }
-            ColumnConstraintKind::AnyOf(values) => {
-                // Multiple AnyOf on same column: intersect sets
-                in_set = Some(match in_set {
-                    None => values.as_slice(),
-                    Some(_existing) => {
-                        // Rare case — for now treat as Unknown
-                        return ColumnRange::Unknown;
-                    }
-                });
-            }
-            ColumnConstraintKind::NullTest(test) => match null_test {
-                None => null_test = Some(*test),
-                Some(existing) if existing == *test => {}
-                Some(_) => return ColumnRange::Empty,
-            },
-        }
+    let parts = match constraints_partition(constraints) {
+        Ok(parts) => parts,
+        Err(settled) => return settled.into(),
+    };
+    let value_constrained = !parts.comparisons.is_empty() || parts.in_set.is_some();
+    if let Some(range) = null_test_range(parts.null_test, value_constrained) {
+        return range;
     }
-
-    let value_constrained = !comparisons.is_empty() || in_set.is_some();
-    match null_test {
-        // A comparison or set admits no NULL, so beside one nothing is left.
-        Some(NullTest::IsNull) if value_constrained => return ColumnRange::Empty,
-        Some(NullTest::IsNull) => return ColumnRange::Null,
-        // Every comparison already rejects NULL; alone it is the unbounded range.
-        Some(NullTest::IsNotNull) if !value_constrained => {
-            return ColumnRange::Range {
-                lower: None,
-                upper: None,
-                not_equal: Vec::new(),
-            };
-        }
-        Some(NullTest::IsNotNull) | None => {}
+    match parts.in_set {
+        Some(set_values) => in_set_range_build(set_values, &parts.comparisons),
+        None => comparison_range_build(&parts.comparisons),
     }
-
-    // If we have an in-set, integrate with any comparisons
-    if let Some(set_values) = in_set {
-        return in_set_range_build(set_values, &comparisons);
-    }
-
-    // No in-set — pure comparison logic
-    comparison_range_build(&comparisons)
 }
 
 /// Build a ColumnRange from an IN-set, optionally intersected with comparisons.
@@ -225,68 +252,52 @@ fn in_set_range_build(
             ref lower,
             ref upper,
             ref not_equal,
-        } => {
-            let mut iter = set_values
-                .iter()
-                .filter(|v| range_contains_value(RangeView::new(lower, upper, not_equal), v))
-                .cloned();
-            match iter.next() {
-                None => ColumnRange::Empty,
-                Some(first) => match iter.next() {
-                    None => ColumnRange::Equal(first),
-                    Some(second) => {
-                        let mut set: HashSet<ConstraintValue> = HashSet::from_iter([first, second]);
-                        set.extend(iter);
-                        ColumnRange::InSet(set)
-                    }
-                },
-            }
+        } => set_within_range(set_values, RangeView::new(lower, upper, not_equal)),
+    }
+}
+
+/// The values of `set_values` inside `range`: none is empty, one is that
+/// value, more are a set.
+fn set_within_range(set_values: &[ConstraintValue], range: RangeView<'_>) -> ColumnRange {
+    let mut within = set_values
+        .iter()
+        .filter(|value| range_contains_value(range, value))
+        .cloned();
+    match (within.next(), within.next()) {
+        (None, _) => ColumnRange::Empty,
+        (Some(first), None) => ColumnRange::Equal(first),
+        (Some(first), Some(second)) => {
+            let mut set: HashSet<ConstraintValue> = HashSet::from_iter([first, second]);
+            set.extend(within);
+            ColumnRange::InSet(set)
         }
     }
 }
 
-/// Build a ColumnRange from comparison-only constraints (no in-sets).
-fn comparison_range_build(comparisons: &[(BinaryOp, &ConstraintValue)]) -> ColumnRange {
-    if comparisons.is_empty() {
-        return ColumnRange::Unconstrained;
-    }
+/// A column's comparisons gathered by what each one bounds.
+#[derive(Default)]
+struct ComparisonFold<'a> {
+    equal: Option<&'a ConstraintValue>,
+    lower: Option<RangeBound>,
+    upper: Option<RangeBound>,
+    not_equal: Vec<ConstraintValue>,
+}
 
-    let mut equal_value: Option<&ConstraintValue> = None;
-    let mut lower: Option<RangeBound> = None;
-    let mut upper: Option<RangeBound> = None;
-    let mut not_equal: Vec<ConstraintValue> = Vec::new();
-
-    for &(op, value) in comparisons {
+impl<'a> ComparisonFold<'a> {
+    fn comparison_add(&mut self, op: BinaryOp, value: &'a ConstraintValue) -> Result<(), Settled> {
         if value.is_incomparable() {
-            return ColumnRange::Unknown;
+            return Err(Settled::Unknown);
         }
         match op {
-            BinaryOp::Equal => match equal_value {
-                None => equal_value = Some(value),
-                Some(existing) if *existing == *value => {} // duplicate
-                Some(_) => return ColumnRange::Empty,       // contradictory: = 5 AND = 3
-            },
+            BinaryOp::Equal => self.equal_add(value),
             BinaryOp::NotEqual => {
-                not_equal.push(value.clone());
+                self.not_equal.push(value.clone());
+                Ok(())
             }
-            BinaryOp::GreaterThan | BinaryOp::GreaterThanOrEqual => {
-                let candidate = RangeBound {
-                    value: value.clone(),
-                    inclusive: op == BinaryOp::GreaterThanOrEqual,
-                };
-                if !bound_merge(&mut lower, BoundSide::Lower, candidate) {
-                    return ColumnRange::Unknown;
-                }
-            }
-            BinaryOp::LessThan | BinaryOp::LessThanOrEqual => {
-                let candidate = RangeBound {
-                    value: value.clone(),
-                    inclusive: op == BinaryOp::LessThanOrEqual,
-                };
-                if !bound_merge(&mut upper, BoundSide::Upper, candidate) {
-                    return ColumnRange::Unknown;
-                }
-            }
+            BinaryOp::GreaterThan => self.bound_add(BoundSide::Lower, value, false),
+            BinaryOp::GreaterThanOrEqual => self.bound_add(BoundSide::Lower, value, true),
+            BinaryOp::LessThan => self.bound_add(BoundSide::Upper, value, false),
+            BinaryOp::LessThanOrEqual => self.bound_add(BoundSide::Upper, value, true),
             BinaryOp::And
             | BinaryOp::Or
             | BinaryOp::Like
@@ -298,49 +309,121 @@ fn comparison_range_build(comparisons: &[(BinaryOp, &ConstraintValue)]) -> Colum
             | BinaryOp::NotRegexMatch
             | BinaryOp::NotRegexIMatch
             | BinaryOp::IsDistinctFrom
-            | BinaryOp::IsNotDistinctFrom => return ColumnRange::Unknown,
+            | BinaryOp::IsNotDistinctFrom => Err(Settled::Unknown),
         }
     }
 
-    // If we have an equality, validate it against bounds and not-equals
-    if let Some(eq_val) = equal_value {
-        for (side, bound) in [(BoundSide::Lower, &lower), (BoundSide::Upper, &upper)] {
-            let Some(bound) = bound else { continue };
-            match value_satisfies(side, eq_val, bound) {
-                Some(true) => {}
-                Some(false) => return ColumnRange::Empty,
-                None => return ColumnRange::Unknown,
+    fn equal_add(&mut self, value: &'a ConstraintValue) -> Result<(), Settled> {
+        match self.equal {
+            None => {
+                self.equal = Some(value);
+                Ok(())
+            }
+            Some(existing) if *existing == *value => Ok(()),
+            // contradictory: = 5 AND = 3
+            Some(_) => Err(Settled::Empty),
+        }
+    }
+
+    fn bound_add(
+        &mut self,
+        side: BoundSide,
+        value: &ConstraintValue,
+        inclusive: bool,
+    ) -> Result<(), Settled> {
+        let slot = match side {
+            BoundSide::Lower => &mut self.lower,
+            BoundSide::Upper => &mut self.upper,
+        };
+        let candidate = RangeBound {
+            value: value.clone(),
+            inclusive,
+        };
+        if bound_merge(slot, side, candidate) {
+            Ok(())
+        } else {
+            Err(Settled::Unknown)
+        }
+    }
+
+    /// The single value `value` when the bounds and not-equals admit it.
+    fn equality_range(&self, value: &ConstraintValue) -> Result<ColumnRange, Settled> {
+        for (side, bound) in [
+            (BoundSide::Lower, &self.lower),
+            (BoundSide::Upper, &self.upper),
+        ] {
+            if let Some(bound) = bound {
+                bound_admits(side, value, bound)?;
             }
         }
-        if not_equal.contains(eq_val) {
-            return ColumnRange::Empty;
+        if self.not_equal.contains(value) {
+            return Err(Settled::Empty);
         }
-        return ColumnRange::Equal(eq_val.clone());
+        Ok(ColumnRange::Equal(value.clone()))
     }
 
-    // Check that bounds aren't contradictory (lower > upper)
-    if let (Some(lb), Some(ub)) = (&lower, &upper) {
-        match lb.value.value_order(&ub.value) {
-            Some(Ordering::Greater) => return ColumnRange::Empty,
-            Some(Ordering::Equal) => {
-                if !lb.inclusive || !ub.inclusive {
-                    return ColumnRange::Empty;
-                }
-                // Both inclusive at same value: degenerate range → single point
-                if not_equal.contains(&lb.value) {
-                    return ColumnRange::Empty;
-                }
-                return ColumnRange::Equal(lb.value.clone());
+    /// The interval between the bounds, once they are known not to cross.
+    fn bounds_range(self) -> Result<ColumnRange, Settled> {
+        if let (Some(lower), Some(upper)) = (&self.lower, &self.upper) {
+            match lower.value.value_order(&upper.value) {
+                Some(Ordering::Greater) => return Err(Settled::Empty),
+                Some(Ordering::Equal) => return bounds_point_range(lower, upper, &self.not_equal),
+                Some(Ordering::Less) => {}
+                None => return Err(Settled::Unknown),
             }
-            Some(Ordering::Less) => {} // valid range
-            None => return ColumnRange::Unknown,
         }
+        Ok(ColumnRange::Range {
+            lower: self.lower,
+            upper: self.upper,
+            not_equal: self.not_equal,
+        })
     }
+}
 
-    ColumnRange::Range {
-        lower,
-        upper,
-        not_equal,
+fn bound_admits(
+    side: BoundSide,
+    value: &ConstraintValue,
+    bound: &RangeBound,
+) -> Result<(), Settled> {
+    match value_satisfies(side, value, bound) {
+        Some(true) => Ok(()),
+        Some(false) => Err(Settled::Empty),
+        None => Err(Settled::Unknown),
+    }
+}
+
+/// Bounds meeting at one value: the single point when both include it and
+/// nothing excludes it.
+fn bounds_point_range(
+    lower: &RangeBound,
+    upper: &RangeBound,
+    not_equal: &[ConstraintValue],
+) -> Result<ColumnRange, Settled> {
+    if !lower.inclusive || !upper.inclusive {
+        return Err(Settled::Empty);
+    }
+    if not_equal.contains(&lower.value) {
+        return Err(Settled::Empty);
+    }
+    Ok(ColumnRange::Equal(lower.value.clone()))
+}
+
+/// Build a ColumnRange from comparison-only constraints (no in-sets).
+fn comparison_range_build(comparisons: &[(BinaryOp, &ConstraintValue)]) -> ColumnRange {
+    if comparisons.is_empty() {
+        return ColumnRange::Unconstrained;
+    }
+    comparisons_range(comparisons).unwrap_or_else(ColumnRange::from)
+}
+
+fn comparisons_range(comparisons: &[(BinaryOp, &ConstraintValue)]) -> Result<ColumnRange, Settled> {
+    let mut fold = ComparisonFold::default();
+    for &(op, value) in comparisons {
+        fold.comparison_add(op, value)?;
+    }
+    match fold.equal {
+        Some(value) => fold.equality_range(value),
+        None => fold.bounds_range(),
     }
 }
 

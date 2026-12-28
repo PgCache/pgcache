@@ -21,12 +21,14 @@ use crate::cache::CacheError;
 use crate::oid::{Oid, TypeOid};
 
 mod function;
+mod function_names;
 
-pub(crate) use function::is_settings_stable;
 pub use function::{
-    FUNCTION_CATALOG_SQL, FunctionCatalog, FunctionFacts, FunctionKind, FunctionRow,
-    FunctionVolatility, PathFunctions, SharedFunctionCatalog, is_sql_form, schema_is_builtin,
+    FUNCTION_CATALOG_SQL, FunctionCall, FunctionCatalog, FunctionFacts, FunctionKind, FunctionRow,
+    FunctionVolatility, PathFunctions, SharedFunctionCatalog,
 };
+pub(crate) use function_names::is_settings_stable;
+pub use function_names::{is_sql_form, schema_is_builtin};
 
 /// Column storage: sorted by position with O(1) name lookups.
 ///

@@ -221,22 +221,24 @@ fn integer_text_parse(text: &str) -> Option<i128> {
         Some(rest) => (true, rest),
         None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
     };
-    let prefixed = |prefixes: [&str; 2]| {
-        prefixes
-            .iter()
-            .find_map(|prefix| unsigned.strip_prefix(prefix))
-    };
-    let (radix, digits) = if let Some(rest) = prefixed(["0x", "0X"]) {
-        (16, rest)
-    } else if let Some(rest) = prefixed(["0o", "0O"]) {
-        (8, rest)
-    } else if let Some(rest) = prefixed(["0b", "0B"]) {
-        (2, rest)
-    } else {
-        (10, unsigned)
-    };
+    let (radix, digits) = radix_prefix_split(unsigned);
     let magnitude = digits_with_underscores_parse(digits, radix)?;
     Some(if negative { -magnitude } else { magnitude })
+}
+
+/// The radix a `0x`/`0o`/`0b` prefix names with the digits after it;
+/// decimal, and all of `unsigned`, without one.
+fn radix_prefix_split(unsigned: &str) -> (u32, &str) {
+    const PREFIXES: [(&str, &str, u32); 3] = [("0x", "0X", 16), ("0o", "0O", 8), ("0b", "0B", 2)];
+    PREFIXES
+        .iter()
+        .find_map(|(lower, upper, radix)| {
+            let rest = unsigned
+                .strip_prefix(lower)
+                .or_else(|| unsigned.strip_prefix(upper))?;
+            Some((*radix, rest))
+        })
+        .unwrap_or((10, unsigned))
 }
 
 /// `digits` in `radix` with single underscores between digits, as the
@@ -249,26 +251,25 @@ fn digits_with_underscores_parse(digits: &str, radix: u32) -> Option<i128> {
         Some(rest) if radix != 10 => rest,
         Some(_) | None => digits,
     };
-    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') {
+    if !underscores_sit_between(digits) {
         return None;
     }
     let mut value: i128 = 0;
-    let mut previous_underscore = false;
-    for c in digits.chars() {
-        if c == '_' {
-            if previous_underscore {
-                return None;
-            }
-            previous_underscore = true;
-            continue;
-        }
-        previous_underscore = false;
+    for c in digits.chars().filter(|c| *c != '_') {
         let digit = c.to_digit(radix)?;
         value = value
             .saturating_mul(i128::from(radix))
             .saturating_add(i128::from(digit));
     }
     Some(value)
+}
+
+/// Whether `digits` has a character at each end and no doubled underscore.
+fn underscores_sit_between(digits: &str) -> bool {
+    !(digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__"))
 }
 
 /// Whether `text` is a `numeric` input: a number as [`Decimal::parse`] reads
@@ -288,34 +289,40 @@ fn numeric_text_accepts(text: &str) -> bool {
 /// Whether `text` is a `uuid` input as `uuid_in` reads it: 32 hex digits,
 /// optionally in braces, a hyphen allowed after any group of four digits.
 fn uuid_text_accepts(text: &str) -> bool {
-    let inner = match text.strip_prefix('{') {
-        Some(rest) => match rest.strip_suffix('}') {
-            Some(inner) => inner,
-            None => return false,
-        },
-        None => text,
+    let Some(inner) = braces_strip(text) else {
+        return false;
     };
     let mut hex_digits = 0usize;
     let mut previous_hyphen = false;
     for c in inner.chars() {
         if c == '-' {
-            if previous_hyphen
-                || hex_digits == 0
-                || !hex_digits.is_multiple_of(4)
-                || hex_digits == 32
-            {
+            if previous_hyphen || !uuid_hyphen_follows(hex_digits) {
                 return false;
             }
             previous_hyphen = true;
-            continue;
-        }
-        previous_hyphen = false;
-        if !c.is_ascii_hexdigit() {
+        } else if c.is_ascii_hexdigit() {
+            previous_hyphen = false;
+            hex_digits += 1;
+        } else {
             return false;
         }
-        hex_digits += 1;
     }
     hex_digits == 32 && !previous_hyphen
+}
+
+/// `text` without the braces around it; `None` for an opening brace that is
+/// never closed.
+fn braces_strip(text: &str) -> Option<&str> {
+    match text.strip_prefix('{') {
+        Some(rest) => rest.strip_suffix('}'),
+        None => Some(text),
+    }
+}
+
+/// Whether a hyphen may follow `hex_digits` digits of a uuid: after a whole
+/// group of four, before the last.
+fn uuid_hyphen_follows(hex_digits: usize) -> bool {
+    hex_digits != 0 && hex_digits != 32 && hex_digits.is_multiple_of(4)
 }
 
 /// Extract the `YYYY-MM-DD` prefix of a postgres `timestamp` wire-text
@@ -341,16 +348,8 @@ fn timestamp_text_to_date(s: &str) -> Option<String> {
 /// `2024-13-99` returns true) — that's postgres's job at registration time.
 fn is_canonical_date_prefix(date_bytes: &[u8; 10]) -> bool {
     let [y0, y1, y2, y3, dash1, m0, m1, dash2, d0, d1] = *date_bytes;
-    y0.is_ascii_digit()
-        && y1.is_ascii_digit()
-        && y2.is_ascii_digit()
-        && y3.is_ascii_digit()
-        && dash1 == b'-'
-        && m0.is_ascii_digit()
-        && m1.is_ascii_digit()
-        && dash2 == b'-'
-        && d0.is_ascii_digit()
-        && d1.is_ascii_digit()
+    let digits = [y0, y1, y2, y3, m0, m1, d0, d1];
+    dash1 == b'-' && dash2 == b'-' && digits.iter().all(u8::is_ascii_digit)
 }
 
 /// Is `s` a canonical date literal — exactly `YYYY-MM-DD`, nothing else?
@@ -571,78 +570,76 @@ mod tests {
         );
     }
 
-    /// `numeric`, `bool` and `uuid` input rules; every other type is left to
-    /// origin.
+    /// `target` accepts every text of `accepted` and rejects every one of
+    /// `rejected`.
+    fn input_rules_expect(target: &CastTarget, accepted: &[&str], rejected: &[&str]) {
+        for text in accepted {
+            assert_eq!(cast_target_rejects_text(target, text), None, "{text}");
+        }
+        for text in rejected {
+            assert!(cast_target_rejects_text(target, text).is_some(), "{text}");
+        }
+    }
+
     #[test]
-    fn test_cast_target_rejects_text_for_numeric_bool_and_uuid() {
-        for accepted in [
-            "1.5",
-            ".5",
-            "5.",
-            "-0.25",
-            "1e5",
-            "1.5E-3",
-            "NaN",
-            "-Infinity",
-            "inf",
-            " 7 ",
-            "1_000.5",
-        ] {
-            assert_eq!(
-                cast_target_rejects_text(&CastTarget::Numeric, accepted),
-                None,
-                "{accepted}"
-            );
-        }
-        for rejected in ["abc", "", "1.2.3", "1e", "e5", ".", "1,5", "1.5 x"] {
-            assert!(
-                cast_target_rejects_text(&CastTarget::Numeric, rejected).is_some(),
-                "{rejected}"
-            );
-        }
-        for accepted in ["t", "TRUE", " yes ", "off", "0", "n"] {
-            assert_eq!(
-                cast_target_rejects_text(&CastTarget::Bool, accepted),
-                None,
-                "{accepted}"
-            );
-        }
-        for rejected in ["abc", "", "2", "ja"] {
-            assert!(
-                cast_target_rejects_text(&CastTarget::Bool, rejected).is_some(),
-                "{rejected}"
-            );
-        }
-        for accepted in [
-            "11111111-1111-1111-1111-111111111111",
-            "11111111111111111111111111111111",
-            "{11111111-1111-1111-1111-111111111111}",
-            "1111-1111-1111-1111-1111-1111-1111-1111",
-            "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
-        ] {
-            assert_eq!(
-                cast_target_rejects_text(&other("uuid"), accepted),
-                None,
-                "{accepted}"
-            );
-        }
-        for rejected in [
-            "ann",
-            "",
-            "11111111-1111-1111-1111-11111111111",
-            "11111111-1111-1111-1111-1111111111111",
-            "1111111-11111-1111-1111-111111111111",
-            "11111111--1111-1111-1111-111111111111",
-            "-11111111-1111-1111-1111-111111111111",
-            "11111111-1111-1111-1111-111111111111-",
-            "{11111111-1111-1111-1111-111111111111",
-            " 11111111-1111-1111-1111-111111111111",
-        ] {
-            assert!(
-                cast_target_rejects_text(&other("uuid"), rejected).is_some(),
-                "{rejected}"
-            );
-        }
+    fn test_cast_target_rejects_text_for_numeric() {
+        input_rules_expect(
+            &CastTarget::Numeric,
+            &[
+                "1.5",
+                ".5",
+                "5.",
+                "-0.25",
+                "1e5",
+                "1.5E-3",
+                "NaN",
+                "-Infinity",
+                "inf",
+                " 7 ",
+                "1_000.5",
+            ],
+            &["abc", "", "1.2.3", "1e", "e5", ".", "1,5", "1.5 x"],
+        );
+    }
+
+    #[test]
+    fn test_cast_target_rejects_text_for_bool() {
+        input_rules_expect(
+            &CastTarget::Bool,
+            &["t", "TRUE", " yes ", "off", "0", "n"],
+            &["abc", "", "2", "ja"],
+        );
+    }
+
+    #[test]
+    fn test_cast_target_rejects_text_for_uuid() {
+        input_rules_expect(
+            &other("uuid"),
+            &[
+                "11111111-1111-1111-1111-111111111111",
+                "11111111111111111111111111111111",
+                "{11111111-1111-1111-1111-111111111111}",
+                "1111-1111-1111-1111-1111-1111-1111-1111",
+                "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+            ],
+            &[
+                "ann",
+                "",
+                "11111111-1111-1111-1111-11111111111",
+                "11111111-1111-1111-1111-1111111111111",
+                "1111111-11111-1111-1111-111111111111",
+                "11111111--1111-1111-1111-111111111111",
+                "-11111111-1111-1111-1111-111111111111",
+                "11111111-1111-1111-1111-111111111111-",
+                "{11111111-1111-1111-1111-111111111111",
+                " 11111111-1111-1111-1111-111111111111",
+            ],
+        );
+    }
+
+    /// Every type without an input rule here is left to origin.
+    #[test]
+    fn test_cast_target_rejects_text_leaves_other_types_to_origin() {
         for (target, text) in [
             (CastTarget::Text, "anything"),
             (CastTarget::Date, "not a date"),

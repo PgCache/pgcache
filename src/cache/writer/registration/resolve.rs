@@ -26,7 +26,7 @@ use crate::cache::types::{AliasResolution, ReadFacts, SharedQueryShape, SharedRe
 use crate::cache::update_query::{UpdateQueries, UpdateQuery};
 use crate::cache::writer::core::WriterCore;
 use crate::cache::{CacheError, CacheResult, MapIntoReport, ReportExt};
-use crate::catalog::{FunctionRow, PathFunctions, is_sql_form};
+use crate::catalog::{FunctionCall, FunctionCatalog, FunctionRow, PathFunctions, is_sql_form};
 use crate::oid::{FunctionOid, Oid};
 use crate::query::Fingerprint;
 use crate::query::ast::rope::{Body, NodeKind, QueryTree};
@@ -160,25 +160,7 @@ async fn functions_resolve(
     inlined: &[InlinedCall],
 ) -> CacheResult<Vec<FunctionOid>> {
     let catalog = core.function_catalog.load_full();
-    let mut oids = Vec::new();
-    for call in inlined {
-        let mut on_path = catalog.on_path(
-            call.schema.as_deref(),
-            &call.name,
-            call.arg_count,
-            search_path,
-        );
-        match (on_path.next(), on_path.next()) {
-            (Some(row), None) if row.oid == call.oid && catalog.inlined_call_is_current(call) => {
-                oids.push(row.oid);
-            }
-            _ => {
-                return Err(function_refusal(CacheError::FunctionInlinedElsewhere {
-                    function: call.name.clone(),
-                }));
-            }
-        }
-    }
+    let mut oids = inlined_calls_resolve(&catalog, inlined, search_path)?;
     for node in tree.nodes() {
         let NodeKind::Function {
             schema,
@@ -192,9 +174,12 @@ async fn functions_resolve(
         if schema.is_none() && is_sql_form(name) {
             continue;
         }
-        let candidates: Vec<&FunctionRow> = catalog
-            .on_path(schema.as_deref(), name, *arg_count, search_path)
-            .collect();
+        let call = FunctionCall {
+            schema: schema.as_deref(),
+            name,
+            arg_count: *arg_count,
+        };
+        let candidates: Vec<&FunctionRow> = catalog.on_path(call, search_path).collect();
         if candidates.is_empty() {
             return Err(function_refusal(CacheError::FunctionUnknown {
                 function: name.clone(),
@@ -227,6 +212,35 @@ async fn functions_resolve(
     })?;
     oids.sort_unstable();
     oids.dedup();
+    Ok(oids)
+}
+
+/// The oid of each inlined call, each still naming on `search_path` the
+/// function and definition it was inlined from.
+fn inlined_calls_resolve(
+    catalog: &FunctionCatalog,
+    inlined: &[InlinedCall],
+    search_path: &[&str],
+) -> CacheResult<Vec<FunctionOid>> {
+    let mut oids = Vec::new();
+    for call in inlined {
+        let named = FunctionCall {
+            schema: call.schema.as_deref(),
+            name: &call.name,
+            arg_count: call.arg_count,
+        };
+        let mut on_path = catalog.on_path(named, search_path);
+        match (on_path.next(), on_path.next()) {
+            (Some(row), None) if row.oid == call.oid && catalog.inlined_call_is_current(call) => {
+                oids.push(row.oid);
+            }
+            _ => {
+                return Err(function_refusal(CacheError::FunctionInlinedElsewhere {
+                    function: call.name.clone(),
+                }));
+            }
+        }
+    }
     Ok(oids)
 }
 

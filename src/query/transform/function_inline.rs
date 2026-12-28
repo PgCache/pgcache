@@ -185,33 +185,10 @@ pub fn function_body_parse(
     let Some(source) = &row.source else {
         return Err(FunctionBodyError::NoSqlBody);
     };
-    if row.kind != FunctionKind::Function {
-        return Err(FunctionBodyError::NotPlainFunction);
-    }
-    if row.volatility == FunctionVolatility::Volatile {
-        return Err(FunctionBodyError::Volatile);
-    }
-    if row.security_definer {
-        return Err(FunctionBodyError::SecurityDefiner);
-    }
-    if source.has_config {
-        return Err(FunctionBodyError::SetsConfiguration);
-    }
-    if row.returns_set {
-        return Err(FunctionBodyError::ReturnsSet);
-    }
-    if row.variadic || row.default_count > 0 {
-        return Err(FunctionBodyError::VariadicOrDefaulted);
+    if let Some(refusal) = declaration_refusal(row, source) {
+        return Err(refusal);
     }
     let arg_count = usize::from(row.arg_count);
-    if source.strict && arg_count > 0 {
-        return Err(FunctionBodyError::StrictWithArguments);
-    }
-    if source.arg_types.len() != arg_count
-        || (!source.arg_names.is_empty() && source.arg_names.len() != arg_count)
-    {
-        return Err(FunctionBodyError::ArityMismatch);
-    }
     let parameter_casts = source
         .arg_types
         .iter()
@@ -244,6 +221,46 @@ pub fn function_body_parse(
         parameter_casts,
         return_cast,
     })
+}
+
+/// The first rule `row`'s declaration breaks, before its body is read.
+fn declaration_refusal(row: &FunctionRow, source: &FunctionSource) -> Option<FunctionBodyError> {
+    let arg_count = usize::from(row.arg_count);
+    let rules = [
+        (
+            row.kind != FunctionKind::Function,
+            FunctionBodyError::NotPlainFunction,
+        ),
+        (
+            row.volatility == FunctionVolatility::Volatile,
+            FunctionBodyError::Volatile,
+        ),
+        (row.security_definer, FunctionBodyError::SecurityDefiner),
+        (source.has_config, FunctionBodyError::SetsConfiguration),
+        (row.returns_set, FunctionBodyError::ReturnsSet),
+        (
+            row.variadic || row.default_count > 0,
+            FunctionBodyError::VariadicOrDefaulted,
+        ),
+        (
+            source.strict && arg_count > 0,
+            FunctionBodyError::StrictWithArguments,
+        ),
+        (
+            !parameter_lists_match(source, arg_count),
+            FunctionBodyError::ArityMismatch,
+        ),
+    ];
+    rules
+        .into_iter()
+        .find_map(|(broken, refusal)| broken.then_some(refusal))
+}
+
+/// Whether the declared types, and the names when there are any, number
+/// `arg_count`.
+fn parameter_lists_match(source: &FunctionSource, arg_count: usize) -> bool {
+    source.arg_types.len() == arg_count
+        && (source.arg_names.is_empty() || source.arg_names.len() == arg_count)
 }
 
 /// The body text as one statement: surrounding whitespace and a trailing
@@ -636,13 +653,7 @@ mod tests {
         }
     }
 
-    fn function(
-        oid: u32,
-        schema: &str,
-        name: &str,
-        volatility: FunctionVolatility,
-        source: FunctionSource,
-    ) -> FunctionRow {
+    fn stable(oid: u32, schema: &str, name: &str, source: FunctionSource) -> FunctionRow {
         FunctionRow {
             oid: FunctionOid::from_raw(oid),
             schema: EcoString::from(schema),
@@ -650,7 +661,7 @@ mod tests {
             arg_count: u16::try_from(source.arg_types.len()).unwrap_or(0),
             default_count: 0,
             variadic: false,
-            volatility,
+            volatility: FunctionVolatility::Stable,
             language: EcoString::from("sql"),
             security_definer: false,
             returns_set: false,
@@ -662,15 +673,19 @@ mod tests {
         }
     }
 
-    fn stable(oid: u32, schema: &str, name: &str, source: FunctionSource) -> FunctionRow {
-        function(oid, schema, name, FunctionVolatility::Stable, source)
+    fn immutable(oid: u32, schema: &str, name: &str, source: FunctionSource) -> FunctionRow {
+        FunctionRow {
+            volatility: FunctionVolatility::Immutable,
+            ..stable(oid, schema, name, source)
+        }
     }
 
     /// Supabase's `auth.uid()` as shipped, with its own `::uuid`.
     const AUTH_UID: &str = "\n  select coalesce(\n    nullif(current_setting('request.jwt.claim.sub', true), ''),\n    (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')\n  )::uuid\n";
 
-    fn catalog() -> FunctionCatalog {
-        FunctionCatalog::from_rows(vec![
+    /// The functions whose body is one expression.
+    fn expression_rows() -> Vec<FunctionRow> {
+        vec![
             stable(20_001, "auth", "uid", source(AUTH_UID, &[], "uuid")),
             stable(
                 20_002,
@@ -682,13 +697,32 @@ mod tests {
                     "integer",
                 ),
             ),
-            function(
+            immutable(
                 20_003,
                 "public",
                 "double_it",
-                FunctionVolatility::Immutable,
                 source(" SELECT $1 * 2; ", &["integer"], "integer"),
             ),
+            stable(
+                20_006,
+                "public",
+                "self_ref",
+                source("select self_ref()", &[], "integer"),
+            ),
+            immutable(
+                20_010,
+                "public",
+                "square",
+                source("select $1 * $1", &["integer"], "integer"),
+            ),
+            stable(20_008, "a", "pick", source("select 1", &[], "integer")),
+            stable(20_009, "b", "pick", source("select 2", &[], "integer")),
+        ]
+    }
+
+    /// The functions whose body reads a table.
+    fn table_rows() -> Vec<FunctionRow> {
+        vec![
             stable(
                 20_004,
                 "public",
@@ -710,12 +744,6 @@ mod tests {
                 ),
             ),
             stable(
-                20_006,
-                "public",
-                "self_ref",
-                source("select self_ref()", &[], "integer"),
-            ),
-            stable(
                 20_011,
                 "public",
                 "docs_over",
@@ -724,13 +752,6 @@ mod tests {
                     &["bigint"],
                     "bigint",
                 ),
-            ),
-            function(
-                20_010,
-                "public",
-                "square",
-                FunctionVolatility::Immutable,
-                source("select $1 * $1", &["integer"], "integer"),
             ),
             stable(
                 20_007,
@@ -742,9 +763,13 @@ mod tests {
                     "bigint",
                 ),
             ),
-            stable(20_008, "a", "pick", source("select 1", &[], "integer")),
-            stable(20_009, "b", "pick", source("select 2", &[], "integer")),
-        ])
+        ]
+    }
+
+    fn catalog() -> FunctionCatalog {
+        let mut rows = expression_rows();
+        rows.extend(table_rows());
+        FunctionCatalog::from_rows(rows)
     }
 
     fn inline(sql: &str) -> (String, Vec<InlinedCall>) {
@@ -933,73 +958,96 @@ mod tests {
         assert_eq!(calls[0].oid, FunctionOid::from_raw(20_008));
     }
 
-    /// The eligibility rules, one refusal each.
-    #[test]
-    fn test_body_rules() {
-        let ok = stable(
+    /// A function every rule accepts.
+    fn accepted_row() -> FunctionRow {
+        stable(
             1,
             "public",
             "f",
             source("select $1 + 1", &["integer"], "integer"),
-        );
-        assert!(parse(&ok).is_ok());
-        let refused = |row: FunctionRow| parse(&row).expect_err("refused");
-        assert_eq!(
-            refused(FunctionRow {
-                source: None,
-                ..ok.clone()
-            }),
-            FunctionBodyError::NoSqlBody
-        );
-        assert_eq!(
-            refused(FunctionRow {
-                volatility: FunctionVolatility::Volatile,
-                ..ok.clone()
-            }),
-            FunctionBodyError::Volatile
-        );
-        assert_eq!(
-            refused(FunctionRow {
-                security_definer: true,
-                ..ok.clone()
-            }),
-            FunctionBodyError::SecurityDefiner
-        );
-        assert_eq!(
-            refused(FunctionRow {
-                returns_set: true,
-                ..ok.clone()
-            }),
-            FunctionBodyError::ReturnsSet
-        );
-        assert_eq!(
-            refused(FunctionRow {
-                default_count: 1,
-                ..ok.clone()
-            }),
-            FunctionBodyError::VariadicOrDefaulted
-        );
-        assert_eq!(
-            refused(FunctionRow {
-                kind: FunctionKind::Window,
-                ..ok.clone()
-            }),
-            FunctionBodyError::NotPlainFunction
-        );
-        let with = |source: FunctionSource| FunctionRow {
+        )
+    }
+
+    /// The accepted function with `source` for its body and parameters.
+    fn row_with(source: FunctionSource) -> FunctionRow {
+        FunctionRow {
             arg_count: u16::try_from(source.arg_types.len()).unwrap_or(0),
             source: Some(source),
-            ..ok.clone()
-        };
+            ..accepted_row()
+        }
+    }
+
+    fn refusal(row: &FunctionRow) -> FunctionBodyError {
+        parse(row).expect_err("refused")
+    }
+
+    /// The rules on the function's `pg_proc` row, one refusal each.
+    #[test]
+    fn test_body_rules_refuse_by_row() {
+        let ok = accepted_row();
+        assert!(parse(&ok).is_ok());
+        let cases = [
+            (
+                FunctionRow {
+                    source: None,
+                    ..ok.clone()
+                },
+                FunctionBodyError::NoSqlBody,
+            ),
+            (
+                FunctionRow {
+                    volatility: FunctionVolatility::Volatile,
+                    ..ok.clone()
+                },
+                FunctionBodyError::Volatile,
+            ),
+            (
+                FunctionRow {
+                    security_definer: true,
+                    ..ok.clone()
+                },
+                FunctionBodyError::SecurityDefiner,
+            ),
+            (
+                FunctionRow {
+                    returns_set: true,
+                    ..ok.clone()
+                },
+                FunctionBodyError::ReturnsSet,
+            ),
+            (
+                FunctionRow {
+                    default_count: 1,
+                    ..ok.clone()
+                },
+                FunctionBodyError::VariadicOrDefaulted,
+            ),
+            (
+                FunctionRow {
+                    kind: FunctionKind::Window,
+                    ..ok
+                },
+                FunctionBodyError::NotPlainFunction,
+            ),
+        ];
+        for (row, expected) in cases {
+            assert_eq!(refusal(&row), expected);
+        }
+    }
+
+    /// The rules on how the function is declared: strictness, its own
+    /// settings, its types.
+    #[test]
+    fn test_body_rules_refuse_by_declaration() {
         assert_eq!(
-            refused(with(FunctionSource {
+            refusal(&row_with(FunctionSource {
                 strict: true,
                 ..source("select $1 + 1", &["integer"], "integer")
             })),
             FunctionBodyError::StrictWithArguments
         );
         assert!(
-            parse(&with(FunctionSource {
+            parse(&row_with(FunctionSource {
                 strict: true,
                 ..source("select 1", &[], "integer")
             }))
@@ -1007,53 +1055,72 @@ mod tests {
             "strict without arguments has no NULL to test"
         );
         assert_eq!(
-            refused(with(FunctionSource {
+            refusal(&row_with(FunctionSource {
                 has_config: true,
                 ..source("select 1", &[], "integer")
             })),
             FunctionBodyError::SetsConfiguration
         );
         assert_eq!(
-            refused(with(source("select $1", &["anyelement"], "anyelement"))),
+            refusal(&row_with(source(
+                "select $1",
+                &["anyelement"],
+                "anyelement"
+            ))),
             FunctionBodyError::PolymorphicType {
                 type_name: EcoString::from("anyelement")
             }
         );
-        assert_eq!(
-            refused(with(source("select 1; select 2", &[], "integer"))),
-            FunctionBodyError::NotSingleSelect
-        );
-        assert_eq!(
-            refused(with(source("insert into t values (1)", &[], "integer"))),
-            FunctionBodyError::NotSingleSelect
-        );
-        assert_eq!(
-            refused(with(source("select 1, 2", &[], "integer"))),
-            FunctionBodyError::NotOneColumn
-        );
-        assert_eq!(
-            refused(with(source("select n from t limit 2", &[], "integer"))),
-            FunctionBodyError::LimitNotOne
-        );
-        assert!(parse(&with(source("select n from t limit 1", &[], "integer"))).is_ok());
-        assert_eq!(
-            refused(with(source("select $2", &["integer"], "integer"))),
-            FunctionBodyError::UndeclaredParameter
-        );
-        assert_eq!(
-            refused(with(source("select col + 1", &[], "integer"))),
-            FunctionBodyError::ColumnWithoutFrom
-        );
+    }
+
+    /// The rules on the body's statement, one refusal each.
+    #[test]
+    fn test_body_rules_refuse_by_statement() {
+        let cases: [(&str, &[&str], FunctionBodyError); 6] = [
+            (
+                "select 1; select 2",
+                &[],
+                FunctionBodyError::NotSingleSelect,
+            ),
+            (
+                "insert into t values (1)",
+                &[],
+                FunctionBodyError::NotSingleSelect,
+            ),
+            ("select 1, 2", &[], FunctionBodyError::NotOneColumn),
+            (
+                "select n from t limit 2",
+                &[],
+                FunctionBodyError::LimitNotOne,
+            ),
+            (
+                "select $2",
+                &["integer"],
+                FunctionBodyError::UndeclaredParameter,
+            ),
+            ("select col + 1", &[], FunctionBodyError::ColumnWithoutFrom),
+        ];
+        for (text, arg_types, expected) in cases {
+            let row = row_with(source(text, arg_types, "integer"));
+            assert_eq!(refusal(&row), expected, "{text}");
+        }
+        assert!(parse(&row_with(source("select n from t limit 1", &[], "integer"))).is_ok());
+    }
+
+    /// A parameter's name stands for it only in a FROM-less body, and a
+    /// parameter read twice is recorded as repeated.
+    #[test]
+    fn test_body_rules_for_parameters() {
         let named = |text: &str| FunctionSource {
             arg_names: vec![EcoString::from("x")],
             ..source(text, &["integer"], "integer")
         };
-        assert!(parse(&with(named("select x + 1"))).is_ok());
+        assert!(parse(&row_with(named("select x + 1"))).is_ok());
         assert_eq!(
-            refused(with(named("select n from t where n = x"))),
+            refusal(&row_with(named("select n from t where n = x"))),
             FunctionBodyError::NamedParameterWithFrom
         );
-        let repeated = parse(&with(source(
+        let repeated = parse(&row_with(source(
             "select $1 * $1 + $2",
             &["integer", "integer"],
             "integer",
@@ -1065,11 +1132,10 @@ mod tests {
     /// A named parameter in a FROM-less body is the argument.
     #[test]
     fn test_named_parameter_is_substituted() {
-        let catalog = FunctionCatalog::from_rows(vec![function(
+        let catalog = FunctionCatalog::from_rows(vec![immutable(
             1,
             "public",
             "twice",
-            FunctionVolatility::Immutable,
             FunctionSource {
                 arg_names: vec![EcoString::from("x")],
                 ..source("SELECT x * 2", &["integer"], "integer")

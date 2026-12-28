@@ -16,8 +16,8 @@ use serde_json::Value as Json;
 use super::session_terms::{FoldedTerm, SessionTermContext, SessionTermError, term_value};
 use super::term_fold::bare_select_item;
 use crate::query::ast::rope::{
-    NodeKind, NodeRef, QueryTree, Remap, Replacement, Replacements, Scalar, ScalarKind,
-    TreeBuilder, TypeCast, View, WhereSubquery,
+    Function, NodeKind, NodeRef, Operator, QueryTree, Remap, Replacement, Replacements, Scalar,
+    ScalarKind, TreeBuilder, TypeCast, View, WhereSubquery,
 };
 use crate::query::ast::{JsonOp, LiteralValue, NodeId, ScalarOp};
 use crate::query::cast::{CastTarget, cast_target_deparse, cast_target_rejects_text};
@@ -172,69 +172,11 @@ fn scalar_term_fold(
 
 fn fold(expr: Scalar<'_>, context: &SessionTermContext) -> Result<Folded, TermFoldError> {
     match expr.kind() {
-        ScalarKind::Literal(literal) => match literal.value() {
-            LiteralValue::SessionTerm(term) => Ok(Folded::Literal(term_value(term, context)?)),
-            LiteralValue::Array(..) => Err(unfoldable("a parameter")),
-            value @ (LiteralValue::String(_)
-            | LiteralValue::StringWithCast(..)
-            | LiteralValue::Integer(_)
-            | LiteralValue::Numeric(_)
-            | LiteralValue::Float(_)
-            | LiteralValue::Boolean(_)
-            | LiteralValue::Null
-            | LiteralValue::NullWithCast(_)) => Ok(Folded::Literal(value.clone())),
-        },
+        ScalarKind::Literal(literal) => literal_fold(literal.value(), context),
         ScalarKind::Placeholder(_) => Err(unfoldable("a parameter")),
         ScalarKind::TypeCast(cast) => cast_fold(cast, context),
-        ScalarKind::Function(function) => {
-            let name = function.name();
-            if name.eq_ignore_ascii_case("coalesce") {
-                for arg in function.args() {
-                    let value = fold(arg, context)?;
-                    if !is_null(&value) {
-                        return Ok(value);
-                    }
-                }
-                Ok(Folded::Literal(LiteralValue::Null))
-            } else if name.eq_ignore_ascii_case("nullif") {
-                let mut args = function.args();
-                let (Some(first), Some(second)) = (args.next(), args.next()) else {
-                    return Err(unfoldable("nullif takes two arguments"));
-                };
-                let first = fold(first, context)?;
-                let second = fold(second, context)?;
-                if is_null(&first) {
-                    return Ok(first);
-                }
-                // Only two plain strings compare as text; a cast operand
-                // compares in its own type, which origin decides.
-                match (text_of(&first), text_of(&second)) {
-                    (Some(a), Some(b)) if a == b => Ok(Folded::Literal(LiteralValue::Null)),
-                    (Some(_), Some(_)) => Ok(first),
-                    _ => Err(unfoldable("nullif over values that are not plain text")),
-                }
-            } else {
-                Err(unfoldable("a function call"))
-            }
-        }
-        ScalarKind::Operator(operator) => {
-            let ScalarOp::Json(op) = operator.op() else {
-                return Err(unfoldable("an arithmetic operator"));
-            };
-            // The access operators are strict: a NULL document or key is NULL.
-            let document = fold(operator.left(), context)?;
-            if is_null(&document) {
-                return Ok(Folded::Literal(LiteralValue::Null));
-            }
-            let Folded::Json(document) = document else {
-                return Err(unfoldable("json access on a value that is not json"));
-            };
-            let key = fold(operator.right(), context)?;
-            if is_null(&key) {
-                return Ok(Folded::Literal(LiteralValue::Null));
-            }
-            json_access(op, &document, &key)
-        }
+        ScalarKind::Function(function) => function_fold(function, context),
+        ScalarKind::Operator(operator) => json_operator_fold(operator, context),
         ScalarKind::Subquery(subquery) => match bare_select_item(subquery.query()) {
             Some(item) => fold(item, context),
             None => Err(unfoldable("a subquery with a FROM clause")),
@@ -243,6 +185,95 @@ fn fold(expr: Scalar<'_>, context: &SessionTermContext) -> Result<Folded, TermFo
         ScalarKind::Case(_) => Err(unfoldable("a CASE expression")),
         ScalarKind::Array(_) => Err(unfoldable("an array")),
     }
+}
+
+fn literal_fold(
+    value: &LiteralValue,
+    context: &SessionTermContext,
+) -> Result<Folded, TermFoldError> {
+    match value {
+        LiteralValue::SessionTerm(term) => Ok(Folded::Literal(term_value(term, context)?)),
+        LiteralValue::Array(..) => Err(unfoldable("a parameter")),
+        value @ (LiteralValue::String(_)
+        | LiteralValue::StringWithCast(..)
+        | LiteralValue::Integer(_)
+        | LiteralValue::Numeric(_)
+        | LiteralValue::Float(_)
+        | LiteralValue::Boolean(_)
+        | LiteralValue::Null
+        | LiteralValue::NullWithCast(_)) => Ok(Folded::Literal(value.clone())),
+    }
+}
+
+fn function_fold(
+    function: Function<'_>,
+    context: &SessionTermContext,
+) -> Result<Folded, TermFoldError> {
+    let name = function.name();
+    if name.eq_ignore_ascii_case("coalesce") {
+        coalesce_fold(function, context)
+    } else if name.eq_ignore_ascii_case("nullif") {
+        nullif_fold(function, context)
+    } else {
+        Err(unfoldable("a function call"))
+    }
+}
+
+fn coalesce_fold(
+    function: Function<'_>,
+    context: &SessionTermContext,
+) -> Result<Folded, TermFoldError> {
+    for arg in function.args() {
+        let value = fold(arg, context)?;
+        if !is_null(&value) {
+            return Ok(value);
+        }
+    }
+    Ok(Folded::Literal(LiteralValue::Null))
+}
+
+fn nullif_fold(
+    function: Function<'_>,
+    context: &SessionTermContext,
+) -> Result<Folded, TermFoldError> {
+    let mut args = function.args();
+    let (Some(first), Some(second)) = (args.next(), args.next()) else {
+        return Err(unfoldable("nullif takes two arguments"));
+    };
+    let first = fold(first, context)?;
+    let second = fold(second, context)?;
+    if is_null(&first) {
+        return Ok(first);
+    }
+    // Only two plain strings compare as text; a cast operand compares in
+    // its own type, which origin decides.
+    match (text_of(&first), text_of(&second)) {
+        (Some(a), Some(b)) if a == b => Ok(Folded::Literal(LiteralValue::Null)),
+        (Some(_), Some(_)) => Ok(first),
+        _ => Err(unfoldable("nullif over values that are not plain text")),
+    }
+}
+
+fn json_operator_fold(
+    operator: Operator<'_>,
+    context: &SessionTermContext,
+) -> Result<Folded, TermFoldError> {
+    let ScalarOp::Json(op) = operator.op() else {
+        return Err(unfoldable("an arithmetic operator"));
+    };
+    // The access operators are strict: a NULL document or key is NULL.
+    let document = fold(operator.left(), context)?;
+    if is_null(&document) {
+        return Ok(Folded::Literal(LiteralValue::Null));
+    }
+    let Folded::Json(document) = document else {
+        return Err(unfoldable("json access on a value that is not json"));
+    };
+    let key = fold(operator.right(), context)?;
+    if is_null(&key) {
+        return Ok(Folded::Literal(LiteralValue::Null));
+    }
+    json_access(op, &document, &key)
 }
 
 fn cast_fold(cast: TypeCast<'_>, context: &SessionTermContext) -> Result<Folded, TermFoldError> {
@@ -292,84 +323,24 @@ fn cast_fold(cast: TypeCast<'_>, context: &SessionTermContext) -> Result<Folded,
     }
 }
 
-/// `document op key`: field access by text key or array index, path access
-/// by a `{a,b}` text path, as json (`->`, `#>`) or as text (`->>`, `#>>`).
-/// A missing field is SQL NULL, as on origin; a json null is a json value
-/// to `->` and `#>` and SQL NULL to the text forms. A negative index counts
-/// from the end on origin and is left to it.
-fn json_access(op: JsonOp, document: &Json, key: &Folded) -> Result<Folded, TermFoldError> {
-    let found = match op {
-        JsonOp::Field | JsonOp::FieldText => match key {
-            Folded::Literal(LiteralValue::String(name) | LiteralValue::StringWithCast(name, _)) => {
-                document.get(name.as_str())
-            }
-            Folded::Literal(LiteralValue::Integer(index)) => {
-                if *index < 0 {
-                    return Err(unfoldable("a negative json index"));
-                }
-                usize::try_from(*index)
-                    .ok()
-                    .and_then(|index| document.get(index))
-            }
-            Folded::Literal(_) | Folded::Json(_) => {
-                return Err(unfoldable("a json key that is not a literal"));
-            }
-        },
-        JsonOp::Path | JsonOp::PathText => {
-            let Folded::Literal(LiteralValue::String(path) | LiteralValue::StringWithCast(path, _)) =
-                key
-            else {
-                return Err(unfoldable("a json path that is not a literal"));
-            };
-            let mut current = Some(document);
-            for step in text_array_elements(path)? {
-                current = match current {
-                    Some(value @ Json::Array(_)) => {
-                        if step.parse::<i64>().is_ok_and(|index| index < 0) {
-                            return Err(unfoldable("a negative json index"));
-                        }
-                        step.parse::<usize>()
-                            .ok()
-                            .and_then(|index| value.get(index))
-                    }
-                    Some(value @ Json::Object(_)) => value.get(step),
-                    Some(Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_)) | None => {
-                        None
-                    }
-                };
-            }
-            current
-        }
-        JsonOp::Contains
-        | JsonOp::ContainedBy
-        | JsonOp::HasKey
-        | JsonOp::HasAnyKey
-        | JsonOp::HasAllKeys
-        | JsonOp::PathExists
-        | JsonOp::PathMatch
-        | JsonOp::Concat
-        | JsonOp::DeletePath => return Err(unfoldable("a json operator other than access")),
-    };
-    let Some(value) = found else {
-        return Ok(Folded::Literal(LiteralValue::Null));
-    };
+/// How an access operator finds its value in the document.
+enum JsonLookup {
+    Field,
+    Path,
+}
+
+/// What an access operator hands back: the json value, or its text.
+enum JsonForm {
+    Json,
+    Text,
+}
+
+fn json_access_shape(op: JsonOp) -> Result<(JsonLookup, JsonForm), TermFoldError> {
     match op {
-        JsonOp::Field | JsonOp::Path => Ok(Folded::Json(value.clone())),
-        JsonOp::FieldText | JsonOp::PathText => match value {
-            Json::Null => Ok(Folded::Literal(LiteralValue::Null)),
-            Json::String(text) => Ok(Folded::Literal(LiteralValue::String(text.as_str().into()))),
-            Json::Bool(flag) => Ok(Folded::Literal(LiteralValue::String(
-                if *flag { "true" } else { "false" }.into(),
-            ))),
-            // An integer renders the same in json and jsonb; a decimal or
-            // exponent form does not (jsonb normalises it to numeric).
-            Json::Number(number) if number.is_i64() || number.is_u64() => Ok(Folded::Literal(
-                LiteralValue::String(number.to_string().into()),
-            )),
-            Json::Number(_) | Json::Array(_) | Json::Object(_) => {
-                Err(unfoldable("a json value whose text form origin renders"))
-            }
-        },
+        JsonOp::Field => Ok((JsonLookup::Field, JsonForm::Json)),
+        JsonOp::FieldText => Ok((JsonLookup::Field, JsonForm::Text)),
+        JsonOp::Path => Ok((JsonLookup::Path, JsonForm::Json)),
+        JsonOp::PathText => Ok((JsonLookup::Path, JsonForm::Text)),
         JsonOp::Contains
         | JsonOp::ContainedBy
         | JsonOp::HasKey
@@ -379,6 +350,96 @@ fn json_access(op: JsonOp, document: &Json, key: &Folded) -> Result<Folded, Term
         | JsonOp::PathMatch
         | JsonOp::Concat
         | JsonOp::DeletePath => Err(unfoldable("a json operator other than access")),
+    }
+}
+
+/// `document op key`: field access by text key or array index, path access
+/// by a `{a,b}` text path, as json (`->`, `#>`) or as text (`->>`, `#>>`).
+/// A missing field is SQL NULL, as on origin; a json null is a json value
+/// to `->` and `#>` and SQL NULL to the text forms. A negative index counts
+/// from the end on origin and is left to it.
+fn json_access(op: JsonOp, document: &Json, key: &Folded) -> Result<Folded, TermFoldError> {
+    let (lookup, form) = json_access_shape(op)?;
+    let found = match lookup {
+        JsonLookup::Field => json_field_find(document, key)?,
+        JsonLookup::Path => json_path_find(document, key)?,
+    };
+    let Some(value) = found else {
+        return Ok(Folded::Literal(LiteralValue::Null));
+    };
+    match form {
+        JsonForm::Json => Ok(Folded::Json(value.clone())),
+        JsonForm::Text => json_text_render(value),
+    }
+}
+
+fn json_field_find<'a>(
+    document: &'a Json,
+    key: &Folded,
+) -> Result<Option<&'a Json>, TermFoldError> {
+    match key {
+        Folded::Literal(LiteralValue::String(name) | LiteralValue::StringWithCast(name, _)) => {
+            Ok(document.get(name.as_str()))
+        }
+        Folded::Literal(LiteralValue::Integer(index)) => {
+            if *index < 0 {
+                return Err(unfoldable("a negative json index"));
+            }
+            Ok(usize::try_from(*index)
+                .ok()
+                .and_then(|index| document.get(index)))
+        }
+        Folded::Literal(_) | Folded::Json(_) => Err(unfoldable("a json key that is not a literal")),
+    }
+}
+
+fn json_path_find<'a>(document: &'a Json, key: &Folded) -> Result<Option<&'a Json>, TermFoldError> {
+    let Folded::Literal(LiteralValue::String(path) | LiteralValue::StringWithCast(path, _)) = key
+    else {
+        return Err(unfoldable("a json path that is not a literal"));
+    };
+    let mut current = Some(document);
+    for step in text_array_elements(path)? {
+        current = match current {
+            Some(value) => json_path_step(value, step)?,
+            None => None,
+        };
+    }
+    Ok(current)
+}
+
+fn json_path_step<'a>(value: &'a Json, step: &str) -> Result<Option<&'a Json>, TermFoldError> {
+    match value {
+        Json::Array(_) => {
+            if step.parse::<i64>().is_ok_and(|index| index < 0) {
+                return Err(unfoldable("a negative json index"));
+            }
+            Ok(step
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| value.get(index)))
+        }
+        Json::Object(_) => Ok(value.get(step)),
+        Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_) => Ok(None),
+    }
+}
+
+/// The text `->>` and `#>>` give for `value`, where json and jsonb agree.
+fn json_text_render(value: &Json) -> Result<Folded, TermFoldError> {
+    match value {
+        Json::Null => Ok(Folded::Literal(LiteralValue::Null)),
+        Json::String(text) => Ok(Folded::Literal(LiteralValue::String(text.as_str().into()))),
+        Json::Bool(flag) => Ok(Folded::Literal(LiteralValue::String(
+            if *flag { "true" } else { "false" }.into(),
+        ))),
+        // An integer renders the same in json and jsonb; a decimal or
+        // exponent form does not (jsonb normalises it to numeric).
+        Json::Number(number) if number.is_i64() || number.is_u64() => Ok(Folded::Literal(
+            LiteralValue::String(number.to_string().into()),
+        )),
+        Json::Number(_) | Json::Array(_) | Json::Object(_) => {
+            Err(unfoldable("a json value whose text form origin renders"))
+        }
     }
 }
 

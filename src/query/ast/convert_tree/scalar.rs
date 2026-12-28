@@ -302,13 +302,7 @@ unsafe fn current_setting_term(
     name: &str,
 ) -> Result<Option<SessionTerm>, AstError> {
     unsafe {
-        if !name.eq_ignore_ascii_case("current_setting")
-            || schema.is_some_and(|schema| schema != "pg_catalog")
-            || (*func_call).agg_star
-            || !(*func_call).over.is_null()
-            || !(*func_call).agg_filter.is_null()
-            || !list_is_empty((*func_call).agg_order)
-        {
+        if !current_setting_call_is_plain(func_call, schema, name) {
             return Ok(None);
         }
         let mut args = list_nodes((*func_call).args);
@@ -318,17 +312,44 @@ unsafe fn current_setting_term(
         let Some(LiteralValue::String(setting)) = const_literal_peeled(first)? else {
             return Ok(None);
         };
-        let missing_ok = match second {
-            None => false,
-            Some(arg) => match const_literal_peeled(arg)? {
-                Some(LiteralValue::Boolean(missing_ok)) => missing_ok,
-                _ => return Ok(None),
-            },
+        let Some(missing_ok) = missing_ok_read(second)? else {
+            return Ok(None);
         };
         Ok(Some(SessionTerm::CurrentSetting {
             name: setting,
             missing_ok,
         }))
+    }
+}
+
+/// Whether the call is `current_setting` itself, called plainly: no `*`,
+/// window, FILTER or aggregate ORDER BY.
+unsafe fn current_setting_call_is_plain(
+    func_call: *const pg::FuncCall,
+    schema: Option<&str>,
+    name: &str,
+) -> bool {
+    unsafe {
+        name.eq_ignore_ascii_case("current_setting")
+            && schema.is_none_or(|schema| schema == "pg_catalog")
+            && !(*func_call).agg_star
+            && (*func_call).over.is_null()
+            && (*func_call).agg_filter.is_null()
+            && list_is_empty((*func_call).agg_order)
+    }
+}
+
+/// The `missing_ok` argument: false when left out, `None` when it is
+/// anything but a boolean constant.
+unsafe fn missing_ok_read(arg: Option<NodePtr>) -> Result<Option<bool>, AstError> {
+    unsafe {
+        let Some(arg) = arg else {
+            return Ok(Some(false));
+        };
+        match const_literal_peeled(arg)? {
+            Some(LiteralValue::Boolean(missing_ok)) => Ok(Some(missing_ok)),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -449,10 +470,7 @@ unsafe fn literal_fold(node: NodePtr) -> Result<Option<LiteralValue>, AstError> 
             pg::NodeTag_T_A_Const => Ok(Some(const_value_extract(cast::<pg::A_Const>(node))?)),
             pg::NodeTag_T_A_Expr => {
                 let aexpr = cast::<pg::A_Expr>(node);
-                if (*aexpr).kind != pg::A_Expr_Kind_AEXPR_OP
-                    || (*aexpr).lexpr.is_null()
-                    || (*aexpr).rexpr.is_null()
-                {
+                if !aexpr_is_binary_operator(aexpr) {
                     return Ok(None);
                 }
                 let Some(op) =
@@ -470,6 +488,15 @@ unsafe fn literal_fold(node: NodePtr) -> Result<Option<LiteralValue>, AstError> 
             }
             _ => Ok(None),
         }
+    }
+}
+
+/// Whether `aexpr` is a plain operator with both of its operands.
+unsafe fn aexpr_is_binary_operator(aexpr: *const pg::A_Expr) -> bool {
+    unsafe {
+        (*aexpr).kind == pg::A_Expr_Kind_AEXPR_OP
+            && !(*aexpr).lexpr.is_null()
+            && !(*aexpr).rexpr.is_null()
     }
 }
 
