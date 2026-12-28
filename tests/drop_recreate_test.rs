@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use tokio::task::JoinHandle;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::util::{TestContext, assert_proxy_rows_match_origin, metrics_delta, result_rows};
 
@@ -271,6 +273,34 @@ struct ReaderStats {
     errors: Vec<String>,
 }
 
+impl ReaderStats {
+    /// Record one read of the join. Between a round's two transactions
+    /// origin reports the table missing, which is not a failure.
+    fn read_record(
+        &mut self,
+        read: Result<Vec<SimpleQueryMessage>, tokio_postgres::Error>,
+        shape: RoundShape,
+    ) {
+        self.reads += 1;
+        match read {
+            Ok(messages) => match stress_result_check(&result_rows(&messages)) {
+                Ok(round) => *self.rounds_seen.entry(round).or_default() += 1,
+                Err(e) => self.errors.push(e),
+            },
+            Err(e)
+                if shape == RoundShape::SeparateTransactions
+                    && e.code() == Some(&SqlState::UNDEFINED_TABLE) =>
+            {
+                self.undefined_table += 1;
+            }
+            Err(e) => self.errors.push(format!(
+                "{:?}: {e}",
+                e.as_db_error().map(|db| db.code().code().to_owned())
+            )),
+        }
+    }
+}
+
 /// Readers hammer the join from their own sessions while the table is
 /// dropped and recreated round after round. No read may fail or return a
 /// result that mixes rounds, and once the stream settles the cache must
@@ -304,6 +334,54 @@ async fn test_drop_recreate_stress_separate_transactions_under_cdc_lag() -> Resu
     drop_recreate_stress(&[LAG_ENV], RoundShape::SeparateTransactions).await
 }
 
+/// Read the join on `client` until `stop` is set.
+fn stress_reader_spawn(
+    client: Client,
+    stop: Arc<AtomicBool>,
+    shape: RoundShape,
+) -> JoinHandle<ReaderStats> {
+    tokio::spawn(async move {
+        let mut stats = ReaderStats::default();
+        while !stop.load(Ordering::Relaxed) {
+            stats.read_record(client.simple_query(JOIN).await, shape);
+        }
+        stats
+    })
+}
+
+/// Replace `books` on origin round after round.
+async fn stress_rounds_run(origin: &Client, shape: RoundShape) -> Result<(), Error> {
+    for round in 1..=STRESS_ROUNDS {
+        for batch in stress_round_sql(round, shape) {
+            origin.batch_execute(&batch).await.map_err(Error::other)?;
+            if shape == RoundShape::SeparateTransactions {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis((round as u64 * 37) % 120)).await;
+    }
+    Ok(())
+}
+
+/// Join the readers, report what each saw, and return their failures.
+async fn reader_errors_collect(
+    readers: Vec<JoinHandle<ReaderStats>>,
+) -> Result<Vec<String>, Error> {
+    let mut errors = Vec::new();
+    for reader in readers {
+        let stats = reader.await.map_err(Error::other)?;
+        eprintln!(
+            "reader: {} reads, rounds seen {:?}, {} undefined_table, {} errors",
+            stats.reads,
+            stats.rounds_seen,
+            stats.undefined_table,
+            stats.errors.len()
+        );
+        errors.extend(stats.errors);
+    }
+    Ok(errors)
+}
+
 async fn drop_recreate_stress(env: &[(&str, &str)], shape: RoundShape) -> Result<(), Error> {
     let mut ctx = TestContext::setup_fault(env).await?;
     ctx.origin
@@ -325,44 +403,10 @@ async fn drop_recreate_stress(env: &[(&str, &str)], shape: RoundShape) -> Result
     let mut readers = Vec::with_capacity(STRESS_READERS);
     for _ in 0..STRESS_READERS {
         let client = ctx.proxy_client_connect().await?;
-        let stop = Arc::clone(&stop);
-        readers.push(tokio::spawn(async move {
-            let mut stats = ReaderStats::default();
-            while !stop.load(Ordering::Relaxed) {
-                stats.reads += 1;
-                match client.simple_query(JOIN).await {
-                    Ok(messages) => match stress_result_check(&result_rows(&messages)) {
-                        Ok(round) => *stats.rounds_seen.entry(round).or_default() += 1,
-                        Err(e) => stats.errors.push(e),
-                    },
-                    Err(e)
-                        if shape == RoundShape::SeparateTransactions
-                            && e.code() == Some(&SqlState::UNDEFINED_TABLE) =>
-                    {
-                        stats.undefined_table += 1;
-                    }
-                    Err(e) => stats.errors.push(format!(
-                        "{:?}: {e}",
-                        e.as_db_error().map(|db| db.code().code().to_owned())
-                    )),
-                }
-            }
-            stats
-        }));
+        readers.push(stress_reader_spawn(client, Arc::clone(&stop), shape));
     }
 
-    for round in 1..=STRESS_ROUNDS {
-        for batch in stress_round_sql(round, shape) {
-            ctx.origin
-                .batch_execute(&batch)
-                .await
-                .map_err(Error::other)?;
-            if shape == RoundShape::SeparateTransactions {
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis((round as u64 * 37) % 120)).await;
-    }
+    stress_rounds_run(&ctx.origin, shape).await?;
     // Under lag the drop signals are still queued here: keep reading while
     // they apply.
     ctx.cdc_apply_settle_with_timeout(Duration::from_secs(10))
@@ -371,18 +415,7 @@ async fn drop_recreate_stress(env: &[(&str, &str)], shape: RoundShape) -> Result
         .await?;
     stop.store(true, Ordering::Relaxed);
 
-    let mut errors = Vec::new();
-    for reader in readers {
-        let stats = reader.await.map_err(Error::other)?;
-        eprintln!(
-            "reader: {} reads, rounds seen {:?}, {} undefined_table, {} errors",
-            stats.reads,
-            stats.rounds_seen,
-            stats.undefined_table,
-            stats.errors.len()
-        );
-        errors.extend(stats.errors);
-    }
+    let mut errors = reader_errors_collect(readers).await?;
     let delta = metrics_delta(&before, &ctx.metrics().await?);
     eprintln!(
         "stress: hits={} misses={} cache_errors={} invalidations={}",

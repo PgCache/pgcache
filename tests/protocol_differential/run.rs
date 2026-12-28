@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
 use crate::script::{
-    Batch, Message, Name, Parameter, Portal, SLOTS, Script, SessionSql, SimpleQuery, Sql,
+    Batch, Flight, Message, Name, Parameter, Portal, SLOTS, Script, SessionSql, SimpleQuery, Sql,
 };
 use crate::util::{
     TestContext, WireClient, WireMessage, bind_portal_message_build, close_message_build,
@@ -157,6 +157,66 @@ struct Replay {
     early: Option<(usize, String)>,
 }
 
+impl Replay {
+    fn group(&self, group: usize) -> &[WireMessage] {
+        self.groups.get(group).map_or(&[], Vec::as_slice)
+    }
+
+    fn early_at(&self, group: usize) -> Option<&str> {
+        note_at(&self.early, group)
+    }
+
+    fn held_at(&self, group: usize) -> Option<&str> {
+        note_at(&self.held, group)
+    }
+
+    /// Whether the connection stopped answering in `group`.
+    fn stuck_at(&self, group: usize) -> bool {
+        self.stuck && group + 1 == self.groups.len()
+    }
+}
+
+/// What `note` says of `group`, when that is the group it is about.
+fn note_at(note: &Option<(usize, String)>, group: usize) -> Option<&str> {
+    note.as_ref()
+        .filter(|(at, _)| *at == group)
+        .map(|(_, what)| what.as_str())
+}
+
+/// The script's flights as the client writes them: each flight with the ones
+/// pipelined behind it.
+fn flight_units(flights: &[Flight]) -> Vec<Vec<&Flight>> {
+    let mut units: Vec<Vec<&Flight>> = Vec::new();
+    for flight in flights {
+        match units.last_mut() {
+            Some(unit) if flight.pipelined => unit.push(flight),
+            _ => units.push(vec![flight]),
+        }
+    }
+    units
+}
+
+fn unit_messages<'a>(unit: &'a [&'a Flight]) -> impl Iterator<Item = &'a Message> {
+    unit.iter().flat_map(|flight| &flight.messages)
+}
+
+async fn unit_write(
+    client: &mut WireClient,
+    unit: &[&Flight],
+    values: Values,
+) -> Result<(), Error> {
+    let mut bytes = Vec::new();
+    for message in unit_messages(unit) {
+        bytes.push(values.message_encode(message)?);
+    }
+    client.messages_write(&bytes).await
+}
+
+/// A ReadyForQuery outside a transaction block.
+fn ready_idle(message: &WireMessage) -> bool {
+    message.tag == b'Z' && message.body == *b"I"
+}
+
 /// What a reply-producing message is answered with last, or the error that
 /// ends the group's replies until its Sync.
 fn reply_ends(tag: u8) -> bool {
@@ -199,9 +259,7 @@ impl Reader {
         match message {
             Message::Sync | Message::Query(_) => {
                 let answered = self.read_until(client, |tag, _| tag == b'Z').await;
-                self.groups.push(std::mem::take(&mut self.current));
-                self.owed = 0;
-                self.errored = false;
+                self.group_close();
                 answered
             }
             Message::Flush => {
@@ -255,31 +313,82 @@ impl Reader {
     /// Watch for replies while the client has asked for none. Origin sends
     /// ahead of a Flush or Sync only what an error flushes out.
     async fn silence_watch(&mut self, client: &mut WireClient) {
-        let mut unasked = String::new();
-        let mut error_flushed = false;
+        let mut unasked = Vec::new();
         while let Ok(Ok(message)) = timeout(SILENCE_WINDOW, client.message_read()).await {
-            let tag = message.tag;
-            if asynchronous(tag) {
+            if asynchronous(message.tag) {
                 continue;
             }
-            if !unasked.is_empty() {
-                unasked.push(' ');
-            }
-            unasked.push(char::from(tag));
-            error_flushed |= tag == b'E';
-            self.errored |= tag == b'E';
-            if reply_ends(tag) {
-                self.owed = self.owed.saturating_sub(1);
-            }
-            self.current.push(message);
-            if tag == b'Z' {
-                self.groups.push(std::mem::take(&mut self.current));
-                self.owed = 0;
-                self.errored = false;
+            unasked.push(message.tag);
+            self.unasked_record(message);
+        }
+        self.early_note(&unasked);
+    }
+
+    /// Take a reply nothing asked for into the replay.
+    fn unasked_record(&mut self, message: WireMessage) {
+        let tag = message.tag;
+        self.errored |= tag == b'E';
+        if reply_ends(tag) {
+            self.owed = self.owed.saturating_sub(1);
+        }
+        self.current.push(message);
+        if tag == b'Z' {
+            self.group_close();
+        }
+    }
+
+    /// Keep the first replies sent unasked that no error flushed out.
+    fn early_note(&mut self, unasked: &[u8]) {
+        let early = !unasked.is_empty() && !unasked.contains(&b'E');
+        if early && self.early.is_none() {
+            let tags: Vec<String> = unasked
+                .iter()
+                .map(|tag| char::from(*tag).to_string())
+                .collect();
+            self.early = Some((self.groups.len(), tags.join(" ")));
+        }
+    }
+
+    fn group_close(&mut self) {
+        self.groups.push(std::mem::take(&mut self.current));
+        self.owed = 0;
+        self.errored = false;
+    }
+
+    /// Read the replies to a unit the client wrote at once, then watch for
+    /// more when its last message asked for none. `false` when the
+    /// connection stops answering.
+    async fn unit_read(&mut self, client: &mut WireClient, unit: &[&Flight]) -> bool {
+        for message in unit_messages(unit) {
+            if !self.message_read(client, message).await {
+                return false;
             }
         }
-        if !unasked.is_empty() && !error_flushed && self.early.is_none() {
-            self.early = Some((self.groups.len(), unasked));
+        let asked_for_all = unit
+            .last()
+            .and_then(|flight| flight.messages.last())
+            .is_none_or(Message::ends_group);
+        if !asked_for_all {
+            self.silence_watch(client).await;
+        }
+        true
+    }
+
+    /// Whether every reply is in and the last group ended outside a block.
+    fn at_rest(&self) -> bool {
+        self.current.is_empty()
+            && self.owed == 0
+            && self
+                .groups
+                .last()
+                .and_then(|group| group.last())
+                .is_some_and(ready_idle)
+    }
+
+    /// Take what the proxy sends, unasked, after a script's last reply.
+    async fn trailing_read(&mut self, client: &mut WireClient) {
+        if let Ok(Ok(unasked)) = timeout(TRAILING_TIMEOUT, client.message_read()).await {
+            self.current.push(unasked);
         }
     }
 
@@ -292,6 +401,27 @@ impl Reader {
             stuck,
             held: None,
             early: self.early,
+        }
+    }
+}
+
+/// A script's replay in progress on one connection.
+struct Run<'a> {
+    client: &'a mut WireClient,
+    /// Origin's backend behind the connection, when it is the proxy's.
+    origin_pid: Option<i32>,
+    reader: Reader,
+    /// The first group origin's backend was left holding something at.
+    held: Option<(usize, String)>,
+}
+
+impl<'a> Run<'a> {
+    fn new(client: &'a mut WireClient, origin_pid: Option<i32>) -> Self {
+        Self {
+            client,
+            origin_pid,
+            reader: Reader::new(),
+            held: None,
         }
     }
 }
@@ -435,58 +565,60 @@ impl fmt::Display for Divergence {
 
 fn replays_compare(expected: &Replay, actual: &Replay) -> Option<Divergence> {
     let groups = expected.groups.len().max(actual.groups.len());
-    for group in 0..groups {
-        let empty = Vec::new();
-        let want = expected.groups.get(group).unwrap_or(&empty);
-        let got = actual.groups.get(group).unwrap_or(&empty);
-        if let Some((early_group, early)) = &actual.early
-            && *early_group == group
-        {
-            return Some(Divergence::Early {
-                group,
+    (0..groups)
+        .find_map(|group| group_compare(expected, actual, group))
+        .or_else(|| {
+            let (group, early) = actual.early.as_ref()?;
+            Some(Divergence::Early {
+                group: *group,
                 actual: early.clone(),
-            });
-        }
-        let last = group + 1 == actual.groups.len();
-        if actual.stuck && last {
-            return Some(Divergence::Stuck {
-                group,
-                expected: tags_render(want),
-                actual: tags_render(got),
-            });
-        }
-        let want: Vec<WireMessage> = want.iter().map(message_normalize).collect();
-        let got: Vec<WireMessage> = got.iter().map(message_normalize).collect();
-        if want != got {
-            let (expected, actual) = (tags_render(&want), tags_render(&got));
-            let differing = (expected == actual)
-                .then(|| want.iter().zip(&got).find(|(want, got)| want != got))
-                .flatten();
-            return Some(Divergence::Reply {
-                group,
-                expected,
-                actual,
-                detail: differing.map(|(want, _)| format!("the body of {}", char::from(want.tag))),
-                bodies: differing
-                    .map(|(want, got)| (body_render(&want.body), body_render(&got.body))),
-            });
-        }
-        if let Some((held_group, held)) = &actual.held
-            && *held_group == group
-        {
-            return Some(Divergence::OriginHeld {
-                group,
-                held: held.clone(),
-            });
-        }
-    }
-    actual
-        .early
-        .as_ref()
-        .map(|(group, early)| Divergence::Early {
-            group: *group,
-            actual: early.clone(),
+            })
         })
+}
+
+fn group_compare(expected: &Replay, actual: &Replay, group: usize) -> Option<Divergence> {
+    let (want, got) = (expected.group(group), actual.group(group));
+    if let Some(early) = actual.early_at(group) {
+        return Some(Divergence::Early {
+            group,
+            actual: early.to_owned(),
+        });
+    }
+    if actual.stuck_at(group) {
+        return Some(Divergence::Stuck {
+            group,
+            expected: tags_render(want),
+            actual: tags_render(got),
+        });
+    }
+    reply_divergence(group, want, got).or_else(|| {
+        let held = actual.held_at(group)?;
+        Some(Divergence::OriginHeld {
+            group,
+            held: held.to_owned(),
+        })
+    })
+}
+
+/// How a group's replies differ once what the cache database changes in
+/// them is set aside.
+fn reply_divergence(group: usize, want: &[WireMessage], got: &[WireMessage]) -> Option<Divergence> {
+    let want: Vec<WireMessage> = want.iter().map(message_normalize).collect();
+    let got: Vec<WireMessage> = got.iter().map(message_normalize).collect();
+    if want == got {
+        return None;
+    }
+    let (expected, actual) = (tags_render(&want), tags_render(&got));
+    let differing = (expected == actual)
+        .then(|| want.iter().zip(&got).find(|(want, got)| want != got))
+        .flatten();
+    Some(Divergence::Reply {
+        group,
+        expected,
+        actual,
+        detail: differing.map(|(want, _)| format!("the body of {}", char::from(want.tag))),
+        bodies: differing.map(|(want, got)| (body_render(&want.body), body_render(&got.body))),
+    })
 }
 
 /// Whether the proxy runs its read-after-write gate (PGC-124): on, a write
@@ -694,71 +826,81 @@ impl Harness {
         }
     }
 
-    /// Replay `script` on `client`. With `origin_pid`, the connection is the
-    /// proxy's: the cache settles between passes, and origin's backend is
-    /// checked at each ReadyForQuery the client stops to read.
+    /// Replay `script` on the run's connection. On the proxy's, the cache
+    /// settles between passes, and origin's backend is checked at each
+    /// ReadyForQuery the client stops to read.
     async fn replay(
         &mut self,
-        client: &mut WireClient,
+        mut run: Run<'_>,
         script: &Script,
         values: Values,
-        origin_pid: Option<i32>,
     ) -> Result<Replay, Error> {
-        let mut reader = Reader::new();
-        let mut held = None;
+        let units = flight_units(&script.flights);
         for pass in 0..script.passes {
-            if pass > 0 && origin_pid.is_some() {
+            if pass > 0 && run.origin_pid.is_some() {
                 self.ctx.cache_settle().await?;
             }
-            let mut flights = script.flights.iter().peekable();
-            while let Some(first) = flights.next() {
-                let mut unit = vec![first];
-                while let Some(next) = flights.next_if(|flight| flight.pipelined) {
-                    unit.push(next);
-                }
-                let mut bytes = Vec::new();
-                for message in unit.iter().flat_map(|flight| &flight.messages) {
-                    bytes.push(values.message_encode(message)?);
-                }
-                client.messages_write(&bytes).await?;
-
-                for message in unit.iter().flat_map(|flight| &flight.messages) {
-                    if !reader.message_read(client, message).await {
-                        return Ok(reader.finish(true));
-                    }
-                }
-                let asked_for_all = unit
-                    .last()
-                    .and_then(|flight| flight.messages.last())
-                    .is_none_or(Message::ends_group);
-                if !asked_for_all {
-                    reader.silence_watch(client).await;
-                }
-
-                let at_rest = reader.current.is_empty()
-                    && reader.owed == 0
-                    && reader
-                        .groups
-                        .last()
-                        .and_then(|group| group.last())
-                        .is_some_and(|last| last.tag == b'Z' && last.body == *b"I");
-                if held.is_none()
-                    && at_rest
-                    && let Some(pid) = origin_pid
-                    && let Some(what) = self.origin_held(pid).await?
-                {
-                    held = Some((reader.groups.len() - 1, what));
-                }
+            if !self.pass_replay(&mut run, &units, values).await? {
+                return Ok(run.reader.finish(true));
             }
         }
-        if origin_pid.is_some()
-            && let Ok(Ok(unasked)) = timeout(TRAILING_TIMEOUT, client.message_read()).await
-        {
-            reader.current.push(unasked);
+        if run.origin_pid.is_some() {
+            run.reader.trailing_read(run.client).await;
         }
-        let mut replay = reader.finish(false);
-        replay.held = held;
+        let mut replay = run.reader.finish(false);
+        replay.held = run.held;
         Ok(replay)
+    }
+
+    /// Replay one pass of the script. `false` when the connection stops
+    /// answering.
+    async fn pass_replay(
+        &mut self,
+        run: &mut Run<'_>,
+        units: &[Vec<&Flight>],
+        values: Values,
+    ) -> Result<bool, Error> {
+        for unit in units {
+            if !self.unit_replay(run, unit, values).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Write one unit and read its replies. `false` when the connection
+    /// stops answering.
+    async fn unit_replay(
+        &mut self,
+        run: &mut Run<'_>,
+        unit: &[&Flight],
+        values: Values,
+    ) -> Result<bool, Error> {
+        unit_write(run.client, unit, values).await?;
+        if !run.reader.unit_read(run.client, unit).await {
+            return Ok(false);
+        }
+        if run.held.is_none() {
+            run.held = self.rest_check(&run.reader, run.origin_pid).await?;
+        }
+        Ok(true)
+    }
+
+    /// What origin's backend holds at the group just read, when the client
+    /// is at rest there.
+    async fn rest_check(
+        &mut self,
+        reader: &Reader,
+        origin_pid: Option<i32>,
+    ) -> Result<Option<(usize, String)>, Error> {
+        let Some(pid) = origin_pid else {
+            return Ok(None);
+        };
+        if !reader.at_rest() {
+            return Ok(None);
+        }
+        let held = self.origin_held(pid).await?;
+        Ok(held.map(|what| (reader.groups.len() - 1, what)))
     }
 
     /// Replay `script` against origin and against the proxy. `None` when the
@@ -775,7 +917,9 @@ impl Harness {
 
         let mut origin = WireClient::connect(self.ctx.dbs.origin.db_port()).await?;
         origin.query("select pg_backend_pid()").await?;
-        let expected = self.replay(&mut origin, script, values, None).await?;
+        let expected = self
+            .replay(Run::new(&mut origin, None), script, values)
+            .await?;
         // A block the script left open holds its row locks until the
         // connection closes.
         drop(origin);
@@ -797,7 +941,9 @@ impl Harness {
             .first_value()
             .and_then(|pid| pid.parse::<i32>().ok())
             .ok_or_else(|| Error::other("no backend pid through the proxy"))?;
-        let actual = self.replay(&mut client, script, values, Some(pid)).await?;
+        let actual = self
+            .replay(Run::new(&mut client, Some(pid)), script, values)
+            .await?;
         Ok(replays_compare(&expected, &actual))
     }
 }

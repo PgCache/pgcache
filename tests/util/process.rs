@@ -6,7 +6,7 @@ use std::{
     net::TcpListener,
     ops::{Deref, DerefMut},
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, ChildStdout, Command, Output, Stdio},
     sync::Once,
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -38,6 +38,25 @@ pub(crate) fn find_available_port() -> Result<u16, Error> {
     drop(listener);
     Ok(port)
 }
+
+/// The ports one pgcache process listens on.
+#[derive(Clone, Copy)]
+struct ProxyPorts {
+    listen: u16,
+    metrics: u16,
+}
+
+impl ProxyPorts {
+    fn pick() -> Result<Self, Error> {
+        Ok(Self {
+            listen: find_available_port()?,
+            metrics: find_available_port()?,
+        })
+    }
+}
+
+const FIFO_POLICY: [&str; 2] = ["--cache_policy", "fifo"];
+const EVICTION_COUNT_CAP_VAR: &str = "PGCACHE_FAULT_EVICTION_COUNT_CAP";
 
 /// Guard structure that automatically kills and waits for the pgcache process on drop.
 /// This ensures proper cleanup even if tests panic.
@@ -80,12 +99,18 @@ impl DerefMut for PgCacheProcess {
 }
 
 pub(crate) fn proxy_wait_for_ready(pgcache: &mut PgCacheProcess) -> Result<(), Error> {
+    let mut stdout = pgcache.stdout.take().expect("take pgcache stdout");
+    ready_line_wait(&mut stdout)?;
+    stdout_drain_spawn(stdout);
+    Ok(())
+}
+
+/// Echo the child's stdout up to the line that says the proxy is listening.
+fn ready_line_wait(stdout: &mut ChildStdout) -> Result<(), Error> {
     const NEEDLE: &str = "Listening to";
-    //wait for listening message from proxy before proceeding
     let mut buf = BytesMut::new();
     let mut read_buf = [0u8; 1024];
 
-    let mut stdout = pgcache.stdout.take().unwrap();
     while !String::from_utf8_lossy(&buf).contains(NEEDLE) {
         if buf.len() > NEEDLE.len() {
             buf.advance(buf.len() - NEEDLE.len());
@@ -97,12 +122,16 @@ pub(crate) fn proxy_wait_for_ready(pgcache: &mut PgCacheProcess) -> Result<(), E
         std::io::stdout().write_all(&read_buf[0..cnt])?;
         buf.extend_from_slice(&read_buf[0..cnt]);
     }
-    // Keep draining the child's stdout for the rest of the run. pgcache logs
-    // synchronously, so once the OS pipe buffer fills, the *async task* doing
-    // the logging blocks inside its `write` — wedging whatever it was doing
-    // (e.g. the coalesce drain loop, which then never forwards parked waiters
-    // and hangs every client on that fingerprint). Reading to EOF on a
-    // background thread keeps the pipe from ever filling.
+    Ok(())
+}
+
+/// Keep draining the child's stdout for the rest of the run. pgcache logs
+/// synchronously, so once the OS pipe buffer fills, the *async task* doing
+/// the logging blocks inside its `write` — wedging whatever it was doing
+/// (e.g. the coalesce drain loop, which then never forwards parked waiters
+/// and hangs every client on that fingerprint). Reading to EOF on a
+/// background thread keeps the pipe from ever filling.
+fn stdout_drain_spawn(mut stdout: ChildStdout) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         while let Ok(n) = stdout.read(&mut buf) {
@@ -112,8 +141,6 @@ pub(crate) fn proxy_wait_for_ready(pgcache: &mut PgCacheProcess) -> Result<(), E
             let _ = std::io::stdout().write_all(&buf[..n]);
         }
     });
-
-    Ok(())
 }
 
 pub(crate) struct TempDBs {
@@ -123,20 +150,31 @@ pub(crate) struct TempDBs {
 
 /// Connect to a test database on [`CLUSTER_ADDR`].
 pub(crate) async fn test_db_connect(db: &TestCluster) -> Result<Client, Error> {
-    let (client, connection) = Config::new()
+    let mut config = Config::new();
+    config
         .host(CLUSTER_ADDR)
         .port(db.db_port())
         .user(db.db_user())
-        .dbname(db.db_name())
-        .connect(NoTls)
-        .await
-        .map_err(Error::other)?;
+        .dbname(db.db_name());
+    config_connect(&config).await
+}
+
+/// Connect over plain TCP and drive the connection on a task of its own.
+async fn config_connect(config: &Config) -> Result<Client, Error> {
+    let (client, connection) = config.connect(NoTls).await.map_err(Error::other)?;
+    connection_spawn(connection);
+    Ok(client)
+}
+
+fn connection_spawn<F>(connection: F)
+where
+    F: Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
+{
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             eprintln!("connection error: {e}");
         }
     });
-    Ok(client)
 }
 
 /// The directory of the PostgreSQL binaries origin runs on, when it is to be
@@ -188,11 +226,11 @@ pub(crate) async fn start_databases() -> Result<(TempDBs, Client), Error> {
 /// Spawn a pgcache process with the given extra CLI arguments.
 /// Copies the default config to a temp file so each process gets its own copy
 /// (prevents concurrent tests from corrupting the shared config via PUT /config).
-fn pgcache_cmd(dbs: &TempDBs, listen_port: u16, metrics_port: u16, extra_args: &[&str]) -> Command {
-    let listen_socket = format!("127.0.0.1:{}", listen_port);
-    let metrics_socket = format!("127.0.0.1:{}", metrics_port);
+fn pgcache_cmd(dbs: &TempDBs, ports: ProxyPorts, extra_args: &[&str]) -> Command {
+    let listen_socket = format!("127.0.0.1:{}", ports.listen);
+    let metrics_socket = format!("127.0.0.1:{}", ports.metrics);
 
-    let config_path = std::env::temp_dir().join(format!("pgcache_test_{listen_port}.toml"));
+    let config_path = std::env::temp_dir().join(format!("pgcache_test_{}.toml", ports.listen));
     std::fs::copy("tests/data/default_config.toml", &config_path)
         .expect("copy default config to temp file");
 
@@ -245,13 +283,16 @@ fn pgcache_cmd(dbs: &TempDBs, listen_port: u16, metrics_port: u16, extra_args: &
     cmd
 }
 
+/// Spawn pgcache with the args and environment given. The environment is set
+/// on the child process only, so it cannot leak to parallel tests.
 fn pgcache_spawn(
     dbs: &TempDBs,
-    listen_port: u16,
-    metrics_port: u16,
+    ports: ProxyPorts,
     extra_args: &[&str],
+    env: &[(&str, &str)],
 ) -> PgCacheProcess {
-    let child = pgcache_cmd(dbs, listen_port, metrics_port, extra_args)
+    let child = pgcache_cmd(dbs, ports, extra_args)
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -260,56 +301,51 @@ fn pgcache_spawn(
     PgCacheProcess::new(child)
 }
 
-/// Spawn pgcache with extra environment variables (e.g. fault-injection arming).
-/// Env is set on the child process only, so it cannot leak to parallel tests.
-fn pgcache_spawn_env(
+/// Start pgcache on ports of its own and wait until it serves and its CDC
+/// stream is up.
+async fn pgcache_start(
     dbs: &TempDBs,
-    listen_port: u16,
-    metrics_port: u16,
-    extra_args: &[&str],
+    args: &[&str],
     env: &[(&str, &str)],
-) -> PgCacheProcess {
-    let mut cmd = pgcache_cmd(dbs, listen_port, metrics_port, extra_args);
-    cmd.envs(env.iter().copied());
-    let child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("run pgcache");
+) -> Result<(PgCacheProcess, ProxyPorts), Error> {
+    let ports = ProxyPorts::pick()?;
+    let mut pgcache = pgcache_spawn(dbs, ports, args, env);
+    proxy_wait_for_ready(&mut pgcache)?;
+    cdc_startup_wait(ports.metrics).await?;
+    Ok((pgcache, ports))
+}
 
-    PgCacheProcess::new(child)
+/// Start pgcache and connect a plain TCP client to it.
+async fn pgcache_connect(
+    dbs: &TempDBs,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
+    let (pgcache, ports) = pgcache_start(dbs, args, env).await?;
+    let client = pgcache_client_connect(ports.listen).await?;
+    Ok((pgcache, ports.listen, ports.metrics, client))
+}
+
+/// How a client reaches pgcache on `listen_port`, dialling `host`.
+fn proxy_config(host: &str, listen_port: u16) -> Config {
+    let mut config = Config::new();
+    config
+        .host(host)
+        .port(listen_port)
+        .user("postgres")
+        .dbname("origin_test");
+    config
 }
 
 /// Connect a plain TCP client to pgcache.
 pub(crate) async fn pgcache_client_connect(listen_port: u16) -> Result<Client, Error> {
-    let (client, connection) = Config::new()
-        .host("127.0.0.1")
-        .port(listen_port)
-        .user("postgres")
-        .dbname("origin_test")
-        .connect(NoTls)
-        .await
-        .map_err(Error::other)?;
-
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("connection error: {e}");
-        }
-    });
-
-    Ok(client)
+    config_connect(&proxy_config("127.0.0.1", listen_port)).await
 }
 
 pub(crate) async fn connect_pgcache(
     dbs: &TempDBs,
 ) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
-    let mut pgcache = pgcache_spawn(dbs, listen_port, metrics_port, &["--cache_policy", "fifo"]);
-    proxy_wait_for_ready(&mut pgcache).map_err(Error::other)?;
-    cdc_startup_wait(metrics_port).await?;
-    let client = pgcache_client_connect(listen_port).await?;
-    Ok((pgcache, listen_port, metrics_port, client))
+    pgcache_connect(dbs, &FIFO_POLICY, &[]).await
 }
 
 /// Run pgcache to exit with the args and environment given and return its
@@ -321,12 +357,8 @@ pub(crate) fn pgcache_run_to_exit(
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Output, Error> {
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
-    let mut cmd = pgcache_cmd(dbs, listen_port, metrics_port, extra_args);
-    for (name, value) in env {
-        cmd.env(name, value);
-    }
+    let mut cmd = pgcache_cmd(dbs, ProxyPorts::pick()?, extra_args);
+    cmd.envs(env.iter().copied());
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     // Drain both pipes while waiting: pgcache logs synchronously, and a full
     // pipe would stall it before the line the caller is looking for.
@@ -370,15 +402,8 @@ pub(crate) async fn connect_pgcache_args(
     dbs: &TempDBs,
     extra_args: &[&str],
 ) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
-    let mut args: Vec<&str> = vec!["--cache_policy", "fifo"];
-    args.extend_from_slice(extra_args);
-    let mut pgcache = pgcache_spawn(dbs, listen_port, metrics_port, &args);
-    proxy_wait_for_ready(&mut pgcache).map_err(Error::other)?;
-    cdc_startup_wait(metrics_port).await?;
-    let client = pgcache_client_connect(listen_port).await?;
-    Ok((pgcache, listen_port, metrics_port, client))
+    let args = [FIFO_POLICY.as_slice(), extra_args].concat();
+    pgcache_connect(dbs, &args, &[]).await
 }
 
 /// Connect to pgcache with fault-injection environment variables set on the
@@ -407,13 +432,7 @@ pub(super) async fn connect_pgcache_fault_args(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
-    let mut pgcache = pgcache_spawn_env(dbs, listen_port, metrics_port, args, env);
-    proxy_wait_for_ready(&mut pgcache).map_err(Error::other)?;
-    cdc_startup_wait(metrics_port).await?;
-    let client = pgcache_client_connect(listen_port).await?;
-    Ok((pgcache, listen_port, metrics_port, client))
+    pgcache_connect(dbs, args, env).await
 }
 
 /// Connect to pgcache with clock eviction policy.
@@ -421,24 +440,14 @@ pub(crate) async fn connect_pgcache_clock(
     dbs: &TempDBs,
     admission_threshold: u32,
 ) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
-    let threshold_str = admission_threshold.to_string();
-    let mut pgcache = pgcache_spawn(
-        dbs,
-        listen_port,
-        metrics_port,
-        &[
-            "--cache_policy",
-            "clock",
-            "--admission_threshold",
-            &threshold_str,
-        ],
-    );
-    proxy_wait_for_ready(&mut pgcache).map_err(Error::other)?;
-    cdc_startup_wait(metrics_port).await?;
-    let client = pgcache_client_connect(listen_port).await?;
-    Ok((pgcache, listen_port, metrics_port, client))
+    let threshold = admission_threshold.to_string();
+    let args = [
+        "--cache_policy",
+        "clock",
+        "--admission_threshold",
+        &threshold,
+    ];
+    pgcache_connect(dbs, &args, &[]).await
 }
 
 /// Connect to pgcache that force-evicts down to `max_cached_queries` via the
@@ -447,20 +456,8 @@ pub(crate) async fn connect_pgcache_small_cache(
     dbs: &TempDBs,
     max_cached_queries: usize,
 ) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
     let cap = max_cached_queries.to_string();
-    let mut pgcache = pgcache_spawn_env(
-        dbs,
-        listen_port,
-        metrics_port,
-        &["--cache_policy", "fifo"],
-        &[("PGCACHE_FAULT_EVICTION_COUNT_CAP", &cap)],
-    );
-    proxy_wait_for_ready(&mut pgcache).map_err(Error::other)?;
-    cdc_startup_wait(metrics_port).await?;
-    let client = pgcache_client_connect(listen_port).await?;
-    Ok((pgcache, listen_port, metrics_port, client))
+    pgcache_connect(dbs, &FIFO_POLICY, &[(EVICTION_COUNT_CAP_VAR, &cap)]).await
 }
 
 /// Connect to pgcache with a table allowlist.
@@ -468,18 +465,7 @@ pub(crate) async fn connect_pgcache_allowlist(
     dbs: &TempDBs,
     allowed_tables: &str,
 ) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
-    let mut pgcache = pgcache_spawn(
-        dbs,
-        listen_port,
-        metrics_port,
-        &["--cache_policy", "fifo", "--allowed_tables", allowed_tables],
-    );
-    proxy_wait_for_ready(&mut pgcache).map_err(Error::other)?;
-    cdc_startup_wait(metrics_port).await?;
-    let client = pgcache_client_connect(listen_port).await?;
-    Ok((pgcache, listen_port, metrics_port, client))
+    connect_pgcache_args(dbs, &["--allowed_tables", allowed_tables]).await
 }
 
 /// Connect to pgcache with pinned queries (FIFO policy).
@@ -487,18 +473,7 @@ pub(crate) async fn connect_pgcache_pinned(
     dbs: &TempDBs,
     pinned_queries: &str,
 ) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
-    let mut pgcache = pgcache_spawn(
-        dbs,
-        listen_port,
-        metrics_port,
-        &["--cache_policy", "fifo", "--pinned_queries", pinned_queries],
-    );
-    proxy_wait_for_ready(&mut pgcache).map_err(Error::other)?;
-    cdc_startup_wait(metrics_port).await?;
-    let client = pgcache_client_connect(listen_port).await?;
-    Ok((pgcache, listen_port, metrics_port, client))
+    connect_pgcache_pinned_fault(dbs, pinned_queries, &[]).await
 }
 
 /// Connect to pgcache with pinned queries that force-evicts down to
@@ -509,20 +484,8 @@ pub(crate) async fn connect_pgcache_pinned_small_cache(
     pinned_queries: &str,
     max_cached_queries: usize,
 ) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
     let cap = max_cached_queries.to_string();
-    let mut pgcache = pgcache_spawn_env(
-        dbs,
-        listen_port,
-        metrics_port,
-        &["--cache_policy", "fifo", "--pinned_queries", pinned_queries],
-        &[("PGCACHE_FAULT_EVICTION_COUNT_CAP", &cap)],
-    );
-    proxy_wait_for_ready(&mut pgcache).map_err(Error::other)?;
-    cdc_startup_wait(metrics_port).await?;
-    let client = pgcache_client_connect(listen_port).await?;
-    Ok((pgcache, listen_port, metrics_port, client))
+    connect_pgcache_pinned_fault(dbs, pinned_queries, &[(EVICTION_COUNT_CAP_VAR, &cap)]).await
 }
 
 /// Connect to pgcache with pinned queries and fault-injection environment
@@ -533,19 +496,12 @@ pub(crate) async fn connect_pgcache_pinned_fault(
     pinned_queries: &str,
     env: &[(&str, &str)],
 ) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
-    let mut pgcache = pgcache_spawn_env(
-        dbs,
-        listen_port,
-        metrics_port,
-        &["--cache_policy", "fifo", "--pinned_queries", pinned_queries],
-        env,
-    );
-    proxy_wait_for_ready(&mut pgcache).map_err(Error::other)?;
-    cdc_startup_wait(metrics_port).await?;
-    let client = pgcache_client_connect(listen_port).await?;
-    Ok((pgcache, listen_port, metrics_port, client))
+    let args = [
+        FIFO_POLICY.as_slice(),
+        &["--pinned_queries", pinned_queries],
+    ]
+    .concat();
+    pgcache_connect(dbs, &args, env).await
 }
 
 /// Connect to pgcache with TLS enabled on the proxy.
@@ -554,46 +510,29 @@ pub(crate) async fn connect_pgcache_tls(
 ) -> Result<(PgCacheProcess, u16, u16, Client), Error> {
     crypto_provider_init();
 
-    let listen_port = find_available_port()?;
-    let metrics_port = find_available_port()?;
-    let mut pgcache = pgcache_spawn(
-        dbs,
-        listen_port,
-        metrics_port,
-        &[
-            "--tls_cert",
-            "tests/data/certs/server.crt",
-            "--tls_key",
-            "tests/data/certs/server.key",
-            "--cache_policy",
-            "fifo",
-        ],
-    );
-    proxy_wait_for_ready(&mut pgcache).map_err(Error::other)?;
-    cdc_startup_wait(metrics_port).await?;
+    let args = [
+        "--tls_cert",
+        "tests/data/certs/server.crt",
+        "--tls_key",
+        "tests/data/certs/server.key",
+        "--cache_policy",
+        "fifo",
+    ];
+    let (pgcache, ports) = pgcache_start(dbs, &args, &[]).await?;
 
     let cert_path = Path::new("tests/data/certs/server.crt");
     let tls_config = tls_config_with_cert(cert_path)?;
     let tls = MakeRustlsConnect::new(tls_config);
 
     // The certificate names `localhost`; dial the address pgcache listens on.
-    let (client, connection) = Config::new()
-        .host("localhost")
+    let (client, connection) = proxy_config("localhost", ports.listen)
         .hostaddr(std::net::IpAddr::from([127, 0, 0, 1]))
-        .port(listen_port)
-        .user("postgres")
-        .dbname("origin_test")
         .connect(tls)
         .await
         .map_err(Error::other)?;
+    connection_spawn(connection);
 
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("connection error: {e}");
-        }
-    });
-
-    Ok((pgcache, listen_port, metrics_port, client))
+    Ok((pgcache, ports.listen, ports.metrics, client))
 }
 
 /// Connect directly to the cache database (bypassing pgcache proxy).
