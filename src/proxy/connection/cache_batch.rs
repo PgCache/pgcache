@@ -88,10 +88,16 @@ pub(super) struct PageOrigin {
 /// A slot that reached the head of the egress queue, taken apart.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Dispatched {
-    /// The message for the worker, the frames it answers, and what the
-    /// outcome settles.
-    Read(CacheMessage, Option<PipelineContext>, ServingSlot),
+    Read(SlotRead),
     Page(PageSlot),
+}
+
+/// A read slot taken apart: the message for the worker, the frames it
+/// answers, and what the outcome settles.
+pub(super) struct SlotRead {
+    pub(super) message: CacheMessage,
+    pub(super) pipeline: Option<PipelineContext>,
+    pub(super) serving: ServingSlot,
 }
 
 impl CacheSlot {
@@ -114,11 +120,19 @@ impl CacheSlot {
             Self::Read {
                 msg,
                 extended: None,
-            } => Dispatched::Read(msg, None, ServingSlot::Simple),
+            } => Dispatched::Read(SlotRead {
+                message: msg,
+                pipeline: None,
+                serving: ServingSlot::Simple,
+            }),
             Self::Read {
                 msg,
                 extended: Some((pipeline, serving)),
-            } => Dispatched::Read(msg, Some(pipeline), ServingSlot::Extended(serving)),
+            } => Dispatched::Read(SlotRead {
+                message: msg,
+                pipeline: Some(pipeline),
+                serving: ServingSlot::Extended(serving),
+            }),
             Self::Page(slot) => Dispatched::Page(slot),
         }
     }

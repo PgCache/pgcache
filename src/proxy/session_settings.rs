@@ -87,6 +87,36 @@ struct SettingState {
     block_sample_valid: bool,
 }
 
+/// The scope of a statement's change to a setting, and where it runs.
+#[derive(Debug, Clone, Copy)]
+struct SettingScope {
+    /// Transaction-scoped: `SET LOCAL`, `set_config(…, true)`.
+    local: bool,
+    in_block: bool,
+}
+
+/// Which of a setting's values a change lands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeLanding {
+    /// A block-scoped change outside a block changes no value.
+    Nowhere,
+    Block,
+    /// A session-scoped change inside a block: a rollback would undo it.
+    BlockAndSession,
+    Session,
+}
+
+impl SettingScope {
+    fn landing(self) -> ScopeLanding {
+        match (self.local, self.in_block) {
+            (true, false) => ScopeLanding::Nowhere,
+            (true, true) => ScopeLanding::Block,
+            (false, true) => ScopeLanding::BlockAndSession,
+            (false, false) => ScopeLanding::Session,
+        }
+    }
+}
+
 impl SettingState {
     fn for_guc(guc: Guc) -> Self {
         Self {
@@ -126,25 +156,25 @@ impl SettingState {
     /// probe after the block, since a rollback would undo it. A block value
     /// is not doubted: an error fails the block, which then serves nothing
     /// until its end drops the value.
-    fn value_set(&mut self, value: EcoString, local: bool, in_block: bool, seq: u64) {
-        if local {
+    fn value_set(&mut self, value: EcoString, scope: SettingScope, seq: u64) {
+        if scope.local {
             self.placeholder_define(seq);
-            if !in_block {
-                return;
-            }
         }
-        if local || in_block {
-            self.block = Some(SettingValue::Known(value.clone()));
-            self.block_since = seq;
-            self.touched_in_block = true;
-        }
-        if !local {
-            if in_block {
+        match scope.landing() {
+            ScopeLanding::Nowhere => {}
+            ScopeLanding::Block => self.block_value_set(value, seq),
+            ScopeLanding::BlockAndSession => {
+                self.block_value_set(value, seq);
                 self.session_unknown_mark(seq);
-            } else {
-                self.session = SettingValue::Stated(value);
             }
+            ScopeLanding::Session => self.session = SettingValue::Stated(value),
         }
+    }
+
+    fn block_value_set(&mut self, value: EcoString, seq: u64) {
+        self.block = Some(SettingValue::Known(value));
+        self.block_since = seq;
+        self.touched_in_block = true;
     }
 
     fn session_unknown_mark(&mut self, seq: u64) {
@@ -177,21 +207,21 @@ impl SettingState {
     /// setting is left to origin's `ParameterStatus`; otherwise the block
     /// mark (a block-scoped change, or any change inside a block), the
     /// session mark (a session-scoped change), or both.
-    fn effect_mark(&mut self, local: bool, in_block: bool, seq: u64) {
+    fn effect_mark(&mut self, scope: SettingScope, seq: u64) {
         if self.reported {
             return;
         }
-        if local {
+        if scope.local {
             self.placeholder_define(seq);
-            if !in_block {
-                return;
+        }
+        match scope.landing() {
+            ScopeLanding::Nowhere => {}
+            ScopeLanding::Block => self.block_unknown_mark(seq),
+            ScopeLanding::BlockAndSession => {
+                self.block_unknown_mark(seq);
+                self.session_unknown_mark(seq);
             }
-        }
-        if local || in_block {
-            self.block_unknown_mark(seq);
-        }
-        if !local {
-            self.session_unknown_mark(seq);
+            ScopeLanding::Session => self.session_unknown_mark(seq),
         }
     }
 
@@ -698,9 +728,13 @@ impl SessionSettings {
                 .custom
                 .entry(effect.name.clone())
                 .or_insert_with(|| SettingState::for_custom(seq, block_unread));
+            let scope = SettingScope {
+                local: effect.local,
+                in_block,
+            };
             match &effect.value {
-                Some(value) => state.value_set(value.clone(), effect.local, in_block, seq),
-                None => state.effect_mark(effect.local, in_block, seq),
+                Some(value) => state.value_set(value.clone(), scope, seq),
+                None => state.effect_mark(scope, seq),
             }
         }
     }
@@ -736,21 +770,29 @@ impl SessionSettings {
             self.block_touched_revert(seq);
         }
         if !inert {
-            for guc in Guc::ALL {
-                if effect.touches(guc) {
-                    self.state_mut(guc).effect_mark(effect.local, in_block, seq);
-                }
-            }
-            if effect.all {
-                for state in self.custom.values_mut() {
-                    state.effect_mark(effect.local, in_block, seq);
-                }
-                if in_block {
-                    self.block_unread_since = Some(seq);
-                }
-            }
+            let scope = SettingScope {
+                local: effect.local,
+                in_block,
+            };
+            self.settings_mark(effect, scope, seq);
         }
         self.views_rederive();
+    }
+
+    /// Mark every setting `effect` touches as changed unseen.
+    fn settings_mark(&mut self, effect: SettingsEffect, scope: SettingScope, seq: u64) {
+        for guc in Guc::ALL.into_iter().filter(|guc| effect.touches(*guc)) {
+            self.state_mut(guc).effect_mark(scope, seq);
+        }
+        if !effect.all {
+            return;
+        }
+        for state in self.custom.values_mut() {
+            state.effect_mark(scope, seq);
+        }
+        if scope.in_block {
+            self.block_unread_since = Some(seq);
+        }
     }
 
     /// A `ROLLBACK TO SAVEPOINT` may have reverted every block value a
@@ -1046,6 +1088,20 @@ mod tests {
         assert_eq!(SETTINGS_PROBE_SQL, format!("SELECT {}", columns.join(",")));
     }
 
+    /// The value of the one custom setting `name` a read is keyed on.
+    fn custom_value(
+        settings: &SessionSettings,
+        name: &EcoString,
+        in_block: bool,
+    ) -> CustomSettingValue {
+        let context = settings.session_term_context(std::slice::from_ref(name), in_block);
+        let [(setting, value)] = &context.settings[..] else {
+            panic!("one setting, got {:?}", context.settings);
+        };
+        assert_eq!(setting, name);
+        value.clone()
+    }
+
     /// A tracked custom setting (PGC-113): required by a read, it is unknown
     /// until the probe samples it, whose NULL is "unset"; a literal `SET`
     /// makes it known without a probe; `SET LOCAL` scopes it to the block.
@@ -1060,10 +1116,8 @@ mod tests {
             "a required setting is unknown"
         );
         assert_eq!(
-            settings
-                .session_term_context(std::slice::from_ref(&tenant), false)
-                .settings,
-            vec![(tenant.clone(), CustomSettingValue::Unknown)]
+            custom_value(&settings, &tenant, false),
+            CustomSettingValue::Unknown
         );
         let sql = settings.probe_sql().expect("custom columns");
         assert!(sql.starts_with(SETTINGS_PROBE_SQL), "{sql}");
@@ -1077,10 +1131,8 @@ mod tests {
         settings.probe_apply(&columns, TransactionStatus::Idle, settings.probe_seq());
         assert!(!settings.probe_needed(false));
         assert_eq!(
-            settings
-                .session_term_context(std::slice::from_ref(&tenant), false)
-                .settings,
-            vec![(tenant.clone(), CustomSettingValue::Unset)]
+            custom_value(&settings, &tenant, false),
+            CustomSettingValue::Unset
         );
 
         let set = |value: &str, local: bool| CustomSettingEffect {
@@ -1103,44 +1155,49 @@ mod tests {
 
         settings.custom_effects_apply(&[set("8", true)], true);
         assert_eq!(
-            settings
-                .session_term_context(std::slice::from_ref(&tenant), true)
-                .settings,
-            vec![(tenant.clone(), CustomSettingValue::Known("8".into()))],
+            custom_value(&settings, &tenant, true),
+            CustomSettingValue::Known("8".into()),
             "the block's value"
         );
         assert_eq!(
-            settings
-                .session_term_context(std::slice::from_ref(&tenant), false)
-                .settings,
-            vec![(tenant.clone(), CustomSettingValue::Known("7".into()))],
+            custom_value(&settings, &tenant, false),
+            CustomSettingValue::Known("7".into()),
             "the session's value outside the block"
         );
         settings.block_values_drop(None);
         assert_eq!(
-            settings
-                .session_term_context(std::slice::from_ref(&tenant), true)
-                .settings,
-            vec![(tenant.clone(), CustomSettingValue::Known("7".into()))]
+            custom_value(&settings, &tenant, true),
+            CustomSettingValue::Known("7".into())
         );
+    }
 
-        // RESET leaves the value to a probe; RESET ALL every custom setting.
-        settings.custom_effects_apply(
-            &[CustomSettingEffect {
-                name: tenant.clone(),
-                value: None,
-                parameter: None,
-                local: false,
-            }],
-            false,
-        );
+    /// `RESET` leaves a custom setting's value to a probe, and `RESET ALL`
+    /// every custom setting's.
+    #[test]
+    fn test_custom_setting_reset_is_left_to_a_probe() {
+        let tenant = EcoString::from("app.tenant");
+        let mut settings = all_known(TransactionStatus::Idle);
+        settings.custom_require(std::slice::from_ref(&tenant));
+        let mut columns = sample("public");
+        columns.push(None);
+        settings.probe_apply(&columns, TransactionStatus::Idle, settings.probe_seq());
+        let effect = |value: Option<&str>| CustomSettingEffect {
+            name: tenant.clone(),
+            value: value.map(EcoString::from),
+            parameter: None,
+            local: false,
+        };
+        settings.custom_effects_apply(&[effect(Some("7"))], false);
+        assert!(!settings.probe_needed(false));
+
+        settings.custom_effects_apply(&[effect(None)], false);
         assert!(settings.probe_needed(false));
         settings.probe_apply(&columns, TransactionStatus::Idle, settings.probe_seq());
-        settings.custom_effects_apply(&[set("9", false)], false);
+        settings.custom_effects_apply(&[effect(Some("9"))], false);
         settings.effect_apply(SettingsEffect::all(), false);
         assert!(settings.probe_needed(false));
         assert_eq!(
-            settings.session_term_context(&[tenant], false).settings[0].1,
+            custom_value(&settings, &tenant, false),
             CustomSettingValue::Unknown
         );
     }

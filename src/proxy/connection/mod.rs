@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use ecow::EcoString;
 use lru::LruCache;
@@ -8,6 +9,9 @@ use super::cacheability_memo::CacheabilityCache;
 use super::{ProxyMode, ProxyStatus};
 use crate::catalog::SharedFunctionCatalog;
 use crate::pg::OriginSnapshot;
+use crate::proxy::cacheability_store::CacheabilityStore;
+use crate::settings::SslMode;
+use crate::tls::TlsAcceptor;
 use crate::{
     cache::CacheDispatchHandle,
     pg::protocol::backend::TransactionStatus,
@@ -17,10 +21,13 @@ use crate::{
 
 mod block_snapshot;
 mod cache_batch;
+mod cache_outcome;
+mod cache_read;
 mod describe_cache;
 mod describe_synth;
 mod extended;
 mod extended_buffer;
+mod io;
 mod origin;
 mod plan;
 mod probe;
@@ -35,18 +42,30 @@ mod transaction_isolation;
 mod unit;
 mod write_log;
 
-use super::origin_stream::{OriginReadHalf, OriginWriteHalf, origin_connect};
+use super::origin_stream::origin_connect;
 use crate::proxy::session_settings::{IsolationState, SessionSettings};
 use block_snapshot::BlockSnapshot;
 use cache_batch::CacheSlot;
 use describe_cache::{DESCRIBE_CACHE_CAPACITY, DescribeCacheEntry, DescribeKey};
 use extended_buffer::{ExtendedPending, ReplyEffect};
-pub use relay::connection_task;
+pub(super) use relay::connection_task;
 use request_transaction::RequestLanding;
 use session::Session;
 use telemetry::QueryTelemetry;
-use transaction_isolation::{BlockOpening, TransactionForwardReason};
-use write_log::{RawDecision, RawForwardCause, RawForwardReason, WriteLog, forward_cause};
+use transaction_isolation::BlockOpening;
+use write_log::WriteLog;
+
+/// Per-connection values cloned into every accepted connection's task.
+#[derive(Clone)]
+pub(super) struct ConnectionContext {
+    pub(super) ssl_mode: SslMode,
+    pub(super) server_name: EcoString,
+    pub(super) origin_database: EcoString,
+    pub(super) dispatch_handle: CacheDispatchHandle,
+    pub(super) tls_acceptor: Option<Arc<TlsAcceptor>>,
+    pub(super) function_catalog: SharedFunctionCatalog,
+    pub(super) cacheability_store: Arc<CacheabilityStore>,
+}
 
 /// The probes around the Bind of a portal the cache stored the first rows
 /// of.

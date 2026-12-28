@@ -130,7 +130,8 @@ pub use mv_shape::{ShapeGate, shape_classify};
 pub use portal_snapshot::{KeptQuery, PortalSnapshot, PortalTake, StoredPortal};
 #[cfg(feature = "proxy")]
 pub use query_cache::{
-    CacheDispatchHandle, CacheDispatchPublisher, CacheDispatchUpdater, PageJob, PageProof,
+    CacheDispatch, CacheDispatchHandle, CacheDispatchPublisher, CacheDispatchUpdater, PageJob,
+    PageProof,
 };
 #[cfg(feature = "proxy")]
 pub use reply::{Delivery, ReplySender, ReplySlot};

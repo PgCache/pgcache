@@ -258,9 +258,7 @@ impl ConnectionState {
             self.session_effect_needs_add(&analysis.effects.session);
         }
         let statement = self.session.parse_receive(Statement::new(
-            parsed.statement_name,
-            parsed.sql,
-            parsed.parameter_oids,
+            parsed,
             analysis.sql_type,
             analysis.effects,
             data.clone(),

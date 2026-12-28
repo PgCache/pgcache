@@ -66,27 +66,32 @@ impl ConnectionState {
     /// proxy holds, and origin refuses them.
     pub(super) fn unit_stored_plan(&mut self, mut end: UnitEnd) -> StoredPlan {
         loop {
-            if self.transaction_status == TransactionStatus::Failed
-                || !self.session.portal_stored_any()
-            {
+            let Some(at) = self.unit_stored_use() else {
                 return StoredPlan::Plan(end);
+            };
+            if at > 0 {
+                self.unit_stored_split(at, end);
+                return StoredPlan::Taken;
             }
-            let at = frames_stored_use(
-                self.extended.unit.frames.iter().map(|frame| &frame[..]),
-                |name, frame| self.stored_frame_answerable(name, frame),
-            );
-            match at {
-                None => return StoredPlan::Plan(end),
-                Some(0) => match self.stored_run_answer(end) {
-                    Some(rest_end) => end = rest_end,
-                    None => return StoredPlan::Taken,
-                },
-                Some(at) => {
-                    self.unit_stored_split(at, end);
-                    return StoredPlan::Taken;
-                }
+            match self.stored_run_answer(end) {
+                Some(rest_end) => end = rest_end,
+                None => return StoredPlan::Taken,
             }
         }
+    }
+
+    /// Where the unit's first frame on a stored portal that the proxy
+    /// answers sits. None in a failed block: origin refuses the frames.
+    fn unit_stored_use(&self) -> Option<usize> {
+        let answers = self.transaction_status != TransactionStatus::Failed
+            && self.session.portal_stored_any();
+        if !answers {
+            return None;
+        }
+        frames_stored_use(
+            self.extended.unit.frames.iter().map(|frame| &frame[..]),
+            |name, frame| self.stored_frame_answerable(name, frame),
+        )
     }
 
     /// Send the frames ahead of the first one on a stored portal to origin
@@ -168,46 +173,51 @@ impl ConnectionState {
         let mut sole: Option<(&str, u64)> = None;
         let mut proof = None;
         for frame in frames {
-            let Some((name, position)) = self
-                .stored_frame_named(frame)
-                .filter(|name| self.stored_frame_answerable(name, frame))
-                .and_then(|name| Some((name, self.session.portal_stored(name)?.position)))
-            else {
+            let Some((name, position)) = self.stored_frame_position(frame) else {
                 break;
             };
             let same = sole.is_some_and(|(portal, _)| portal == name);
             let first = self.stored_first_page_proof(name, frame);
-            if first.is_some() && run.len > 0 && !same {
+            let other_first_page = first.is_some() && run.len > 0 && !same;
+            if other_first_page {
                 break;
             }
-            if run.len == 0 {
-                sole = Some((name, position));
-            } else if !same {
-                sole = None;
-            }
-            if let Some(part) = self.stored_frame_answer(frame) {
-                run.parts.push(part);
-            }
+            sole = match run.len {
+                0 => Some((name, position)),
+                _ => sole.filter(|_| same),
+            };
+            run.parts.extend(self.stored_frame_answer(frame));
             run.len += 1;
             if first.is_some() {
                 proof = first;
                 break;
             }
         }
-        let pages = run
-            .parts
-            .iter()
-            .any(|part| matches!(part, PagePart::Rows(_)));
-        run.origin = sole
-            .filter(|(name, _)| {
-                pages
-                    && self
-                        .session
-                        .portal_stored(name)
-                        .is_some_and(|stored| stored.origin.is_some())
-            })
-            .map(|(name, position)| (name.into(), position, proof));
+        run.origin = self.stored_run_origin(&run.parts, sole, proof);
         run
+    }
+
+    /// The stored portal `frame` names, when the proxy answers the frame,
+    /// and how far the client has read it.
+    fn stored_frame_position<'f>(&self, frame: &'f [u8]) -> Option<(&'f str, u64)> {
+        let name = self
+            .stored_frame_named(frame)
+            .filter(|name| self.stored_frame_answerable(name, frame))?;
+        Some((name, self.session.portal_stored(name)?.position))
+    }
+
+    /// The portal a run reads rows of, when its frames name that one alone
+    /// and origin holds it too.
+    fn stored_run_origin(
+        &self,
+        parts: &[PagePart],
+        sole: Option<(&str, u64)>,
+        proof: Option<PageProof>,
+    ) -> Option<(EcoString, u64, Option<PageProof>)> {
+        let pages = parts.iter().any(|part| matches!(part, PagePart::Rows(_)));
+        let (name, position) = sole.filter(|_| pages)?;
+        let held = self.session.portal_stored(name)?.origin.is_some();
+        held.then(|| (name.into(), position, proof))
     }
 
     /// Whether the proxy answers `frame` on the stored portal `name`. Of a

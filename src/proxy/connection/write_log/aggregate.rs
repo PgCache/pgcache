@@ -496,15 +496,25 @@ impl TableAggregate {
         self.merged_predicates += other.merged_predicates;
         self.deletes.extend(other.deletes);
         self.updates.extend(other.updates);
-        if self.deletes.len() + self.updates.len() > UPDATE_DELETE_PREDICATE_CAP
-            || self.merged_predicates > MERGED_PREDICATE_CAP
-        {
+        if self.predicates_overflow() || self.merged_predicates > MERGED_PREDICATE_CAP {
             self.degrade_opaque();
             crate::metrics::handles()
                 .raw
                 .cap_degraded_update_delete
                 .increment(1);
         }
+    }
+
+    /// Count one more merged predicate. Returns whether the merged store
+    /// is past its cap.
+    pub(super) fn merged_predicate_count(&mut self) -> bool {
+        self.merged_predicates += 1;
+        self.merged_predicates > MERGED_PREDICATE_CAP
+    }
+
+    /// Whether the unmerged DELETE and UPDATE predicates are past their cap.
+    pub(super) fn predicates_overflow(&self) -> bool {
+        self.deletes.len() + self.updates.len() > UPDATE_DELETE_PREDICATE_CAP
     }
 
     /// Collapse to table-level opaque, discarding the finer row-predicate state.

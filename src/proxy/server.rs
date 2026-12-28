@@ -11,22 +11,18 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
 use super::SharedProxyStatus;
-use super::{
-    CacheabilityStore, ConnectionError, ConnectionResult, StatusSenderUpdater, connection_task,
-};
+use super::connection::{ConnectionContext, connection_task};
+use super::{CacheabilityStore, ConnectionError, ConnectionResult, StatusSenderUpdater};
 use crate::admin::admin_server_spawn;
 use crate::profiling::{runtime_build, runtime_shared_build};
 use crate::result::{MapIntoReport, ReportExt, error_chain_format};
 use crate::{
     cache::query::{CacheableQuery, SubstitutedQuery},
-    cache::{
-        CacheDispatchHandle, CacheDispatchUpdater, PinnedQuery, cache_generation_start,
-        cache_supervise,
-    },
+    cache::{CacheDispatchUpdater, PinnedQuery, cache_generation_start, cache_supervise},
     catalog::{FunctionCatalog, FunctionVolatility, SharedFunctionCatalog},
     pg::{cdc::replication_cleanup, connect},
     query::ast::query_tree_convert_raw,
-    settings::{Settings, SslMode},
+    settings::Settings,
     telemetry, tls,
 };
 
@@ -323,35 +319,13 @@ pub fn proxy_run(
     }
 }
 
-/// Per-connection values cloned into every accepted connection's task.
-struct ConnectionContext {
-    ssl_mode: SslMode,
-    server_name: EcoString,
-    origin_database: EcoString,
-    dispatch_handle: CacheDispatchHandle,
-    tls_acceptor: Option<Arc<tls::TlsAcceptor>>,
-    function_catalog: SharedFunctionCatalog,
-    cacheability_store: Arc<CacheabilityStore>,
-}
+/// Hand an accepted socket to its own connection task.
+fn connection_spawn(context: &ConnectionContext, socket: TcpStream, addrs: &[SocketAddr]) {
+    let _ = socket.set_nodelay(true);
+    crate::metrics::handles().conn.total.increment(1);
+    debug!("socket accepted");
 
-impl ConnectionContext {
-    fn connection_spawn(&self, socket: TcpStream, addrs: &[SocketAddr]) {
-        let _ = socket.set_nodelay(true);
-        crate::metrics::handles().conn.total.increment(1);
-        debug!("socket accepted");
-
-        tokio::spawn(connection_task(
-            socket,
-            addrs.to_vec(),
-            self.ssl_mode,
-            self.server_name.clone(),
-            self.dispatch_handle.clone(),
-            self.tls_acceptor.clone(),
-            Arc::clone(&self.function_catalog),
-            self.origin_database.clone(),
-            Arc::clone(&self.cacheability_store),
-        ));
-    }
+    tokio::spawn(connection_task(socket, addrs.to_vec(), context.clone()));
 }
 
 /// Resolve the origin, bind the listener, and accept connections until
@@ -398,7 +372,7 @@ async fn accept_run(
                         format!("accept error: {e}"),
                     )))
                 })?;
-                context.connection_spawn(socket, &addrs);
+                connection_spawn(&context, socket, &addrs);
             }
         }
     }

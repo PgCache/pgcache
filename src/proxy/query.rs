@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ecow::EcoString;
 use smallvec::SmallVec;
 use tokio_util::bytes::BytesMut;
 use tracing::debug;
@@ -13,7 +14,9 @@ use crate::{
         query_tree_has_volatile_function_except,
     },
     catalog::{FunctionCatalog, schema_is_builtin},
-    query::ast::rope::{Body, Function, NodeKind, QueryTree, SelectItem, View},
+    query::ast::rope::{
+        Body, Function, NodeKind, NodeRef, QueryTree, Scalar, Select, SelectItem, View,
+    },
     query::ast::{
         AstError, LiteralValue, NodeId, RawBatchStatement, RawStatement, statement_convert_raw,
         statement_session_effect_raw, statements_convert_raw,
@@ -35,12 +38,7 @@ fn select_items_certain(tree: &QueryTree) -> SmallVec<[NodeId; 4]> {
     let Body::Select(select) = query.body() else {
         return SmallVec::new();
     };
-    let conditional = query.ctes().len() > 0
-        || query.has_limit()
-        || select.from().len() > 0
-        || select.where_clause().is_some()
-        || select.group_by().len() > 0
-        || select.having().is_some();
+    let conditional = query.ctes().len() > 0 || query.has_limit() || select_row_conditional(select);
     if conditional {
         return SmallVec::new();
     }
@@ -55,6 +53,14 @@ fn select_items_certain(tree: &QueryTree) -> SmallVec<[NodeId; 4]> {
         .collect()
 }
 
+/// Whether a clause of `select` can leave it without a row.
+fn select_row_conditional(select: Select<'_>) -> bool {
+    select.from().len() > 0
+        || select.where_clause().is_some()
+        || select.group_by().len() > 0
+        || select.having().is_some()
+}
+
 /// The settings effect of the `set_config` calls in a converted statement:
 /// each call with a literal name touches that setting (an untracked name is
 /// a custom setting), scoped by a literal `is_local`; a bound or computed
@@ -67,73 +73,134 @@ fn select_items_certain(tree: &QueryTree) -> SmallVec<[NodeId; 4]> {
 /// only asks when the text mentions `set_config`, so finding no call means
 /// it hides somewhere the converter does not model and the answer is
 /// likewise everything.
-fn set_config_calls_effect(tree: &QueryTree) -> SetConfigEffects {
-    let unknown = SetConfigEffects {
-        settings: SettingsEffect::all(),
-        custom: CustomSettingEffects::new(),
-        tracked: false,
-    };
+fn set_config_calls_scan(tree: &QueryTree) -> SetConfigScan {
+    let certain = select_items_certain(tree);
+    let calls = tree.root().node_ref().subtree().filter(|position| {
+        matches!(position.kind(), NodeKind::Function { name, .. } if name.eq_ignore_ascii_case("set_config"))
+    });
     let mut settings = SettingsEffect::NONE;
     let mut custom = CustomSettingEffects::new();
-    let mut calls = 0usize;
-    let certain = select_items_certain(tree);
-    for position in tree.root().node_ref().subtree() {
-        let NodeKind::Function { schema, name, .. } = position.kind() else {
-            continue;
+    let mut found = false;
+    for position in calls {
+        found = true;
+        let Some(call) = set_config_call_effect(position, certain.contains(&position.id())) else {
+            return SetConfigScan::unknown();
         };
-        if !name.eq_ignore_ascii_case("set_config") {
-            continue;
-        }
-        if !schema_is_builtin(schema.as_deref()) {
-            return unknown;
-        }
-        calls += 1;
-        let mut args = Function::from_ref(position).args();
-        let Some(LiteralValue::String(name)) = args.next().and_then(|arg| arg.literal()) else {
-            return unknown;
-        };
-        let value = args.next();
-        let local = match args.next().and_then(|arg| arg.literal()) {
-            Some(LiteralValue::Boolean(local)) => Some(*local),
-            _ => None,
-        };
-        if let Some(guc) = Guc::parse(name.as_str()) {
-            settings = settings.union(SettingsEffect::guc(guc, local.unwrap_or(false)));
-        } else {
-            // Without a literal `is_local` the scope is unknown, and so is
-            // the setting.
-            let value = value.filter(|_| local.is_some() && certain.contains(&position.id()));
-            let parameter = value.and_then(|value| value.placeholder());
-            let value = match value.and_then(|value| value.literal()) {
-                Some(LiteralValue::String(value)) => Some(value.clone()),
-                _ => None,
-            };
-            let local = local.unwrap_or(false);
-            custom.push(CustomSettingEffect {
-                name: name.to_ascii_lowercase(),
-                value,
-                parameter,
-                local,
-            });
+        match call {
+            SetConfigCall::Tracked(effect) => settings = settings.union(effect),
+            SetConfigCall::Custom(effect) => custom.push(effect),
         }
     }
-    if calls == 0 {
-        return unknown;
+    if !found {
+        return SetConfigScan::unknown();
     }
-    SetConfigEffects {
+    // Every call named its setting: the isolation default is touched only
+    // when one of them names it.
+    let isolation = if settings.touches(Guc::DefaultTransactionIsolation) {
+        IsolationEffect::SessionUnknown
+    } else {
+        IsolationEffect::None
+    };
+    SetConfigScan {
+        isolation,
         settings,
         custom,
         tracked: true,
     }
 }
 
-/// What a statement's `set_config` calls do to the session: the tracked
-/// settings and the custom settings they name, and whether every call named
-/// its setting by a literal (`tracked`); otherwise anything may have changed.
-struct SetConfigEffects {
+/// What one `set_config` call sets.
+enum SetConfigCall {
+    Tracked(SettingsEffect),
+    Custom(CustomSettingEffect),
+}
+
+/// What the `set_config` call at `position` sets; `None` when it may change
+/// anything. `certain` is whether origin is certain to evaluate the call.
+fn set_config_call_effect(position: NodeRef<'_>, certain: bool) -> Option<SetConfigCall> {
+    let NodeKind::Function { schema, .. } = position.kind() else {
+        return None;
+    };
+    if !schema_is_builtin(schema.as_deref()) {
+        return None;
+    }
+    let mut args = Function::from_ref(position).args();
+    let Some(LiteralValue::String(name)) = args.next().and_then(|arg| arg.literal()) else {
+        return None;
+    };
+    let value = args.next();
+    let local = match args.next().and_then(|arg| arg.literal()) {
+        Some(LiteralValue::Boolean(local)) => Some(*local),
+        _ => None,
+    };
+    Some(match Guc::parse(name.as_str()) {
+        Some(guc) => SetConfigCall::Tracked(SettingsEffect::guc(guc, local.unwrap_or(false))),
+        None => {
+            // Without a literal `is_local` the scope is unknown, and so is
+            // the setting.
+            let value = value.filter(|_| local.is_some() && certain);
+            SetConfigCall::Custom(custom_setting_effect(name, value, local.unwrap_or(false)))
+        }
+    })
+}
+
+/// A `set_config` of the custom setting `name` to `value`, when the value
+/// is one the proxy may read off the call.
+fn custom_setting_effect(
+    name: &EcoString,
+    value: Option<Scalar<'_>>,
+    local: bool,
+) -> CustomSettingEffect {
+    let parameter = value.and_then(|value| value.placeholder());
+    let value = match value.and_then(|value| value.literal()) {
+        Some(LiteralValue::String(value)) => Some(value.clone()),
+        _ => None,
+    };
+    CustomSettingEffect {
+        name: name.to_ascii_lowercase(),
+        value,
+        parameter,
+        local,
+    }
+}
+
+/// What a statement's `set_config` calls may do to the session: the
+/// isolation default, the tracked settings and the custom settings they
+/// name, and whether every call named its setting by a literal (`tracked`);
+/// otherwise anything may have changed.
+struct SetConfigScan {
+    isolation: IsolationEffect,
     settings: SettingsEffect,
     custom: CustomSettingEffects,
+    /// Such a call is then no write: it changes no table.
     tracked: bool,
+}
+
+impl SetConfigScan {
+    /// `set_config` can hide in any forwarded statement (a SELECT, a DO
+    /// block, a CALL); a text scan is the conservative catch-all, and a
+    /// false positive only costs a re-probe. A converted SELECT narrows it
+    /// to the settings its calls name (PGC-287).
+    fn of_statement(sql: &str, select: Option<&QueryTree>) -> Self {
+        if !sql_mentions_set_config(sql) {
+            return Self {
+                isolation: IsolationEffect::None,
+                settings: SettingsEffect::NONE,
+                custom: CustomSettingEffects::new(),
+                tracked: false,
+            };
+        }
+        select.map_or_else(Self::unknown, set_config_calls_scan)
+    }
+
+    fn unknown() -> Self {
+        Self {
+            isolation: IsolationEffect::SessionUnknown,
+            settings: SettingsEffect::all(),
+            custom: CustomSettingEffects::new(),
+            tracked: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -318,122 +385,56 @@ fn statement_action(
     session: SessionEffect,
     function_catalog: &Arc<FunctionCatalog>,
 ) -> Action {
-    // `set_config('default_transaction_isolation', ...)` can hide in any
-    // forwarded statement (a SELECT, a DO block, a CALL); a text scan is the
-    // conservative catch-all, and a false positive only costs a re-probe.
-    let mentions_set_config = sql_mentions_set_config(sql);
-    let mut isolation = if mentions_set_config {
-        IsolationEffect::SessionUnknown
+    let select = if let Ok(RawStatement::Select {
+        converted: Ok(query),
+        ..
+    }) = &converted
+    {
+        Some(query)
     } else {
-        IsolationEffect::None
+        None
     };
-    // Same scan for the tracked session settings (PGC-287); a converted SELECT
-    // narrows it to the settings its literal `set_config` names below.
-    let mut settings = if mentions_set_config {
-        SettingsEffect::all()
-    } else {
-        SettingsEffect::NONE
-    };
-    let mut custom_settings = CustomSettingEffects::new();
-    // A SELECT whose `set_config` calls all name their setting is tracked by
-    // those names; such a call is then no write (it changes no table).
-    let mut set_config_tracked = false;
-    // An uncacheable SELECT whose volatile calls are all PostgreSQL's own
-    // (`now()`, `nextval()`) runs no user code.
-    let mut builtin_volatile_only = false;
-
+    let scan = SetConfigScan::of_statement(sql, select);
+    let isolation = scan.isolation;
     let mut action = match converted {
         Ok(RawStatement::Select {
             converted: Ok(query),
             ..
-        }) => {
-            if mentions_set_config {
-                let effects = set_config_calls_effect(&query);
-                // Every call named its setting: the isolation default is
-                // touched only when one of them names it.
-                if effects.tracked && !effects.settings.touches(Guc::DefaultTransactionIsolation) {
-                    isolation = IsolationEffect::None;
-                }
-                settings = effects.settings;
-                custom_settings = effects.custom;
-                set_config_tracked = effects.tracked;
-            }
-            // `SELECT pgcache_explain(...)` is intercepted before cacheability
-            // classification (it would otherwise be an uncacheable unknown
-            // function) and routed to the cache to explain a cached plan.
-            if let Some(spec) = explain_spec_extract(&query) {
-                Action::Explain(Arc::new(spec))
-            } else {
-                match CacheableQuery::classify(&query, function_catalog.as_ref()) {
-                    Ok(cacheable_query) => Action::CacheCheck(DigestedQuery::new(cacheable_query)),
-                    Err(cacheability_error) => {
-                        debug!(%cacheability_error, "uncacheable SELECT");
-                        // A volatile (or unknown) function anywhere in the query
-                        // can modify the database, so an uncacheable SELECT
-                        // carrying one is a potential write (PGC-124). Scanned
-                        // only now that the query is known uncacheable — the
-                        // cacheable path never pays for it.
-                        let exempt = set_config_tracked.then_some("set_config");
-                        let effects = if query_tree_has_volatile_function_except(
-                            &query,
-                            function_catalog,
-                            exempt,
-                        ) {
-                            builtin_volatile_only =
-                                !query_tree_has_user_function(&query, function_catalog);
-                            StatementEffects::write(WriteClass::Connection, isolation)
-                        } else {
-                            StatementEffects::read_only(isolation, None)
-                        };
-                        Action::Forward(ForwardReason::UncacheableSelect, effects)
-                    }
-                }
-            }
-        }
+        }) => select_action(&query, &scan, function_catalog),
         Ok(RawStatement::Select {
             converted: Err(ast_error),
             cte_write,
         }) => {
-            let reason = ast_error_forward_reason(&ast_error);
-            match cte_write {
-                // A data-modifying CTE: the "select" writes.
-                Some(class) => Action::Forward(reason, StatementEffects::write(class, isolation)),
-                // No converted tree to scan for volatile (writing) functions,
-                // and a partial raw-tree scan would be unsound in exactly the
-                // way it is meant to prevent — so the failure direction is
-                // "assume it wrote", the same policy as a parse failure
-                // (PGC-449). Conversion failures are rare, exotic SELECTs;
-                // the converted-but-uncacheable arm keeps the precise scan.
-                None => Action::Forward(
-                    reason,
-                    StatementEffects::write(WriteClass::Connection, isolation),
-                ),
-            }
+            // A data-modifying CTE: the "select" writes. Without one there
+            // is no converted tree to scan for volatile (writing) functions,
+            // and a partial raw-tree scan would be unsound in exactly the
+            // way it is meant to prevent — so the failure direction is
+            // "assume it wrote", the same policy as a parse failure
+            // (PGC-449). Conversion failures are rare, exotic SELECTs;
+            // the converted-but-uncacheable arm keeps the precise scan.
+            let class = cte_write.unwrap_or(WriteClass::Connection);
+            Action::Forward(
+                ast_error_forward_reason(&ast_error),
+                write_effects(class, isolation),
+            )
         }
         Ok(RawStatement::Write(class)) => Action::Forward(
             ForwardReason::UnsupportedStatement,
-            StatementEffects::write(class, isolation),
+            write_effects(class, isolation),
         ),
         Ok(RawStatement::ReadOnlyUtility {
             transaction,
             isolation: statement_isolation,
-            settings: statement_settings,
-            custom_settings: statement_custom_settings,
+            settings,
+            custom_settings,
         }) => Action::Forward(
             ForwardReason::UnsupportedStatement,
             // Only a whitelisted utility carries a parsed effect; the
             // set_config scan still applies (a SET can't call it, so this is
             // just the general rule).
-            StatementEffects::read_only(
-                if statement_isolation == IsolationEffect::None {
-                    isolation
-                } else {
-                    statement_isolation
-                },
-                transaction,
-            )
-            .with_settings(statement_settings)
-            .with_custom_settings(statement_custom_settings),
+            StatementEffects::read_only(isolation_or(statement_isolation, isolation), transaction)
+                .with_settings(settings)
+                .with_custom_settings(custom_settings),
         ),
         Err(ast_error) => Action::Forward(
             ast_error_forward_reason(&ast_error),
@@ -441,20 +442,79 @@ fn statement_action(
         ),
     };
     if let Action::Forward(_, effects) = &mut action {
-        // A write the proxy cannot attribute to tables (CALL, DO, a user's
-        // volatile function, a batch, DDL) may run code that changes the
-        // session's settings or role, and nothing in the statement text says so.
-        if matches!(effects.write, Some(WriteClass::Connection)) && !builtin_volatile_only {
-            effects.settings = SettingsEffect::all();
-            if effects.isolation == IsolationEffect::None {
-                effects.isolation = IsolationEffect::SessionUnknown;
-            }
-        }
-        effects.settings = effects.settings.union(settings);
-        effects.custom_settings.extend(custom_settings);
+        effects.settings = effects.settings.union(scan.settings);
+        effects.custom_settings.extend(scan.custom);
         effects.session = session;
     }
     action
+}
+
+/// `statement` unless the statement states no isolation effect.
+fn isolation_or(statement: IsolationEffect, scanned: IsolationEffect) -> IsolationEffect {
+    if statement == IsolationEffect::None {
+        scanned
+    } else {
+        statement
+    }
+}
+
+/// The effects of a write. One the proxy cannot attribute to tables (CALL,
+/// DO, a user's volatile function, DDL) may run code that changes the
+/// session's settings or role, and nothing in the statement text says so.
+fn write_effects(class: WriteClass, isolation: IsolationEffect) -> StatementEffects {
+    let unattributed = matches!(class, WriteClass::Connection);
+    let mut effects = StatementEffects::write(class, isolation);
+    if unattributed {
+        effects.settings = SettingsEffect::all();
+        effects.isolation = isolation_or(effects.isolation, IsolationEffect::SessionUnknown);
+    }
+    effects
+}
+
+/// The verdict for a SELECT the converter took.
+fn select_action(
+    query: &QueryTree,
+    scan: &SetConfigScan,
+    function_catalog: &Arc<FunctionCatalog>,
+) -> Action {
+    // `SELECT pgcache_explain(...)` is intercepted before cacheability
+    // classification (it would otherwise be an uncacheable unknown
+    // function) and routed to the cache to explain a cached plan.
+    if let Some(spec) = explain_spec_extract(query) {
+        return Action::Explain(Arc::new(spec));
+    }
+    match CacheableQuery::classify(query, function_catalog.as_ref()) {
+        Ok(cacheable_query) => Action::CacheCheck(DigestedQuery::new(cacheable_query)),
+        Err(cacheability_error) => {
+            debug!(%cacheability_error, "uncacheable SELECT");
+            Action::Forward(
+                ForwardReason::UncacheableSelect,
+                uncacheable_select_effects(query, scan, function_catalog),
+            )
+        }
+    }
+}
+
+/// A volatile (or unknown) function anywhere in the query can modify the
+/// database, so an uncacheable SELECT carrying one is a potential write
+/// (PGC-124). Scanned only once the query is known uncacheable — the
+/// cacheable path never pays for it.
+fn uncacheable_select_effects(
+    query: &QueryTree,
+    scan: &SetConfigScan,
+    function_catalog: &Arc<FunctionCatalog>,
+) -> StatementEffects {
+    let exempt = scan.tracked.then_some("set_config");
+    if !query_tree_has_volatile_function_except(query, function_catalog, exempt) {
+        return StatementEffects::read_only(scan.isolation, None);
+    }
+    // Volatile calls that are all PostgreSQL's own (`now()`, `nextval()`)
+    // run no user code.
+    if query_tree_has_user_function(query, function_catalog) {
+        write_effects(WriteClass::Connection, scan.isolation)
+    } else {
+        StatementEffects::write(WriteClass::Connection, scan.isolation)
+    }
 }
 
 #[cfg(test)]
@@ -984,11 +1044,9 @@ mod tests {
         }
     }
 
-    /// PGC-631: a text of several statements leaves what each statement
-    /// leaves sent alone, in order, and no connection-scoped write of its
-    /// own.
+    /// The session setup and reset texts clients send as one request.
     #[test]
-    fn test_analyze_batch_effects_follow_each_statement() {
+    fn test_analyze_batch_effects_of_session_setup_texts() {
         let fv = now_catalog();
 
         // Drizzle's Supabase RLS setup, sent inside a block.
@@ -1032,6 +1090,14 @@ mod tests {
             !effects[4].settings.all,
             "a volatile builtin runs no user code"
         );
+    }
+
+    /// PGC-631: a text of several statements leaves what each statement
+    /// leaves sent alone, in order, and no connection-scoped write of its
+    /// own.
+    #[test]
+    fn test_analyze_batch_effects_follow_each_statement() {
+        let fv = now_catalog();
 
         // A write keeps its own table scope.
         let effects = batch_effects(

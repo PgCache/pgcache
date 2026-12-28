@@ -22,6 +22,7 @@ use crate::cache::StoredPortal;
 use crate::cache::portal_proof::OriginRead;
 use crate::oid::TypeOid;
 use crate::pg::protocol::ByteString;
+use crate::pg::protocol::extended::ParsedParseMessage;
 use crate::pg::protocol::session::{ResultFormats, StatementType};
 use crate::query::write::StatementEffects;
 
@@ -91,18 +92,16 @@ pub(super) struct Statement {
 impl Statement {
     /// The statement a Parse proposes.
     pub(super) fn new(
-        name: EcoString,
-        sql: ByteString,
-        parameter_oids: Vec<TypeOid>,
+        parsed: ParsedParseMessage,
         sql_type: StatementType,
         effects: StatementEffects,
         parse_frame: Bytes,
     ) -> Self {
         Self {
-            name,
-            sql,
-            client_parameter_oids: parameter_oids.clone(),
-            parameter_oids,
+            name: parsed.statement_name,
+            sql: parsed.sql,
+            client_parameter_oids: parsed.parameter_oids.clone(),
+            parameter_oids: parsed.parameter_oids,
             sql_type,
             parameter_description: None,
             row_description: None,
@@ -119,6 +118,50 @@ impl Statement {
     pub(super) fn state(&self) -> StatementState {
         self.state
     }
+
+    /// Settle the statement's answered Parse. Origin holds it only if
+    /// `origin` answered and no simple Query dropped it behind the Parse.
+    fn accept(&mut self, origin: bool) -> Accepted {
+        let origin_holds = origin && !self.origin_dropped;
+        let client_dropped = self.client_dropped;
+        self.origin_dropped = false;
+        self.client_dropped = false;
+        self.state = if origin_holds {
+            StatementState::Present
+        } else {
+            StatementState::Absent
+        };
+        Accepted {
+            name: self.name.clone(),
+            origin_holds,
+            client_dropped,
+        }
+    }
+
+    /// Origin no longer holds the statement.
+    fn origin_lose(&mut self) {
+        if self.state == StatementState::Present {
+            self.state = StatementState::Absent;
+        }
+    }
+
+    /// A simple Query went to origin behind the statement's Parse: an
+    /// unnamed Parse still on the wire is prepared and then dropped.
+    fn parse_overtake(&mut self, client: bool) {
+        let unnamed_proposed = self.name.is_empty() && self.state == StatementState::Proposed;
+        if unnamed_proposed {
+            self.origin_dropped = true;
+            self.client_dropped |= client;
+        }
+    }
+}
+
+/// What settling an answered Parse found.
+struct Accepted {
+    name: EcoString,
+    origin_holds: bool,
+    /// A simple Query of the client's dropped the statement behind its Parse.
+    client_dropped: bool,
 }
 
 impl Portal {
@@ -374,34 +417,36 @@ impl Session {
 
     fn parse_accept(&mut self, id: StatementId, origin: bool) {
         let unanswered = self.parse_settle(id);
-        let Some(statement) = self.statement_mut(id) else {
+        let Some(accepted) = self
+            .statement_mut(id)
+            .map(|statement| statement.accept(origin))
+        else {
             return;
         };
-        let origin_holds = origin && !statement.origin_dropped;
-        let client_dropped = statement.client_dropped;
-        statement.origin_dropped = false;
-        statement.client_dropped = false;
-        statement.state = if origin_holds {
-            StatementState::Present
-        } else {
-            StatementState::Absent
-        };
-        let name = statement.name.clone();
-        if origin && name.is_empty() {
-            self.origin_unnamed = origin_holds.then_some(id);
-        }
         if origin {
-            // Origin had no statement of the name, whatever a PREPARE did.
-            self.foreign.retain(|foreign| *foreign != name);
+            self.origin_accept_note(id, &accepted);
         }
         if !unanswered {
             return;
         }
-        if client_dropped {
+        if accepted.client_dropped {
             self.statement_release(id);
             return;
         }
-        // The hold the unanswered Parse had becomes the name's.
+        self.name_hold(accepted.name, id);
+    }
+
+    /// Origin answered the Parse of `id` itself.
+    fn origin_accept_note(&mut self, id: StatementId, accepted: &Accepted) {
+        if accepted.name.is_empty() {
+            self.origin_unnamed = accepted.origin_holds.then_some(id);
+        }
+        // Origin had no statement of the name, whatever a PREPARE did.
+        self.foreign.retain(|foreign| *foreign != accepted.name);
+    }
+
+    /// The hold the unanswered Parse of `id` had becomes the name's.
+    fn name_hold(&mut self, name: EcoString, id: StatementId) {
         let named = !name.is_empty();
         match self.names.insert(name, id) {
             Some(previous) => self.statement_release(previous),
@@ -521,11 +566,7 @@ impl Session {
     /// nothing has is not an error.
     pub(super) fn statement_close(&mut self, name: &str, origin: bool) {
         if origin {
-            self.closing_remove(name);
-            self.foreign.retain(|foreign| foreign != name);
-            if name.is_empty() {
-                self.origin_unnamed = None;
-            }
+            self.origin_close_note(name);
         }
         if let Some(id) = self.names.remove(name) {
             if !name.is_empty() {
@@ -535,6 +576,15 @@ impl Session {
                     .decrement(1.0);
             }
             self.statement_release(id);
+        }
+    }
+
+    /// Origin closed the statement called `name`.
+    fn origin_close_note(&mut self, name: &str) {
+        self.closing_remove(name);
+        self.foreign.retain(|foreign| foreign != name);
+        if name.is_empty() {
+            self.origin_unnamed = None;
         }
     }
 
@@ -670,11 +720,9 @@ impl Session {
     }
 
     fn origin_unnamed_drop(&mut self, client: bool) {
-        if let Some(id) = self.origin_unnamed.take()
-            && let Some(statement) = self.statement_mut(id)
-            && statement.state == StatementState::Present
-        {
-            statement.state = StatementState::Absent;
+        let unnamed = self.origin_unnamed.take();
+        if let Some(statement) = unnamed.and_then(|id| self.statement_mut(id)) {
+            statement.origin_lose();
         }
         // An unnamed Parse still on the wire ahead of the query is prepared
         // and then dropped.
@@ -685,12 +733,8 @@ impl Session {
             .chain(self.statement_bound(""))
             .collect();
         for id in proposed {
-            if let Some(statement) = self.statement_mut(id)
-                && statement.name.is_empty()
-                && statement.state == StatementState::Proposed
-            {
-                statement.origin_dropped = true;
-                statement.client_dropped |= client;
+            if let Some(statement) = self.statement_mut(id) {
+                statement.parse_overtake(client);
             }
         }
     }
@@ -722,9 +766,12 @@ mod tests {
 
     fn statement(name: &str, sql: &'static str) -> Statement {
         Statement::new(
-            name.into(),
-            ByteString::from_utf8(Bytes::from_static(sql.as_bytes())).expect("sql is utf-8"),
-            Vec::new(),
+            ParsedParseMessage {
+                statement_name: name.into(),
+                sql: ByteString::from_utf8(Bytes::from_static(sql.as_bytes()))
+                    .expect("sql is utf-8"),
+                parameter_oids: Vec::new(),
+            },
             StatementType::NonSelect,
             StatementEffects::default(),
             Bytes::from_static(sql.as_bytes()),
