@@ -13,10 +13,10 @@ use std::{
 };
 
 use pgcache_lib::tls::{MakeRustlsConnect, tls_config_with_cert};
-use pgtemp::{PgTempDB, PgTempDBBuilder};
 use tokio_postgres::{Client, Config, NoTls};
 use tokio_util::bytes::{Buf, BytesMut};
 
+use super::cluster::{CLUSTER_ADDR, TestCluster, TestClusterBuilder};
 use super::context::cdc_startup_wait;
 
 static CRYPTO_INIT: Once = Once::new();
@@ -117,68 +117,14 @@ pub(crate) fn proxy_wait_for_ready(pgcache: &mut PgCacheProcess) -> Result<(), E
 }
 
 pub(crate) struct TempDBs {
-    pub origin: PgTempDB,
-    pub cache: PgTempDB,
+    pub origin: TestCluster,
+    pub cache: TestCluster,
 }
 
-/// Attempts to start a test database on a fresh port before giving up.
-const PGTEMP_START_ATTEMPTS: usize = 5;
-
-/// The one address test databases listen on and every client dials. pgtemp
-/// alone checks its port free on `::1` only, and PostgreSQL starts even when
-/// the `127.0.0.1` side is taken, so a `127.0.0.1` client could reach another
-/// test's socket instead (PGC-471).
-const TEST_DB_ADDR: &str = "127.0.0.1";
-
-/// Start `builder`'s server listening only on [`TEST_DB_ADDR`], on a port
-/// checked free there, and prove the server answering on it is this one. A
-/// port taken between the check and PostgreSQL's bind fails the start (pgtemp
-/// panics) or the identity check; either retries on a fresh port.
-pub(crate) async fn pgtemp_start(builder: PgTempDBBuilder) -> Result<PgTempDB, Error> {
-    let mut last_error = Error::other("pgtemp start: no attempts made");
-    for _ in 0..PGTEMP_START_ATTEMPTS {
-        let port = find_available_port()?;
-        let attempt = builder
-            .clone()
-            .with_port(port)
-            .with_config_param("listen_addresses", TEST_DB_ADDR);
-        last_error = match tokio::task::spawn_blocking(move || attempt.start()).await {
-            Ok(db) => match pgtemp_identity_check(&db).await {
-                Ok(()) => return Ok(db),
-                Err(e) => e,
-            },
-            Err(e) => Error::other(format!("pgtemp start on port {port}: {e}")),
-        };
-    }
-    Err(last_error)
-}
-
-/// Whether the server on `db`'s port is `db` itself: its data directory must
-/// be the one pgtemp created.
-async fn pgtemp_identity_check(db: &PgTempDB) -> Result<(), Error> {
-    let client = test_db_connect(db).await?;
-    let row = client
-        .query_one("SELECT current_setting('data_directory')", &[])
-        .await
-        .map_err(Error::other)?;
-    let reported = std::fs::canonicalize(row.get::<_, String>(0))?;
-    let expected = std::fs::canonicalize(db.data_dir())?;
-    if reported == expected {
-        Ok(())
-    } else {
-        Err(Error::other(format!(
-            "port {} answered by {} instead of {}",
-            db.db_port(),
-            reported.display(),
-            expected.display()
-        )))
-    }
-}
-
-/// Connect to a test database on [`TEST_DB_ADDR`].
-pub(crate) async fn test_db_connect(db: &PgTempDB) -> Result<Client, Error> {
+/// Connect to a test database on [`CLUSTER_ADDR`].
+pub(crate) async fn test_db_connect(db: &TestCluster) -> Result<Client, Error> {
     let (client, connection) = Config::new()
-        .host(TEST_DB_ADDR)
+        .host(CLUSTER_ADDR)
         .port(db.db_port())
         .user(db.db_user())
         .dbname(db.db_name())
@@ -198,67 +144,45 @@ pub(crate) async fn test_db_connect(db: &PgTempDB) -> Result<Client, Error> {
 /// runs the one on the path: it needs the `pgcache_pgrx` extension.
 const ORIGIN_BIN_PATH_VAR: &str = "PGCACHE_TEST_ORIGIN_BIN";
 
-fn origin_builder() -> PgTempDBBuilder {
+fn origin_builder() -> TestClusterBuilder {
+    let builder = TestCluster::builder("origin_test");
     match std::env::var_os(ORIGIN_BIN_PATH_VAR) {
-        Some(path) => PgTempDBBuilder::new().with_bin_path(path),
-        None => PgTempDBBuilder::new(),
+        Some(path) => builder.bin_directory(path),
+        None => builder,
     }
 }
 
 pub(crate) async fn start_databases() -> Result<(TempDBs, Client), Error> {
-    let db = pgtemp_start(
-        origin_builder()
-            .with_dbname("origin_test")
-            .with_config_param("wal_level", "logical")
-            .with_config_param("synchronous_commit", "on")
-            // Postgres inherits a *pipe* for stderr from pgtemp, and nothing drains
-            // it. Without the collector, backends log straight to that pipe; once
-            // its 16 KB buffer fills, a backend blocks inside `write()` in
-            // `EmitErrorReport` — mid-query, holding the client's response — until
-            // something frees space. The cache DB already runs a collector; origin
-            // did not, so any test that makes origin log heavily (e.g. an error per
-            // query) could stall a client for tens of seconds. Give origin its own
-            // syslogger so the pipe is always drained.
-            .with_config_param("log_destination", "stderr")
-            .with_config_param("logging_collector", "on")
-            .with_config_param("log_directory", "/tmp/"),
-    )
-    .await?;
+    let origin = origin_builder()
+        .param("wal_level", "logical")
+        .param("synchronous_commit", "on")
+        // The collector keeps origin's log off the server's stderr and in
+        // `/tmp/`, where it outlasts the test.
+        .param("log_destination", "stderr")
+        .param("logging_collector", "on")
+        .param("log_directory", "/tmp/")
+        .start();
 
-    let db_cache = pgtemp_start(
-        PgTempDBBuilder::new()
-            .with_dbname("cache_test")
-            .with_config_param("log_destination", "stderr")
-            .with_config_param("log_directory", "/tmp/")
-            .with_config_param("logging_collector", "on")
-            .with_config_param(
-                "shared_preload_libraries",
-                "pgcache_pgrx,pg_stat_statements",
-            ),
-    )
-    .await?;
+    // pgcache drops and recreates the cache database at startup, with its
+    // extensions, so the cluster starts without it.
+    let cache = TestCluster::builder("cache_test")
+        .database_absent()
+        .param("log_destination", "stderr")
+        .param("log_directory", "/tmp/")
+        .param("logging_collector", "on")
+        .param(
+            "shared_preload_libraries",
+            "pgcache_pgrx,pg_stat_statements",
+        )
+        .start();
 
-    // Set up pgcache_pgrx extension on cache database
-    let cache_client = test_db_connect(&db_cache).await?;
+    let (origin, cache) = tokio::try_join!(origin, cache)?;
 
-    cache_client
-        .execute("CREATE EXTENSION pgcache_pgrx", &[])
-        .await
-        .map_err(Error::other)?;
+    // Publication and replication slot are created by pgcache's
+    // replication_provision(); origin only needs wal_level=logical.
+    let origin_client = test_db_connect(&origin).await?;
 
-    // Set up logical replication on origin
-    let origin_client = test_db_connect(&db).await?;
-
-    // Publication and replication slot are created by pgcache's replication_provision().
-    // The test only needs wal_level=logical on the origin (set in PgTempDBBuilder above).
-
-    Ok((
-        TempDBs {
-            origin: db,
-            cache: db_cache,
-        },
-        origin_client,
-    ))
+    Ok((TempDBs { origin, cache }, origin_client))
 }
 
 /// Spawn a pgcache process with the given extra CLI arguments.

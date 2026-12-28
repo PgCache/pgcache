@@ -5,10 +5,9 @@ use std::io::Error;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use pgtemp::PgTempDB;
 use tokio_postgres::Client;
 
-use crate::util::{TestContext, start_databases};
+use crate::util::{TestCluster, TestContext, start_databases};
 
 mod util;
 
@@ -24,7 +23,7 @@ const SIGNAL_OBJECTS: &str = "SELECT (SELECT count(*) FROM pg_event_trigger WHER
      + (SELECT count(*) FROM pg_namespace WHERE nspname = 'pgcache')";
 
 /// Run `pgcache --cleanup` against `origin` and return (exit ok, stdout).
-fn cleanup_run(origin: &PgTempDB, extra_args: &[&str]) -> Result<(bool, String), Error> {
+fn cleanup_run(origin: &TestCluster, extra_args: &[&str]) -> Result<(bool, String), Error> {
     let output = Command::new(env!("CARGO_BIN_EXE_pgcache"))
         .arg("--cleanup")
         .arg("--origin_host")

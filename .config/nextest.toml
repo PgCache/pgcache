@@ -1,3 +1,26 @@
 [profile.default]
 test-threads = 4
 
+# The iteration subset (`cargo pgctest-quick`): every unit test, and the
+# integration binaries whose tests average under five seconds. The binaries
+# left out wait through injected lag, long scripts or stress loops; the full
+# suite (`cargo pgctest-fault`) runs them.
+[profile.quick]
+default-filter = """
+not binary(/^(\
+composite_key_filter_test|\
+disk_pressure_test|\
+drop_recreate_test|\
+mv_build_race_test|\
+population_merge_chunk_test|\
+population_merge_gate_test|\
+protocol_differential|\
+publication_drift_test|\
+read_after_write_test|\
+readmission_deferral_test|\
+schema_signal_test|\
+serve_slow_population_test|\
+staging_reap_test|\
+toast_cdc_fault_test\
+)$/)
+"""

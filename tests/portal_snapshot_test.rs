@@ -7,12 +7,11 @@
 
 use std::io::Error;
 
-use pgtemp::{PgTempDB, PgTempDBBuilder};
 use serde_json::Value;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-use crate::util::{pgtemp_start, test_db_connect};
+use crate::util::{TestCluster, test_db_connect};
 
 mod util;
 
@@ -66,9 +65,9 @@ const READS: &[Read] = &[
 ];
 
 /// A database holding `items` and an MV-shaped copy of it. It stops when
-/// the returned `PgTempDB` drops.
-async fn database() -> Result<(PgTempDB, Client), Error> {
-    let db = pgtemp_start(PgTempDBBuilder::new().with_dbname("snapshot_order")).await?;
+/// the returned `TestCluster` drops.
+async fn database() -> Result<(TestCluster, Client), Error> {
+    let db = TestCluster::builder("snapshot_order").start().await?;
     let client = test_db_connect(&db).await?;
     client
         .batch_execute(

@@ -65,6 +65,12 @@ impl CdcStage {
     }
 }
 
+/// Whether a walsender on origin reports waiting for WAL while short of the
+/// position `$1`.
+const WALSENDER_ASLEEP: &str = "SELECT EXISTS (\
+     SELECT FROM pg_stat_replication r JOIN pg_stat_activity a USING (pid) \
+     WHERE a.wait_event = 'WalSenderWaitForWal' AND r.sent_lsn < $1::text::pg_lsn)";
+
 /// The CDC watermarks read from `/status`.
 struct CdcStatusSnapshot {
     /// `last_received_lsn`: the receive/liveness watermark (keepalive-advanced).
@@ -359,7 +365,7 @@ impl TestContext {
     }
 
     /// Connect through the pgcache proxy as `user`: a login role origin
-    /// authenticates (pgtemp trusts every role), so forwards run as it.
+    /// authenticates (the cluster trusts every role), so forwards run as it.
     pub(crate) async fn proxy_client_connect_as(&self, user: &str) -> Result<Client, Error> {
         let (client, connection) = Config::new()
             .host("127.0.0.1")
@@ -545,8 +551,31 @@ impl TestContext {
                     stage.progress(&cdc)
                 )));
             }
+            self.walsender_wake(&captured_lsn_str).await?;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Wake origin's walsender if it sleeps on WAL below `target` that it has
+    /// not sent. A logical walsender can miss the wakeup of a WAL flush and
+    /// sleep until the next one (fixed in PostgreSQL after 18.6, "Fix lost
+    /// wakeups in logical WAL senders"); an empty commit is that next flush.
+    async fn walsender_wake(&self, target: &str) -> Result<(), Error> {
+        let asleep: bool = self
+            .origin
+            .query_one(WALSENDER_ASLEEP, &[&target])
+            .await
+            .map_err(Error::other)?
+            .get(0);
+        if asleep {
+            // Its own session: the test may hold a transaction open on `origin`.
+            self.origin_connect()
+                .await?
+                .batch_execute("SELECT txid_current()")
+                .await
+                .map_err(Error::other)?;
+        }
+        Ok(())
     }
 
     /// The origin's current flush position, as the `0/HEX` text form.

@@ -2,6 +2,7 @@
 #![allow(unused_imports)]
 
 mod assertions;
+mod cluster;
 mod context;
 mod http;
 mod metrics;
@@ -21,6 +22,7 @@ pub(crate) use assertions::{
     assert_limit_order_decides, assert_proxy_rows_match_origin, assert_row_at, assert_row_fields,
     extract_row, result_rows, rows_of,
 };
+pub(crate) use cluster::TestCluster;
 pub(crate) use context::{TestContext, cache_settle_at, cdc_startup_wait, lsn_parse};
 pub(crate) use http::{http_get, http_post, http_put};
 pub(crate) use metrics::{
@@ -34,7 +36,7 @@ pub(crate) use process::{
     connect_pgcache_args, connect_pgcache_clock, connect_pgcache_pinned,
     connect_pgcache_pinned_fault, connect_pgcache_pinned_small_cache, connect_pgcache_small_cache,
     connect_pgcache_tls, find_available_port, pgcache_client_connect, pgcache_run_to_exit,
-    pgtemp_start, proxy_wait_for_ready, start_databases, test_db_connect,
+    proxy_wait_for_ready, start_databases, test_db_connect,
 };
 pub(crate) use replay::{
     Request, Step, query_step_build, response_render, steps_answer_assert, steps_replay, steps_run,
