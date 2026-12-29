@@ -65,6 +65,27 @@ pub fn results_match(
     cache: &QueryResult,
     strategy: SortStrategy,
 ) -> Result<(), String> {
+    counts_match(origin, cache, strategy)?;
+    column_types_match(&origin.column_type_oids, &cache.column_type_oids)?;
+    let column_type_oids = &origin.column_type_oids;
+    match strategy {
+        SortStrategy::None => rows_match(&origin.rows, &cache.rows, column_type_oids),
+        SortStrategy::Rows => rows_match(
+            &rows_sorted(&origin.rows),
+            &rows_sorted(&cache.rows),
+            column_type_oids,
+        ),
+        SortStrategy::Values => values_match(origin, cache),
+    }
+}
+
+/// Column and row counts. A value-sorted comparison ignores row shape, so
+/// it compares the value count instead of the column count.
+fn counts_match(
+    origin: &QueryResult,
+    cache: &QueryResult,
+    strategy: SortStrategy,
+) -> Result<(), String> {
     if strategy != SortStrategy::Values && origin.column_count != cache.column_count {
         return Err(format!(
             "column count differs: origin {}, pgcache {}",
@@ -78,63 +99,79 @@ pub fn results_match(
             cache.rows.len()
         ));
     }
-    // Result column types are part of the contract: a cached result
-    // serving e.g. float8 where origin serves float4 is a bug even when
-    // the text happens to match.
-    if !origin.column_type_oids.is_empty() && !cache.column_type_oids.is_empty() {
-        for (i, (ot, ct)) in origin
-            .column_type_oids
-            .iter()
-            .zip(cache.column_type_oids.iter())
-            .enumerate()
-        {
-            if ot != ct {
-                return Err(format!(
-                    "column {i} type differs: origin oid {ot}, pgcache oid {ct}"
-                ));
-            }
-        }
-    }
+    Ok(())
+}
 
-    match strategy {
-        SortStrategy::None => rows_match(&origin.rows, &cache.rows, &origin.column_type_oids),
-        SortStrategy::Rows => {
-            let mut o = origin.rows.clone();
-            let mut c = cache.rows.clone();
-            o.sort();
-            c.sort();
-            rows_match(&o, &c, &origin.column_type_oids)
-        }
-        SortStrategy::Values => {
-            // Column identity is lost in a value-sorted multiset, so the
-            // float tolerance is only sound when every column is a float
-            // type — otherwise it would bleed onto numeric/text values
-            // that happen to parse as floats.
-            let per_column: Option<Vec<f64>> = origin
-                .column_type_oids
-                .iter()
-                .map(|&oid| float_tolerance(oid))
-                .collect();
-            let tol = per_column.and_then(|tols| tols.into_iter().reduce(f64::max));
-            let mut o: Vec<String> = origin.rows.iter().flatten().cloned().collect();
-            let mut c: Vec<String> = cache.rows.iter().flatten().cloned().collect();
-            if o.len() != c.len() {
-                return Err(format!(
-                    "value count differs: origin {}, pgcache {}",
-                    o.len(),
-                    c.len()
-                ));
-            }
-            o.sort();
-            c.sort();
-            for (ov, cv) in o.iter().zip(c.iter()) {
-                let matched = ov == cv || tol.is_some_and(|tol| float_text_matches(ov, cv, tol));
-                if !matched {
-                    return Err(format!("value differs: origin {ov:?}, pgcache {cv:?}"));
-                }
-            }
-            Ok(())
-        }
+/// Result column types are part of the contract: a cached result serving
+/// e.g. float8 where origin serves float4 is a bug even when the text
+/// happens to match. A side that reports no types is not compared.
+fn column_types_match(origin: &[u32], cache: &[u32]) -> Result<(), String> {
+    if origin.is_empty() || cache.is_empty() {
+        return Ok(());
+    }
+    let differing = origin
+        .iter()
+        .zip(cache.iter())
+        .enumerate()
+        .find(|(_, (origin_oid, cache_oid))| origin_oid != cache_oid);
+    match differing {
+        Some((column, (origin_oid, cache_oid))) => Err(format!(
+            "column {column} type differs: origin oid {origin_oid}, pgcache oid {cache_oid}"
+        )),
+        None => Ok(()),
+    }
+}
+
+fn rows_sorted(rows: &[Vec<String>]) -> Vec<Vec<String>> {
+    let mut sorted = rows.to_vec();
+    sorted.sort();
+    sorted
+}
+
+/// The tolerance a value-sorted comparison may apply. Column identity is
+/// lost in a value-sorted multiset, so the float tolerance is only sound
+/// when every column is a float type — otherwise it would bleed onto
+/// numeric/text values that happen to parse as floats.
+fn values_tolerance(column_type_oids: &[u32]) -> Option<f64> {
+    let per_column: Option<Vec<f64>> = column_type_oids
+        .iter()
+        .map(|&oid| float_tolerance(oid))
+        .collect();
+    per_column.and_then(|tolerances| tolerances.into_iter().reduce(f64::max))
+}
+
+fn values_sorted(rows: &[Vec<String>]) -> Vec<String> {
+    let mut values: Vec<String> = rows.iter().flatten().cloned().collect();
+    values.sort();
+    values
+}
+
+/// Compare as a sorted multiset of individual values.
+fn values_match(origin: &QueryResult, cache: &QueryResult) -> Result<(), String> {
+    let tolerance = values_tolerance(&origin.column_type_oids);
+    let origin_values = values_sorted(&origin.rows);
+    let cache_values = values_sorted(&cache.rows);
+    if origin_values.len() != cache_values.len() {
+        return Err(format!(
+            "value count differs: origin {}, pgcache {}",
+            origin_values.len(),
+            cache_values.len()
+        ));
+    }
+    let differing =
+        origin_values
+            .iter()
+            .zip(cache_values.iter())
+            .find(|(origin_value, cache_value)| {
+                origin_value != cache_value
+                    && !tolerance
+                        .is_some_and(|tol| float_text_matches(origin_value, cache_value, tol))
+            });
+    match differing {
+        Some((origin_value, cache_value)) => Err(format!(
+            "value differs: origin {origin_value:?}, pgcache {cache_value:?}"
+        )),
+        None => Ok(()),
     }
 }
 

@@ -244,64 +244,67 @@ mod tests {
         assert_eq!(t.observe(&HashMap::from([(1, 2), (2, 5)]), &none), None);
     }
 
+    /// One read of group 1 at `version`, forwarded to origin or cache-served.
+    fn group_read(tracker: &mut MonotonicTracker, read: (i32, bool)) -> Option<Violation> {
+        let (version, forwarded) = read;
+        let forwarded_groups = if forwarded {
+            HashSet::from([1])
+        } else {
+            cache_served()
+        };
+        tracker.observe(&HashMap::from([(1, version)]), &forwarded_groups)
+    }
+
+    /// The verdict on the last of a sequence of `(version, forwarded)` reads
+    /// of group 1; every earlier read must pass.
+    fn last_read_verdict(reads: &[(i32, bool)]) -> Option<Violation> {
+        let mut tracker = MonotonicTracker::new();
+        let (&last, earlier) = reads.split_last().expect("at least one read");
+        for &read in earlier {
+            assert_eq!(group_read(&mut tracker, read), None);
+        }
+        group_read(&mut tracker, last)
+    }
+
+    fn backwards_move(previous: i32, observed: i32, forwarded: bool) -> Option<Violation> {
+        Some(Violation::Monotonic {
+            group: 1,
+            previous,
+            observed,
+            forwarded,
+        })
+    }
+
     #[test]
     fn test_monotonic_flags_backwards_move() {
-        let mut t = MonotonicTracker::new();
-        assert_eq!(t.observe(&HashMap::from([(1, 7)]), &cache_served()), None);
         assert_eq!(
-            t.observe(&HashMap::from([(1, 6)]), &cache_served()),
-            Some(Violation::Monotonic {
-                group: 1,
-                previous: 7,
-                observed: 6,
-                forwarded: false,
-            })
+            last_read_verdict(&[(7, false), (6, false)]),
+            backwards_move(7, 6, false)
         );
     }
 
     #[test]
     fn test_monotonic_counts_cache_read_below_forwarded_read() {
-        let mut t = MonotonicTracker::new();
-        assert_eq!(t.observe(&HashMap::from([(1, 5)]), &cache_served()), None);
-        assert_eq!(
-            t.observe(&HashMap::from([(1, 9)]), &HashSet::from([1])),
-            None
-        );
-        assert_eq!(t.observe(&HashMap::from([(1, 8)]), &cache_served()), None);
-        assert_eq!(t.forward_regressions(), 1);
+        let mut tracker = MonotonicTracker::new();
+        for read in [(5, false), (9, true), (8, false)] {
+            assert_eq!(group_read(&mut tracker, read), None);
+        }
+        assert_eq!(tracker.forward_regressions(), 1);
     }
 
     #[test]
     fn test_monotonic_flags_cache_read_below_earlier_cache_read() {
-        let mut t = MonotonicTracker::new();
-        assert_eq!(t.observe(&HashMap::from([(1, 6)]), &cache_served()), None);
         assert_eq!(
-            t.observe(&HashMap::from([(1, 9)]), &HashSet::from([1])),
-            None
-        );
-        assert_eq!(
-            t.observe(&HashMap::from([(1, 5)]), &cache_served()),
-            Some(Violation::Monotonic {
-                group: 1,
-                previous: 6,
-                observed: 5,
-                forwarded: false,
-            })
+            last_read_verdict(&[(6, false), (9, true), (5, false)]),
+            backwards_move(6, 5, false)
         );
     }
 
     #[test]
     fn test_monotonic_flags_forwarded_read_below_any_earlier_read() {
-        let mut t = MonotonicTracker::new();
-        assert_eq!(t.observe(&HashMap::from([(1, 7)]), &cache_served()), None);
         assert_eq!(
-            t.observe(&HashMap::from([(1, 6)]), &HashSet::from([1])),
-            Some(Violation::Monotonic {
-                group: 1,
-                previous: 7,
-                observed: 6,
-                forwarded: true,
-            })
+            last_read_verdict(&[(7, false), (6, true)]),
+            backwards_move(7, 6, true)
         );
     }
 
