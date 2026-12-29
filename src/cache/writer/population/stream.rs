@@ -27,9 +27,11 @@ use crate::cache::{CacheError, CacheResult, MapIntoReport, ReportExt};
 use crate::catalog::TableMetadata;
 use crate::oid::Oid;
 use crate::pg::{Lsn, OriginSnapshot};
-use crate::query::ast::rope::deparse::{from_deparse_with, where_clause_deparse_with};
+use crate::query::ast::NodeId;
+use crate::query::ast::rope::deparse::{
+    FilterClause, from_deparse_with, where_clause_deparse_with,
+};
 use crate::query::ast::rope::{Select, Table};
-use crate::query::ast::{Clause, NodeId};
 use crate::query::predicates::OuterJoinRole;
 use crate::query::resolve::{ResolvedQuery, SlotId};
 use crate::query::update::select_branches_with_source;
@@ -382,8 +384,7 @@ fn population_select_build(
     from_deparse_with(branch.from(), &mut cx, &mut buf);
     where_clause_deparse_with(
         branch.where_clause(),
-        Clause::Where,
-        " WHERE ",
+        FilterClause::Where,
         &mut cx,
         &mut buf,
     );

@@ -17,7 +17,9 @@ use super::ConnectionState;
 use crate::cache::RlsRelationTerms;
 use crate::cache::query::CacheableQuery;
 use crate::query::keying_settings::{KeyingSettings, RlsKeying, RlsPolicyFold, RlsRelationFold};
-use crate::query::transform::{SessionTermError, query_tree_term_fragments_fold};
+use crate::query::transform::{
+    SessionTermContext, SessionTermError, query_tree_term_fragments_fold,
+};
 
 impl ConnectionState {
     /// `keying` with the session context added when `query` names a
@@ -36,24 +38,7 @@ impl ConnectionState {
         in_block: bool,
     ) -> Result<Arc<KeyingSettings>, SessionTermError> {
         let own_terms = query.has_session_terms();
-        let mut secured: Vec<Arc<RlsRelationTerms>> = Vec::new();
-        let mut names: Vec<EcoString> = Vec::new();
-        if let Some(relations) = self.dispatch_handle.rls_relations()
-            && !relations.is_empty()
-        {
-            for (_, table) in query.tree().table_names() {
-                for relation in relations.relations_of(table).unwrap_or_default() {
-                    if secured
-                        .iter()
-                        .any(|known| known.relation_oid == relation.relation_oid)
-                    {
-                        continue;
-                    }
-                    names.extend(relation.settings().iter().cloned());
-                    secured.push(Arc::clone(relation));
-                }
-            }
-        }
+        let (mut secured, mut names) = self.secured_relations_collect(query);
         if secured.is_empty() && !own_terms {
             return Ok(keying);
         }
@@ -71,29 +56,13 @@ impl ConnectionState {
             Vec::new()
         };
         let rls = (!secured.is_empty()).then(|| {
-            let relations = secured
-                .iter()
-                .map(|relation| RlsRelationFold {
-                    relation_oid: relation.relation_oid,
-                    version: relation.version,
-                    policies: relation
-                        .policies
-                        .iter()
-                        .map(|policy| RlsPolicyFold {
-                            name: policy.name.clone(),
-                            values: query_tree_term_fragments_fold(
-                                &policy.tree,
-                                &policy.fragments,
-                                &terms,
-                            ),
-                        })
-                        .collect(),
-                })
-                .collect();
             Arc::new(RlsKeying {
                 current_user: terms.current_user.clone(),
                 row_security: self.session_settings.row_security(in_block),
-                relations,
+                relations: secured
+                    .iter()
+                    .map(|relation| relation_fold(relation, &terms))
+                    .collect(),
             })
         });
         Ok(Arc::new(KeyingSettings {
@@ -102,5 +71,53 @@ impl ConnectionState {
             rls,
             term_values,
         }))
+    }
+
+    /// The secured relations `query` names, each once, and the settings
+    /// their policies read. Both are empty, and unallocated, for a query
+    /// that names none.
+    fn secured_relations_collect(
+        &self,
+        query: &CacheableQuery,
+    ) -> (Vec<Arc<RlsRelationTerms>>, Vec<EcoString>) {
+        let mut secured: Vec<Arc<RlsRelationTerms>> = Vec::new();
+        let mut names: Vec<EcoString> = Vec::new();
+        let Some(relations) = self.dispatch_handle.rls_relations() else {
+            return (secured, names);
+        };
+        if relations.is_empty() {
+            return (secured, names);
+        }
+        let named = query
+            .tree()
+            .table_names()
+            .flat_map(|(_, table)| relations.relations_of(table).unwrap_or_default());
+        for relation in named {
+            let known = secured
+                .iter()
+                .any(|known| known.relation_oid == relation.relation_oid);
+            if !known {
+                names.extend(relation.settings().iter().cloned());
+                secured.push(Arc::clone(relation));
+            }
+        }
+        (secured, names)
+    }
+}
+
+/// One secured relation's policies with their term fragments folded under
+/// the session.
+fn relation_fold(relation: &RlsRelationTerms, terms: &SessionTermContext) -> RlsRelationFold {
+    RlsRelationFold {
+        relation_oid: relation.relation_oid,
+        version: relation.version,
+        policies: relation
+            .policies
+            .iter()
+            .map(|policy| RlsPolicyFold {
+                name: policy.name.clone(),
+                values: query_tree_term_fragments_fold(&policy.tree, &policy.fragments, terms),
+            })
+            .collect(),
     }
 }

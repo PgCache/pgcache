@@ -83,21 +83,39 @@ fn memo_default() -> usize {
     DEFAULT_MEMO_CACHE_SIZE
 }
 
+/// What a dynamic config is resolved from: each field as the flags,
+/// environment and config file settled it, unset where none named it.
+#[derive(Debug, Clone, Default)]
+pub struct DynamicConfigInputs {
+    pub cache_size: Option<usize>,
+    pub cache_policy: Option<CachePolicy>,
+    pub admission_threshold: Option<u32>,
+    pub allowed_tables: Option<Vec<String>>,
+    pub excluded_tables: Option<Vec<String>>,
+    pub log_level: Option<String>,
+    pub mv_size_ratio: Option<u32>,
+    pub mv_compute_min_rows: Option<u64>,
+    pub memo_cache_size: Option<usize>,
+    pub memory_limit: Option<usize>,
+    pub disk_limit: Option<usize>,
+}
+
 impl DynamicConfig {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        cache_size: Option<usize>,
-        cache_policy: Option<CachePolicy>,
-        admission_threshold: Option<u32>,
-        allowed_tables: Option<Vec<String>>,
-        excluded_tables: Option<Vec<String>>,
-        log_level: Option<String>,
-        mv_size_ratio: Option<u32>,
-        mv_compute_min_rows: Option<u64>,
-        memo_cache_size: Option<usize>,
-        memory_limit: Option<usize>,
-        disk_limit: Option<usize>,
-    ) -> Self {
+    /// `inputs` with the defaults filled in.
+    pub fn new(inputs: DynamicConfigInputs) -> Self {
+        let DynamicConfigInputs {
+            cache_size,
+            cache_policy,
+            admission_threshold,
+            allowed_tables,
+            excluded_tables,
+            log_level,
+            mv_size_ratio,
+            mv_compute_min_rows,
+            memo_cache_size,
+            memory_limit,
+            disk_limit,
+        } = inputs;
         Self {
             cache_size,
             cache_policy: cache_policy.unwrap_or_default(),
@@ -248,10 +266,13 @@ impl DynamicConfigHandle {
 
     /// If log_level changed, reload the tracing filter.
     fn log_level_reload(&self, new_level: Option<&str>) {
-        if let Ok(guard) = self.log_reload.lock()
-            && let Some(ref handle) = *guard
-            && let Err(e) = (handle.reload)(new_level.unwrap_or("info"))
-        {
+        let Ok(guard) = self.log_reload.lock() else {
+            return;
+        };
+        let Some(handle) = guard.as_ref() else {
+            return;
+        };
+        if let Err(e) = (handle.reload)(new_level.unwrap_or("info")) {
             tracing::error!("log level reload failed: {e}");
         }
     }
@@ -275,9 +296,7 @@ impl DynamicConfigHandle {
     #[cfg(test)]
     pub fn test_default() -> Self {
         Self::new(
-            DynamicConfig::new(
-                None, None, None, None, None, None, None, None, None, None, None,
-            ),
+            DynamicConfig::new(DynamicConfigInputs::default()),
             None,
             DynamicArgs::default(),
         )
@@ -329,19 +348,10 @@ impl DynamicConfigPatch {
     /// Merge this patch into an existing config, producing a new DynamicConfig.
     pub fn apply(&self, current: &DynamicConfig) -> DynamicConfig {
         let filter_changed = self.allowed_tables.is_some() || self.excluded_tables.is_some();
-        let allowed_tables = match &self.allowed_tables {
-            Some(v) => v.clone(),
-            None => current.allowed_tables.clone(),
-        };
-        let excluded_tables = match &self.excluded_tables {
-            Some(v) => v.clone(),
-            None => current.excluded_tables.clone(),
-        };
+        let allowed_tables = patched(&self.allowed_tables, &current.allowed_tables);
+        let excluded_tables = patched(&self.excluded_tables, &current.excluded_tables);
         DynamicConfig {
-            cache_size: match self.cache_size {
-                Some(v) => v,
-                None => current.cache_size,
-            },
+            cache_size: self.cache_size.unwrap_or(current.cache_size),
             cache_policy: self.cache_policy.unwrap_or(current.cache_policy),
             admission_threshold: self
                 .admission_threshold
@@ -353,23 +363,19 @@ impl DynamicConfigPatch {
             },
             allowed_tables,
             excluded_tables,
-            log_level: match &self.log_level {
-                Some(v) => v.clone(),
-                None => current.log_level.clone(),
-            },
+            log_level: patched(&self.log_level, &current.log_level),
             mv_size_ratio: self.mv_size_ratio.unwrap_or(current.mv_size_ratio),
             mv_compute_min_rows: self
                 .mv_compute_min_rows
                 .unwrap_or(current.mv_compute_min_rows),
             memo_cache_size: self.memo_cache_size.unwrap_or(current.memo_cache_size),
-            memory_limit: match self.memory_limit {
-                Some(v) => v,
-                None => current.memory_limit,
-            },
-            disk_limit: match self.disk_limit {
-                Some(v) => v,
-                None => current.disk_limit,
-            },
+            memory_limit: self.memory_limit.unwrap_or(current.memory_limit),
+            disk_limit: self.disk_limit.unwrap_or(current.disk_limit),
         }
     }
+}
+
+/// The patch's value for a field when it names one, the current value otherwise.
+fn patched<T: Clone>(patch: &Option<T>, current: &T) -> T {
+    patch.as_ref().unwrap_or(current).clone()
 }

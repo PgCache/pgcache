@@ -1223,19 +1223,15 @@ socket = "127.0.0.1:5434"
 // ==================== DynamicConfigPatch Tests ====================
 
 fn base_dynamic_config() -> DynamicConfig {
-    DynamicConfig::new(
-        Some(1_000_000),
-        Some(CachePolicy::Clock),
-        Some(2),
-        Some(vec!["public.users".to_owned()]),
-        Some(vec!["audit_logs".to_owned()]),
-        Some("info".to_owned()),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
+    DynamicConfig::new(DynamicConfigInputs {
+        cache_size: Some(1_000_000),
+        cache_policy: Some(CachePolicy::Clock),
+        admission_threshold: Some(2),
+        allowed_tables: Some(vec!["public.users".to_owned()]),
+        excluded_tables: Some(vec!["audit_logs".to_owned()]),
+        log_level: Some("info".to_owned()),
+        ..DynamicConfigInputs::default()
+    })
 }
 
 #[test]

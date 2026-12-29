@@ -21,6 +21,40 @@ use crate::id_hash::{BuildIdHasher, impl_id_hashable};
 const DOMAIN_TABLE: u8 = 1;
 const DOMAIN_ROLE: u8 = 2;
 
+/// A table as a read names it: the name it wrote and the search_path the
+/// read runs on.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NamedTable<'a> {
+    search_path: &'a [EcoString],
+    schema: Option<&'a str>,
+    name: &'a str,
+}
+
+impl<'a> NamedTable<'a> {
+    pub(crate) fn new(
+        search_path: &'a [EcoString],
+        schema: Option<&'a str>,
+        name: &'a str,
+    ) -> Self {
+        Self {
+            search_path,
+            schema,
+            name,
+        }
+    }
+
+    /// A qualified name means the same on every path, so the path is left
+    /// out of its key.
+    fn hash_into(self, hasher: &mut DefaultHasher) {
+        match self.schema {
+            Some(schema) => schema.hash(hasher),
+            None => self.search_path.hash(hasher),
+        }
+        self.schema.is_some().hash(hasher);
+        self.name.hash(hasher);
+    }
+}
+
 /// The hash of a question: a table name as a read wrote it, on a
 /// search_path, alone or for one role.
 #[repr(transparent)]
@@ -30,35 +64,19 @@ struct RefusalKey(u64);
 impl_id_hashable!(RefusalKey);
 
 impl RefusalKey {
-    fn table(search_path: &[EcoString], schema: Option<&str>, name: &str) -> Self {
+    fn table(table: NamedTable<'_>) -> Self {
         let mut hasher = DefaultHasher::new();
         hasher.write_u8(DOMAIN_TABLE);
-        Self::name_hash(&mut hasher, search_path, schema, name);
+        table.hash_into(&mut hasher);
         Self(hasher.finish())
     }
 
-    fn role(search_path: &[EcoString], schema: Option<&str>, name: &str, role: &str) -> Self {
+    fn role(table: NamedTable<'_>, role: &str) -> Self {
         let mut hasher = DefaultHasher::new();
         hasher.write_u8(DOMAIN_ROLE);
-        Self::name_hash(&mut hasher, search_path, schema, name);
+        table.hash_into(&mut hasher);
         role.hash(&mut hasher);
         Self(hasher.finish())
-    }
-
-    /// A qualified name means the same on every path, so the path is left
-    /// out of its key.
-    fn name_hash(
-        hasher: &mut DefaultHasher,
-        search_path: &[EcoString],
-        schema: Option<&str>,
-        name: &str,
-    ) {
-        match schema {
-            Some(schema) => schema.hash(hasher),
-            None => search_path.hash(hasher),
-        }
-        schema.is_some().hash(hasher);
-        name.hash(hasher);
     }
 }
 
@@ -142,27 +160,12 @@ pub struct ReadRefusals {
 }
 
 impl ReadRefusals {
-    pub(crate) fn table_record(
-        &self,
-        search_path: &[EcoString],
-        schema: Option<&str>,
-        name: &str,
-        refusal: TableRefusal,
-    ) {
-        self.tables
-            .insert(RefusalKey::table(search_path, schema, name), refusal);
+    pub(crate) fn table_record(&self, table: NamedTable<'_>, refusal: TableRefusal) {
+        self.tables.insert(RefusalKey::table(table), refusal);
     }
 
-    pub(crate) fn role_record(
-        &self,
-        search_path: &[EcoString],
-        schema: Option<&str>,
-        name: &str,
-        role: &str,
-        refusal: RlsRefusal,
-    ) {
-        self.roles
-            .insert(RefusalKey::role(search_path, schema, name, role), refusal);
+    pub(crate) fn role_record(&self, table: NamedTable<'_>, role: &str, refusal: RlsRefusal) {
+        self.roles.insert(RefusalKey::role(table, role), refusal);
     }
 
     /// The first refusal remembered for a table among `tables`, as a read on
@@ -178,15 +181,13 @@ impl ReadRefusals {
             return None;
         }
         tables.into_iter().find_map(|(schema, name)| {
-            if let Some(refusal) = self
-                .tables
-                .get(&RefusalKey::table(search_path, schema, name))
-            {
+            let table = NamedTable::new(search_path, schema, name);
+            if let Some(refusal) = self.tables.get(&RefusalKey::table(table)) {
                 return Some(Refusal::Table(*refusal));
             }
             let role = role?;
             self.roles
-                .get(&RefusalKey::role(search_path, schema, name, role))
+                .get(&RefusalKey::role(table, role))
                 .map(|refusal| Refusal::Rls(*refusal))
         })
     }
@@ -222,7 +223,10 @@ mod tests {
     fn test_table_refusal_is_found_under_the_name_and_path_it_was_recorded_with() {
         let refusals = ReadRefusals::default();
         let public = path(&["public"]);
-        refusals.table_record(&public, None, "docs", TableRefusal::PrimaryKeyMissing);
+        refusals.table_record(
+            NamedTable::new(&public, None, "docs"),
+            TableRefusal::PrimaryKeyMissing,
+        );
 
         let found = refusals.find([(None, "docs")], &public, None);
         assert_eq!(found, Some(Refusal::Table(TableRefusal::PrimaryKeyMissing)));
@@ -243,9 +247,7 @@ mod tests {
     fn test_qualified_table_refusal_holds_on_every_path() {
         let refusals = ReadRefusals::default();
         refusals.table_record(
-            &path(&["public"]),
-            Some("app"),
-            "docs",
+            NamedTable::new(&path(&["public"]), Some("app"), "docs"),
             TableRefusal::NotATable,
         );
 
@@ -257,7 +259,11 @@ mod tests {
     fn test_role_refusal_is_found_for_that_role_only() {
         let refusals = ReadRefusals::default();
         let public = path(&["public"]);
-        refusals.role_record(&public, None, "docs", "reader", RlsRefusal::Uninlinable);
+        refusals.role_record(
+            NamedTable::new(&public, None, "docs"),
+            "reader",
+            RlsRefusal::Uninlinable,
+        );
 
         let tables = [(None, "plain"), (None, "docs")];
         assert_eq!(
@@ -272,8 +278,15 @@ mod tests {
     fn test_policy_change_forgets_role_refusals_and_schema_change_forgets_all() {
         let refusals = ReadRefusals::default();
         let public = path(&["public"]);
-        refusals.table_record(&public, None, "keyless", TableRefusal::PrimaryKeyMissing);
-        refusals.role_record(&public, None, "docs", "reader", RlsRefusal::DefaultDeny);
+        refusals.table_record(
+            NamedTable::new(&public, None, "keyless"),
+            TableRefusal::PrimaryKeyMissing,
+        );
+        refusals.role_record(
+            NamedTable::new(&public, None, "docs"),
+            "reader",
+            RlsRefusal::DefaultDeny,
+        );
 
         refusals.policies_changed();
         assert_eq!(

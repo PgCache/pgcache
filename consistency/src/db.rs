@@ -77,39 +77,35 @@ fn timed_out(what: &str) -> anyhow::Error {
     anyhow!("{what} exceeded {OP_TIMEOUT:?} — pgcache is stalled serving this query")
 }
 
-pub async fn query_timed<T>(
-    client: &Client,
-    stmt: &T,
-    params: &[&(dyn ToSql + Sync)],
+/// `operation` under the stall deadline, its error named by `what`.
+async fn timed<T>(
+    operation: impl Future<Output = Result<T, tokio_postgres::Error>>,
     what: &str,
-) -> Result<Vec<Row>>
-where
-    T: ?Sized + ToStatement,
-{
-    timeout(OP_TIMEOUT, client.query(stmt, params))
+) -> Result<T> {
+    timeout(OP_TIMEOUT, operation)
         .await
         .map_err(|_| timed_out(what))?
         .with_context(|| what.to_owned())
 }
 
-pub async fn execute_timed<T>(
+pub async fn query_timed(
     client: &Client,
-    stmt: &T,
+    stmt: &(impl ToStatement + ?Sized),
     params: &[&(dyn ToSql + Sync)],
     what: &str,
-) -> Result<u64>
-where
-    T: ?Sized + ToStatement,
-{
-    timeout(OP_TIMEOUT, client.execute(stmt, params))
-        .await
-        .map_err(|_| timed_out(what))?
-        .with_context(|| what.to_owned())
+) -> Result<Vec<Row>> {
+    timed(client.query(stmt, params), what).await
+}
+
+pub async fn execute_timed(
+    client: &Client,
+    stmt: &(impl ToStatement + ?Sized),
+    params: &[&(dyn ToSql + Sync)],
+    what: &str,
+) -> Result<u64> {
+    timed(client.execute(stmt, params), what).await
 }
 
 pub async fn batch_timed(client: &Client, sql: &str, what: &str) -> Result<()> {
-    timeout(OP_TIMEOUT, client.batch_execute(sql))
-        .await
-        .map_err(|_| timed_out(what))?
-        .with_context(|| what.to_owned())
+    timed(client.batch_execute(sql), what).await
 }

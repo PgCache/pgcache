@@ -34,9 +34,8 @@ use crate::cache::{
 };
 use crate::pg;
 use crate::query::Fingerprint;
-use crate::query::ast::Clause;
 use crate::query::ast::rope::deparse::{
-    from_deparse_with, values_deparse_with, where_clause_deparse_with,
+    FilterClause, from_deparse_with, values_deparse_with, where_clause_deparse_with,
 };
 use crate::query::ast::rope::{Body, DeparseContext, Query};
 use crate::query::resolve::ResolvedQuery;
@@ -427,7 +426,7 @@ fn mv_gate_input_sql_into<C: DeparseContext>(query: Query<'_>, cx: &mut C, buf: 
             // join fan-out) — the work the query does.
             buf.push_str("SELECT 1");
             from_deparse_with(select.from(), cx, buf);
-            where_clause_deparse_with(select.where_clause(), Clause::Where, " WHERE ", cx, buf);
+            where_clause_deparse_with(select.where_clause(), FilterClause::Where, cx, buf);
         }
         // `UNION ALL` (not the original op) so no branch rows are deduped or
         // dropped — the denominator is the total input the set-op scans.

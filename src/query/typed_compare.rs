@@ -800,35 +800,50 @@ fn literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedValue> 
     if kind.is_float() {
         return float_literal_parse(kind, literal);
     }
-    let numeric_kind = matches!(kind, ValueKind::Integer | ValueKind::Decimal);
     match literal {
         LiteralValue::String(s) => text_parse(kind, s),
-        LiteralValue::StringWithCast(s, cast) => {
-            if ValueKind::of_cast_name(cast) != kind {
-                return None;
-            }
-            text_parse(kind, s)
-        }
-        // A bare number or boolean only ever meets a numeric or boolean
-        // column at origin; its text parses as that kind (an integer column
-        // against a fractional literal compares as numeric, as at origin).
-        LiteralValue::Integer(n) if numeric_kind => Some(TypedValue::Integer(i128::from(*n))),
-        LiteralValue::Boolean(b) if kind == ValueKind::Bool => Some(TypedValue::Bool(*b)),
-        LiteralValue::Numeric(text) if numeric_kind => text_parse(kind, text),
-        LiteralValue::Numeric(_) => None,
-        LiteralValue::Integer(_) | LiteralValue::Float(_) | LiteralValue::Boolean(_) => {
-            if !numeric_kind && kind != ValueKind::Bool {
-                return None;
-            }
-            let mut text = String::new();
-            literal.deparse(&mut text);
-            text_parse(kind, &text)
-        }
+        LiteralValue::StringWithCast(s, cast) => (ValueKind::of_cast_name(cast) == kind)
+            .then(|| text_parse(kind, s))
+            .flatten(),
+        LiteralValue::Integer(_)
+        | LiteralValue::Numeric(_)
+        | LiteralValue::Float(_)
+        | LiteralValue::Boolean(_) => bare_literal_parse(kind, literal),
         LiteralValue::Null
         | LiteralValue::NullWithCast(_)
         | LiteralValue::SessionTerm(_)
         | LiteralValue::Array(..) => None,
     }
+}
+
+/// A bare number or boolean only ever meets a numeric or boolean column at
+/// origin; its text parses as that kind (an integer column against a
+/// fractional literal compares as numeric, as at origin).
+fn bare_literal_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedValue> {
+    let numeric_kind = matches!(kind, ValueKind::Integer | ValueKind::Decimal);
+    match literal {
+        LiteralValue::Integer(n) if numeric_kind => Some(TypedValue::Integer(i128::from(*n))),
+        LiteralValue::Boolean(b) if kind == ValueKind::Bool => Some(TypedValue::Bool(*b)),
+        LiteralValue::Numeric(text) => numeric_kind.then(|| text_parse(kind, text)).flatten(),
+        LiteralValue::Integer(_) | LiteralValue::Float(_) | LiteralValue::Boolean(_) => {
+            let text_kind = numeric_kind || kind == ValueKind::Bool;
+            text_kind
+                .then(|| literal_text_parse(kind, literal))
+                .flatten()
+        }
+        LiteralValue::String(_)
+        | LiteralValue::StringWithCast(..)
+        | LiteralValue::Null
+        | LiteralValue::NullWithCast(_)
+        | LiteralValue::SessionTerm(_)
+        | LiteralValue::Array(..) => None,
+    }
+}
+
+fn literal_text_parse(kind: ValueKind, literal: &LiteralValue) -> Option<TypedValue> {
+    let mut text = String::new();
+    literal.deparse(&mut text);
+    text_parse(kind, &text)
 }
 
 /// A literal as the double origin compares a float column of `kind` with

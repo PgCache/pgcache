@@ -10,7 +10,7 @@ use std::time::Duration;
 use lexopt::prelude::*;
 use rootcause::Report;
 
-use super::dynamic::{DynamicConfig, DynamicConfigHandle, StaticBaseline};
+use super::dynamic::{DynamicConfig, DynamicConfigHandle, DynamicConfigInputs, StaticBaseline};
 use super::toml_file::config_file_create;
 use super::{
     BoxedError, CachePolicy, CdcSettings, ConfigError, ConfigResult, DEFAULT_PUBLICATION_NAME,
@@ -609,31 +609,35 @@ pub(super) fn dynamic_config_from_file(
 fn dynamic_config_resolve(args: DynamicArgs, toml: DynamicToml) -> DynamicConfig {
     let cache_size = args.cache_size.or(toml.cache_size);
     cache_size_deprecation_warn(cache_size.is_some());
-    DynamicConfig::new(
+    DynamicConfig::new(DynamicConfigInputs {
         cache_size,
-        args.cache_policy.or(toml.cache_policy),
-        args.admission_threshold.or(toml.admission_threshold),
-        csv_parse(args.allowed_tables).or(toml.allowed_tables),
-        csv_parse(args.excluded_tables).or(toml.excluded_tables),
-        args.log_level.or(toml.log_level),
-        env_override_resolve(
+        cache_policy: args.cache_policy.or(toml.cache_policy),
+        admission_threshold: args.admission_threshold.or(toml.admission_threshold),
+        allowed_tables: csv_parse(args.allowed_tables).or(toml.allowed_tables),
+        excluded_tables: csv_parse(args.excluded_tables).or(toml.excluded_tables),
+        log_level: args.log_level.or(toml.log_level),
+        mv_size_ratio: env_override_resolve(
             args.mv_size_ratio,
             toml.mv_size_ratio,
             "PGCACHE_MV_SIZE_RATIO",
         ),
-        env_override_resolve(
+        mv_compute_min_rows: env_override_resolve(
             args.mv_compute_min_rows,
             toml.mv_compute_min_rows,
             "PGCACHE_MV_COMPUTE_MIN_ROWS",
         ),
-        env_override_resolve(
+        memo_cache_size: env_override_resolve(
             args.memo_cache_size,
             toml.memo_cache_size,
             "PGCACHE_MEMO_CACHE_SIZE",
         ),
-        env_override_resolve(args.memory_limit, toml.memory_limit, "PGCACHE_MEMORY_LIMIT"),
-        env_override_resolve(args.disk_limit, toml.disk_limit, "PGCACHE_DISK_LIMIT"),
-    )
+        memory_limit: env_override_resolve(
+            args.memory_limit,
+            toml.memory_limit,
+            "PGCACHE_MEMORY_LIMIT",
+        ),
+        disk_limit: env_override_resolve(args.disk_limit, toml.disk_limit, "PGCACHE_DISK_LIMIT"),
+    })
 }
 
 /// Effective (min, max) population worker bounds: apply the num_workers-derived

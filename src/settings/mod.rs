@@ -19,8 +19,8 @@ mod toml_file;
 mod tests;
 
 pub use dynamic::{
-    DEFAULT_ADMISSION_THRESHOLD, DynamicConfig, DynamicConfigHandle, DynamicConfigPatch,
-    LogReloadHandle, StaticConfigSnapshot,
+    DEFAULT_ADMISSION_THRESHOLD, DynamicConfig, DynamicConfigHandle, DynamicConfigInputs,
+    DynamicConfigPatch, LogReloadHandle, StaticConfigSnapshot,
 };
 pub use table_filter::{TableFilter, TableVerdict};
 pub use toml_file::config_file_dynamic_update;

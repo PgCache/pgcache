@@ -177,6 +177,20 @@ pub fn create_index_deparse_with<C: DeparseContext>(
     cx: &mut C,
     buf: &mut String,
 ) {
+    index_target_deparse(index, buf);
+    buf.push_str(" (");
+    let mut sep = "";
+    for key in index.keys() {
+        buf.push_str(sep);
+        index_key_deparse_with(key, cx, buf);
+        sep = ", ";
+    }
+    buf.push(')');
+    index_tail_deparse_with(index, cx, buf);
+}
+
+/// `CREATE [UNIQUE] INDEX [name] ON [ONLY] table USING method`.
+fn index_target_deparse(index: CreateIndex<'_>, buf: &mut String) {
     buf.push_str("CREATE ");
     if index.unique() {
         buf.push_str("UNIQUE ");
@@ -198,14 +212,15 @@ pub fn create_index_deparse_with<C: DeparseContext>(
     table.name().deparse(buf);
     buf.push_str(" USING ");
     buf.push_str(index.method());
-    buf.push_str(" (");
-    let mut sep = "";
-    for key in index.keys() {
-        buf.push_str(sep);
-        index_key_deparse_with(key, cx, buf);
-        sep = ", ";
-    }
-    buf.push(')');
+}
+
+/// What follows the key list: `[INCLUDE (...)] [NULLS NOT DISTINCT]
+/// [WITH (...)] [WHERE ...]`.
+fn index_tail_deparse_with<C: DeparseContext>(
+    index: CreateIndex<'_>,
+    cx: &mut C,
+    buf: &mut String,
+) {
     let includes = index.includes();
     if includes.len() > 0 {
         buf.push_str(" INCLUDE (");
@@ -400,9 +415,9 @@ pub fn select_deparse_with<C: DeparseContext>(select: Select<'_>, cx: &mut C, bu
     select_items_deparse_with(select, cx, buf);
     cx.clause_leave(Clause::SelectList);
     from_deparse_with(select.from(), cx, buf);
-    where_clause_deparse_with(select.where_clause(), Clause::Where, " WHERE ", cx, buf);
+    where_clause_deparse_with(select.where_clause(), FilterClause::Where, cx, buf);
     group_by_deparse_with(select.group_by(), cx, buf);
-    where_clause_deparse_with(select.having(), Clause::Having, " HAVING ", cx, buf);
+    where_clause_deparse_with(select.having(), FilterClause::Having, cx, buf);
 }
 
 /// ` FROM a, b` when the select has sources.
@@ -425,11 +440,34 @@ pub fn from_deparse_with<C: DeparseContext>(
     cx.clause_leave(Clause::From);
 }
 
-/// `keyword` then `expr`, when present, reported to the context as `clause`.
+/// A select's filtering clause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterClause {
+    Where,
+    Having,
+}
+
+impl FilterClause {
+    fn clause(self) -> Clause {
+        match self {
+            Self::Where => Clause::Where,
+            Self::Having => Clause::Having,
+        }
+    }
+
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Where => " WHERE ",
+            Self::Having => " HAVING ",
+        }
+    }
+}
+
+/// The keyword of `filter` then `expr`, when present, reported to the
+/// context as that clause.
 pub fn where_clause_deparse_with<C: DeparseContext>(
     expr: Option<Where<'_>>,
-    clause: Clause,
-    keyword: &str,
+    filter: FilterClause,
     cx: &mut C,
     buf: &mut String,
 ) {
@@ -440,8 +478,9 @@ pub fn where_clause_deparse_with<C: DeparseContext>(
     if kept.is_empty() {
         return;
     }
+    let clause = filter.clause();
     cx.clause_enter(clause);
-    buf.push_str(keyword);
+    buf.push_str(filter.keyword());
     conjuncts_deparse_with(&kept, cx, buf);
     cx.clause_leave(clause);
 }
@@ -509,9 +548,9 @@ pub fn branch_select_into<C: DeparseContext>(
     buf.push_str("SELECT ");
     buf.push_str(projection);
     from_deparse_with(select.from(), cx, buf);
-    where_clause_deparse_with(select.where_clause(), Clause::Where, " WHERE ", cx, buf);
+    where_clause_deparse_with(select.where_clause(), FilterClause::Where, cx, buf);
     group_by_deparse_with(select.group_by(), cx, buf);
-    where_clause_deparse_with(select.having(), Clause::Having, " HAVING ", cx, buf);
+    where_clause_deparse_with(select.having(), FilterClause::Having, cx, buf);
 }
 
 /// The select list; an item that renders to nothing (an empty star
@@ -599,16 +638,7 @@ enum JoinQualText<'t> {
 
 fn join_deparse_with<C: DeparseContext>(join: Join<'_>, cx: &mut C, buf: &mut String) {
     source_deparse_with(join.left(), cx, buf);
-    let qual = match join.qual() {
-        JoinQual::Natural => match cx.natural_join_columns(join) {
-            Some(columns) if columns.is_empty() => JoinQualText::Cross,
-            Some(columns) => JoinQualText::UsingNames(columns),
-            None => JoinQualText::Natural,
-        },
-        JoinQual::On(condition) => JoinQualText::On(condition),
-        JoinQual::Using(names) => JoinQualText::Using(names),
-        JoinQual::Cross => JoinQualText::Cross,
-    };
+    let qual = join_qual_text(join, cx);
     match &qual {
         JoinQualText::Cross => buf.push_str(" CROSS JOIN"),
         JoinQualText::Natural => {
@@ -619,17 +649,38 @@ fn join_deparse_with<C: DeparseContext>(join: Join<'_>, cx: &mut C, buf: &mut St
             buf.push_str(join.join_type().join_keyword());
         }
     }
-    // A join on the right binds its own qualification before the outer
-    // one does; the grammar allows it bare, the parentheses make it read.
-    if let Source::Join(inner) = join.right() {
-        let mut nested = String::new();
-        join_deparse_with(inner, cx, &mut nested);
-        buf.push_str(" (");
-        buf.push_str(nested.trim_start());
-        buf.push(')');
-    } else {
-        source_deparse_with(join.right(), cx, buf);
+    join_right_deparse_with(join, cx, buf);
+    join_qual_deparse_with(qual, cx, buf);
+}
+
+fn join_qual_text<'t, C: DeparseContext>(join: Join<'t>, cx: &mut C) -> JoinQualText<'t> {
+    match join.qual() {
+        JoinQual::Natural => match cx.natural_join_columns(join) {
+            Some(columns) if columns.is_empty() => JoinQualText::Cross,
+            Some(columns) => JoinQualText::UsingNames(columns),
+            None => JoinQualText::Natural,
+        },
+        JoinQual::On(condition) => JoinQualText::On(condition),
+        JoinQual::Using(names) => JoinQualText::Using(names),
+        JoinQual::Cross => JoinQualText::Cross,
     }
+}
+
+/// A join on the right binds its own qualification before the outer one
+/// does; the grammar allows it bare, the parentheses make it read.
+fn join_right_deparse_with<C: DeparseContext>(join: Join<'_>, cx: &mut C, buf: &mut String) {
+    let Source::Join(inner) = join.right() else {
+        source_deparse_with(join.right(), cx, buf);
+        return;
+    };
+    let mut nested = String::new();
+    join_deparse_with(inner, cx, &mut nested);
+    buf.push_str(" (");
+    buf.push_str(nested.trim_start());
+    buf.push(')');
+}
+
+fn join_qual_deparse_with<C: DeparseContext>(qual: JoinQualText<'_>, cx: &mut C, buf: &mut String) {
     match qual {
         JoinQualText::On(condition) => {
             cx.clause_enter(Clause::JoinOn);
@@ -643,27 +694,23 @@ fn join_deparse_with<C: DeparseContext>(join: Join<'_>, cx: &mut C, buf: &mut St
             cx.clause_leave(Clause::JoinOn);
         }
         JoinQualText::Using(names) => {
-            buf.push_str(" USING (");
-            let mut sep = "";
-            for name in names {
-                buf.push_str(sep);
-                buf.push_str(name.text());
-                sep = ", ";
-            }
-            buf.push(')');
+            using_deparse(names.into_iter().map(|name| name.text()), buf);
         }
-        JoinQualText::UsingNames(names) => {
-            buf.push_str(" USING (");
-            let mut sep = "";
-            for name in &names {
-                buf.push_str(sep);
-                buf.push_str(name);
-                sep = ", ";
-            }
-            buf.push(')');
-        }
+        JoinQualText::UsingNames(names) => using_deparse(&names, buf),
         JoinQualText::Natural | JoinQualText::Cross => {}
     }
+}
+
+/// ` USING (a, b)`.
+fn using_deparse<S: AsRef<str>>(names: impl IntoIterator<Item = S>, buf: &mut String) {
+    buf.push_str(" USING (");
+    let mut sep = "";
+    for name in names {
+        buf.push_str(sep);
+        buf.push_str(name.as_ref());
+        sep = ", ";
+    }
+    buf.push(')');
 }
 
 // --- expressions -----------------------------------------------------------

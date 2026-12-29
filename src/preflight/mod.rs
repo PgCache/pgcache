@@ -15,7 +15,10 @@ mod server;
 
 use std::fmt::Display;
 
+use tokio_postgres::Client;
+
 use crate::settings::PreflightSettings;
+use privileges::RoleInfo;
 
 pub use report::report_render;
 
@@ -49,12 +52,7 @@ impl CheckResult {
         finding: impl Into<String>,
         remediation: impl Into<String>,
     ) -> Self {
-        Self {
-            name,
-            verdict: Verdict::Warn,
-            finding: finding.into(),
-            remediation: Some(remediation.into()),
-        }
+        Self::remediated(name, Verdict::Warn, finding.into(), remediation.into())
     }
 
     pub fn fail(
@@ -62,11 +60,20 @@ impl CheckResult {
         finding: impl Into<String>,
         remediation: impl Into<String>,
     ) -> Self {
+        Self::remediated(name, Verdict::Fail, finding.into(), remediation.into())
+    }
+
+    fn remediated(
+        name: &'static str,
+        verdict: Verdict,
+        finding: String,
+        remediation: String,
+    ) -> Self {
         Self {
             name,
-            verdict: Verdict::Fail,
-            finding: finding.into(),
-            remediation: Some(remediation.into()),
+            verdict,
+            finding,
+            remediation: Some(remediation),
         }
     }
 
@@ -109,6 +116,35 @@ impl PreflightReport {
     }
 }
 
+/// What the later checks need to know about the connecting role. A role
+/// that could not be read is taken to hold no special rights, under the
+/// user name the settings connect as.
+struct RoleFacts {
+    name: String,
+    superuser: bool,
+    bypasses_rls: bool,
+    event_triggers_installable: bool,
+}
+
+impl RoleFacts {
+    fn of(role: Option<&RoleInfo>, origin_user: &str) -> Self {
+        match role {
+            Some(role) => Self {
+                name: role.name.clone(),
+                superuser: role.superuser,
+                bypasses_rls: role.superuser || role.bypassrls,
+                event_triggers_installable: role.event_triggers_installable(),
+            },
+            None => Self {
+                name: origin_user.to_owned(),
+                superuser: false,
+                bypasses_rls: false,
+                event_triggers_installable: false,
+            },
+        }
+    }
+}
+
 /// Run every check against the origin. A failed connection ends the run,
 /// since nothing else can be observed without one.
 pub async fn preflight_run(settings: &PreflightSettings) -> PreflightReport {
@@ -133,61 +169,73 @@ pub async fn preflight_run(settings: &PreflightSettings) -> PreflightReport {
     };
 
     let environment = server::environment_detect(&client).await;
+    let results = &mut report.results;
+    server_checks_run(results, &client, settings, environment).await;
+    let role = role_checks_run(results, &client, settings, environment).await;
+    relation_checks_run(results, &client, settings, &role).await;
+    results.push(server::pg_stat_statements_check(&client).await);
     report
-        .results
-        .push(server::server_version_check(&client).await);
-    report
-        .results
-        .push(server::wal_level_check(&client, environment).await);
-    report
-        .results
-        .push(server::replication_slots_check(&client, &settings.cdc.slot_name, environment).await);
+}
 
-    let role = privileges::role_info_load(&client).await;
-    let (superuser, bypasses_rls, event_triggers_installable, role_name) = match &role {
-        Ok(role) => (
-            role.superuser,
-            role.superuser || role.bypassrls,
-            role.event_triggers_installable(),
-            role.name.clone(),
-        ),
-        Err(_) => (false, false, false, origin.user.clone()),
-    };
-    report.results.push(match &role {
-        Ok(role) => privileges::role_privileges_evaluate(role, origin, environment),
+async fn server_checks_run(
+    results: &mut Vec<CheckResult>,
+    client: &Client,
+    settings: &PreflightSettings,
+    environment: Environment,
+) {
+    results.push(server::server_version_check(client).await);
+    results.push(server::wal_level_check(client, environment).await);
+    results
+        .push(server::replication_slots_check(client, &settings.cdc.slot_name, environment).await);
+}
+
+/// The checks on the connecting role and what it may create or connect as.
+async fn role_checks_run(
+    results: &mut Vec<CheckResult>,
+    client: &Client,
+    settings: &PreflightSettings,
+    environment: Environment,
+) -> RoleFacts {
+    let role = privileges::role_info_load(client).await;
+    let facts = RoleFacts::of(role.as_ref().ok(), &settings.origin.user);
+    results.push(match &role {
+        Ok(role) => privileges::role_privileges_evaluate(role, &settings.origin, environment),
         Err(e) => CheckResult::skipped("role privileges", e),
     });
 
-    report
-        .results
-        .push(privileges::cdc_objects_check(&client, &settings.cdc).await);
-    report.results.push(
-        privileges::schema_signal_check(&client, event_triggers_installable, environment).await,
+    results.push(privileges::cdc_objects_check(client, &settings.cdc).await);
+    results.push(
+        privileges::schema_signal_check(client, facts.event_triggers_installable, environment)
+            .await,
     );
-    report
-        .results
-        .push(connection::replication_connect_check(&settings.replication, environment).await);
+    results.push(connection::replication_connect_check(&settings.replication, environment).await);
+    facts
+}
 
-    match relations::relations_load(&client, &settings.table_filter).await {
-        Ok(relations) => {
-            report.results.push(relations::table_ownership_evaluate(
-                &relations, superuser, &role_name,
-            ));
-            report
-                .results
-                .push(relations::primary_keys_evaluate(&relations));
-            report.results.push(relations::views_evaluate(&relations));
-            report.results.push(relations::row_level_security_evaluate(
-                &relations,
-                bypasses_rls,
-                &role_name,
-            ));
+/// The checks on the relations pgcache would cache.
+async fn relation_checks_run(
+    results: &mut Vec<CheckResult>,
+    client: &Client,
+    settings: &PreflightSettings,
+    role: &RoleFacts,
+) {
+    let relations = match relations::relations_load(client, &settings.table_filter).await {
+        Ok(relations) => relations,
+        Err(e) => {
+            results.push(CheckResult::skipped("tables", e));
+            return;
         }
-        Err(e) => report.results.push(CheckResult::skipped("tables", e)),
-    }
-
-    report
-        .results
-        .push(server::pg_stat_statements_check(&client).await);
-    report
+    };
+    results.push(relations::table_ownership_evaluate(
+        &relations,
+        role.superuser,
+        &role.name,
+    ));
+    results.push(relations::primary_keys_evaluate(&relations));
+    results.push(relations::views_evaluate(&relations));
+    results.push(relations::row_level_security_evaluate(
+        &relations,
+        role.bypasses_rls,
+        &role.name,
+    ));
 }

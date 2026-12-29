@@ -12,7 +12,9 @@ use tracing::{debug, info, trace, warn};
 
 use super::SharedProxyStatus;
 use super::connection::{ConnectionContext, connection_task};
-use super::{CacheabilityStore, ConnectionError, ConnectionResult, StatusSenderUpdater};
+use super::{
+    CacheabilityStore, ConnectionError, ConnectionResult, StatusSender, StatusSenderUpdater,
+};
 use crate::admin::admin_server_spawn;
 use crate::profiling::{runtime_build, runtime_shared_build};
 use crate::result::{MapIntoReport, ReportExt, error_chain_format};
@@ -137,19 +139,11 @@ fn pinned_queries_validate(
         .collect()
 }
 
-#[tracing::instrument(skip_all)]
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub fn proxy_run(
+/// The function catalog and the pinned queries it validates, loaded over a
+/// runtime of their own before the shared one exists.
+fn startup_catalog_load(
     settings: &Settings,
-    cancel: CancellationToken,
-    shared_proxy_status: SharedProxyStatus,
-    metrics_handle: PrometheusHandle,
-) -> ConnectionResult<()> {
-    // Load TLS config if certificates are provided
-    let tls_acceptor = tls_config_load(settings)?;
-
-    // Pre-scope setup: load function volatilities and validate pinned queries.
-    // These must outlive thread::scope so spawned threads can borrow them.
+) -> ConnectionResult<(SharedFunctionCatalog, Vec<PinnedQuery>)> {
     let pre_rt = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -160,7 +154,19 @@ pub fn proxy_run(
         pre_rt.block_on(function_catalog_load(settings))?,
     ));
     let pinned = pinned_queries_validate(settings, &function_catalog.load());
-    drop(pre_rt);
+    Ok((function_catalog, pinned))
+}
+
+#[tracing::instrument(skip_all)]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub fn proxy_run(
+    settings: &Settings,
+    cancel: CancellationToken,
+    shared_proxy_status: SharedProxyStatus,
+    metrics_handle: PrometheusHandle,
+) -> ConnectionResult<()> {
+    let tls_acceptor = tls_config_load(settings)?;
+    let (function_catalog, pinned) = startup_catalog_load(settings)?;
 
     // One shared multi-thread runtime hosts connection tasks + worker serves
     // (PGC Option A probe). Writer and CDC remain dedicated threads.
@@ -168,42 +174,92 @@ pub fn proxy_run(
     let (profiling, rt) =
         runtime_shared_build(worker_threads).map_into_report::<ConnectionError>()?;
 
-    let result = thread::scope(|scope| {
-        let rt_handle = rt.handle().clone();
+    let services = ProxyServices {
+        settings,
+        cancel,
+        status: shared_proxy_status,
+        metrics_handle,
+        tls_acceptor,
+        function_catalog: &function_catalog,
+        pinned: &pinned,
+        rt_handle: rt.handle().clone(),
+    };
+    let result = thread::scope(|scope| services.run(scope));
 
+    // On every way out of the scope, a startup that failed after provisioning
+    // included. The scope has joined the CDC thread, so the stream's
+    // connection is closed before the slot it held is dropped.
+    let cleaned = rt
+        .block_on(replication_cleanup(settings))
+        .map_err(|r| r.context_transform(ConnectionError::CdcError))
+        .attach_loc("cleaning up replication");
+
+    drop(rt);
+    profiling.shutdown();
+    shutdown_finish(result, cleaned)
+}
+
+/// The proxy's result, with a cleanup failure logged when the run itself
+/// failed and returned when it did not.
+fn shutdown_finish(
+    result: ConnectionResult<()>,
+    cleaned: ConnectionResult<()>,
+) -> ConnectionResult<()> {
+    match (result, cleaned) {
+        (Err(e), Err(cleanup)) => {
+            warn!(
+                "could not clean up replication on origin: {}",
+                error_chain_format(cleanup.current_context()),
+            );
+            Err(e)
+        }
+        (result, cleaned) => result.and(cleaned),
+    }
+}
+
+/// What the proxy's threads are started from.
+struct ProxyServices<'a> {
+    settings: &'a Settings,
+    cancel: CancellationToken,
+    status: SharedProxyStatus,
+    metrics_handle: PrometheusHandle,
+    tls_acceptor: Option<Arc<tls::TlsAcceptor>>,
+    function_catalog: &'a SharedFunctionCatalog,
+    pinned: &'a [PinnedQuery],
+    rt_handle: Handle,
+}
+
+impl<'a> ProxyServices<'a> {
+    /// Start the admin server, the background thread, the first cache
+    /// generation and the accept thread, then supervise the cache until
+    /// shutdown and surface the accept loop's result.
+    fn run<'scope, 'env>(self, scope: &'scope thread::Scope<'scope, 'env>) -> ConnectionResult<()>
+    where
+        'a: 'scope,
+    {
         // The cache publishes a CacheDispatch and a status sender via watch
         // channels; connection tasks and the admin server pick them up, and the
         // supervisor hot-swaps both across cache restarts. They start empty:
         // connections degrade to origin until the first generation publishes.
         let (dispatch_updater, dispatch_handle) = CacheDispatchUpdater::new();
         let (status_updater, status_sender) = StatusSenderUpdater::new_pending();
-
-        let telemetry_metrics = metrics_handle.clone();
-        let upkeep_metrics = metrics_handle.clone();
-        if let Some(ref m) = settings.metrics {
-            admin_server_spawn(
-                m.socket,
-                metrics_handle,
-                cancel.child_token(),
-                shared_proxy_status.clone(),
-                status_sender,
-                settings.dynamic.clone(),
-            )
-            .map_into_report::<ConnectionError>()
-            .attach_loc("spawning admin server")?;
+        // Without an admin server the sender stays here, so the channel the
+        // supervisor publishes to keeps a subscriber for the whole run.
+        if let Some(metrics) = &self.settings.metrics {
+            self.admin_spawn(metrics.socket, status_sender)?;
         }
 
-        // Cancelled when this closure returns on any path, so a startup failure
+        // Cancelled when this returns on any path, so a startup failure
         // doesn't leave the scope waiting on the background thread forever.
-        let background_cancel = cancel.child_token();
+        let background_cancel = self.cancel.child_token();
         let _background_guard = background_cancel.clone().drop_guard();
         let background =
             background_spawn(scope, background_cancel).attach_loc("spawning background thread")?;
 
         telemetry::telemetry_spawn(
-            settings.telemetry,
-            cancel.child_token(),
-            telemetry_metrics,
+            self.settings.telemetry,
+            self.cancel.child_token(),
+            self.metrics_handle.clone(),
             &background,
         );
 
@@ -212,11 +268,11 @@ pub fn proxy_run(
         // restarts for later generations). A failure here fails startup.
         let first_generation = cache_generation_start(
             scope,
-            settings,
-            rt_handle.clone(),
-            &pinned,
-            &function_catalog,
-            &cancel,
+            self.settings,
+            self.rt_handle.clone(),
+            self.pinned,
+            self.function_catalog,
+            &self.cancel,
             &dispatch_updater,
             &status_updater,
         )
@@ -236,56 +292,30 @@ pub fn proxy_run(
         metrics_upkeep_spawn(
             &background,
             Arc::clone(&cacheability_store),
-            upkeep_metrics,
-            cancel.child_token(),
+            self.metrics_handle.clone(),
+            self.cancel.child_token(),
         );
 
         let context = ConnectionContext {
-            ssl_mode: settings.origin.ssl_mode,
-            server_name: EcoString::from(settings.origin.host.as_str()),
-            origin_database: EcoString::from(settings.origin.database.as_str()),
+            ssl_mode: self.settings.origin.ssl_mode,
+            server_name: EcoString::from(self.settings.origin.host.as_str()),
+            origin_database: EcoString::from(self.settings.origin.database.as_str()),
             dispatch_handle,
-            tls_acceptor,
-            function_catalog: Arc::clone(&function_catalog),
+            tls_acceptor: self.tls_acceptor.clone(),
+            function_catalog: Arc::clone(self.function_catalog),
             cacheability_store,
         };
-
-        // Accept connections on a dedicated scoped thread so the proxy thread is
-        // free to run the cache restart supervisor. Connections dispatch against
-        // the published CacheDispatch (degrading to origin while it is down), so the
-        // accept loop is independent of cache-subsystem restarts. On exit it
-        // cancels the proxy token so the supervisor unwinds too.
-        let accept_cancel = cancel.clone();
-        let accept_rt = rt_handle.clone();
-        let accept_handle = thread::Builder::new()
-            .name("accept".to_owned())
-            .spawn_scoped(scope, move || {
-                debug!("accept loop");
-                let result = accept_rt.block_on(accept_run(
-                    settings,
-                    context,
-                    shared_proxy_status,
-                    accept_cancel.clone(),
-                ));
-                // Whether the accept loop stopped on shutdown or a startup error,
-                // cancel the proxy token so the supervisor unwinds and the proxy
-                // exits rather than restarting the cache forever against a dead
-                // accept loop.
-                accept_cancel.cancel();
-                result
-            })
-            .map_into_report::<ConnectionError>()
-            .attach_loc("spawning accept thread")?;
+        let accept_handle = self.accept_thread_spawn(scope, context)?;
 
         // Supervise the cache subsystem on the proxy thread: build a generation,
         // wait for it to die, reap it, rebuild after backoff — until shutdown.
         cache_supervise(
             scope,
-            settings,
-            rt_handle,
-            &pinned,
-            &function_catalog,
-            cancel,
+            self.settings,
+            self.rt_handle,
+            self.pinned,
+            self.function_catalog,
+            self.cancel,
             &dispatch_updater,
             &status_updater,
             first_generation,
@@ -295,27 +325,51 @@ pub fn proxy_run(
         accept_handle.join().unwrap_or_else(|_panic| {
             Err(ConnectionError::IoError(std::io::Error::other("accept thread panicked")).into())
         })
-    });
+    }
 
-    // On every way out of the scope, a startup that failed after provisioning
-    // included. The scope has joined the CDC thread, so the stream's
-    // connection is closed before the slot it held is dropped.
-    let cleaned = rt
-        .block_on(replication_cleanup(settings))
-        .map_err(|r| r.context_transform(ConnectionError::CdcError))
-        .attach_loc("cleaning up replication");
+    fn admin_spawn(&self, socket: SocketAddr, status_sender: StatusSender) -> ConnectionResult<()> {
+        admin_server_spawn(
+            socket,
+            self.metrics_handle.clone(),
+            self.cancel.child_token(),
+            self.status.clone(),
+            status_sender,
+            self.settings.dynamic.clone(),
+        )
+        .map_into_report::<ConnectionError>()
+        .attach_loc("spawning admin server")
+    }
 
-    drop(rt);
-    profiling.shutdown();
-    match (result, cleaned) {
-        (Err(e), Err(cleanup)) => {
-            warn!(
-                "could not clean up replication on origin: {}",
-                error_chain_format(cleanup.current_context()),
-            );
-            Err(e)
-        }
-        (result, cleaned) => result.and(cleaned),
+    /// Accept connections on a dedicated scoped thread so the proxy thread is
+    /// free to run the cache restart supervisor. Connections dispatch against
+    /// the published CacheDispatch (degrading to origin while it is down), so
+    /// the accept loop is independent of cache-subsystem restarts.
+    fn accept_thread_spawn<'scope, 'env>(
+        &self,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        context: ConnectionContext,
+    ) -> ConnectionResult<thread::ScopedJoinHandle<'scope, ConnectionResult<()>>>
+    where
+        'a: 'scope,
+    {
+        let settings = self.settings;
+        let status = self.status.clone();
+        let cancel = self.cancel.clone();
+        let rt = self.rt_handle.clone();
+        thread::Builder::new()
+            .name("accept".to_owned())
+            .spawn_scoped(scope, move || {
+                debug!("accept loop");
+                let result = rt.block_on(accept_run(settings, context, status, cancel.clone()));
+                // Whether the accept loop stopped on shutdown or a startup error,
+                // cancel the proxy token so the supervisor unwinds and the proxy
+                // exits rather than restarting the cache forever against a dead
+                // accept loop.
+                cancel.cancel();
+                result
+            })
+            .map_into_report::<ConnectionError>()
+            .attach_loc("spawning accept thread")
     }
 }
 

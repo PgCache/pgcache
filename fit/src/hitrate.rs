@@ -13,7 +13,7 @@ use pgcache_lib::query::Fingerprint;
 use pgcache_lib::query::write::TransactionBoundary;
 use pgcache_lib::settings::{CachePolicy, DEFAULT_ADMISSION_THRESHOLD};
 
-use crate::classify::{AnalyzedStatement, Verdict};
+use crate::classify::{AnalyzedStatement, CacheableAnalysis, Verdict};
 use crate::subsume::SubsumerRegistry;
 
 /// Proxy configuration the replay mirrors.
@@ -102,104 +102,140 @@ fn rate(hits: u64, total: u64) -> f64 {
 /// arise. One proxy gate sits in front of the decision: SELECTs inside an
 /// explicit transaction are forwarded (fit-local until PGC-406).
 pub fn hitrate_replay(items: &[AnalyzedStatement], config: ReplayConfig) -> HitrateStats {
-    let mut stats = HitrateStats::default();
-    let mut entries: HashMap<Fingerprint, EntrySnapshot> = HashMap::new();
-    let mut registry = SubsumerRegistry::new();
-    // Per-session explicit-transaction state, keyed by the trace's backend
-    // identity. Boundaries come from the parsed statement kind.
-    let mut in_transaction: HashMap<u64, bool> = HashMap::new();
-
+    let mut replay = Replay {
+        config,
+        stats: HitrateStats::default(),
+        entries: HashMap::new(),
+        registry: SubsumerRegistry::new(),
+        in_transaction: HashMap::new(),
+    };
     for item in items {
+        replay.statement_replay(item);
+    }
+    replay.stats
+}
+
+/// The infinite cache as the replay has filled it so far.
+struct Replay {
+    config: ReplayConfig,
+    stats: HitrateStats,
+    entries: HashMap<Fingerprint, EntrySnapshot>,
+    registry: SubsumerRegistry,
+    /// Per-session explicit-transaction state, keyed by the trace's backend
+    /// identity. Boundaries come from the parsed statement kind.
+    in_transaction: HashMap<u64, bool>,
+}
+
+impl Replay {
+    fn statement_replay(&mut self, item: &AnalyzedStatement) {
         let calls = item.trace.calls.unwrap_or(1);
-        stats.statements += 1;
-        stats.calls += calls;
+        let session = item.trace.session;
+        self.stats.statements += 1;
+        self.stats.calls += calls;
         let analysis = match &*item.verdict {
             Verdict::Write(_) => {
-                stats.write_calls += calls;
-                continue;
+                self.stats.write_calls += calls;
+                return;
             }
             Verdict::Utility(boundary) => {
-                stats.utility_calls += calls;
-                if let Some(boundary) = boundary {
-                    in_transaction
-                        .insert(item.trace.session, *boundary != TransactionBoundary::End);
-                }
-                continue;
+                self.stats.utility_calls += calls;
+                self.boundary_record(session, *boundary);
+                return;
             }
             Verdict::Passthrough { .. } => {
-                stats.non_cacheable_calls += calls;
-                continue;
+                self.stats.non_cacheable_calls += calls;
+                return;
             }
             Verdict::Cacheable(analysis) => analysis,
         };
-        if in_transaction
-            .get(&item.trace.session)
-            .copied()
-            .unwrap_or(false)
-        {
-            stats.in_transaction_calls += calls;
-            continue;
+        if self.in_transaction.get(&session).copied().unwrap_or(false) {
+            self.stats.in_transaction_calls += calls;
+            return;
         }
-        stats.cacheable_calls += calls;
+        self.stats.cacheable_calls += calls;
 
-        let fingerprint = analysis.fingerprint;
         let input = DecisionInput {
             rows_needed: analysis.rows_needed,
-            admission_threshold: config.admission_threshold,
+            admission_threshold: self.config.admission_threshold,
             cache_policy: CachePolicy::default(),
             throttled: false,
             pending_credit: 0,
         };
         for _ in 0..calls {
-            let entry = entries.get(&fingerprint).copied();
-            match serve_decide(entry.as_ref(), &input, || true) {
-                ServeDecision::Hit | ServeDecision::Coalesce => stats.hits += 1,
-                ServeDecision::LimitBump { .. } => {
-                    stats.limit_bumps += 1;
-                    if let Some(entry) = entry {
-                        entries.insert(fingerprint, entry.population_complete(input.rows_needed));
-                    }
-                }
-                ServeDecision::Register { transition, action } => {
-                    let claimed = EntrySnapshot {
-                        state: transition.new,
-                        max_limit: None,
-                    };
-                    // The writer checks subsumption for both actions and serves
-                    // a subsumed query from the parent's rows; only a query that
-                    // ends up Ready becomes a subsumer itself.
-                    if let Some(cover) = registry.query_cover(analysis) {
-                        stats.subsumption_hits += 1;
-                        match cover {
-                            SubsumptionCover::Whole => {}
-                            SubsumptionCover::Split => stats.subsumption_split_hits += 1,
-                            SubsumptionCover::Join => stats.subsumption_join_hits += 1,
-                        }
-                        entries
-                            .insert(fingerprint, claimed.population_complete(analysis.max_limit));
-                        registry.subsumer_register(analysis);
-                    } else {
-                        match action {
-                            AdmitAction::Admit => {
-                                stats.cold_misses += 1;
-                                entries.insert(
-                                    fingerprint,
-                                    claimed.population_complete(analysis.max_limit),
-                                );
-                                registry.subsumer_register(analysis);
-                            }
-                            AdmitAction::CheckOnly => {
-                                stats.pending_forwards += 1;
-                                entries.insert(fingerprint, claimed);
-                            }
-                        }
-                    }
-                }
-                ServeDecision::Forward(_) => stats.pressure_forwards += 1,
-            }
+            self.call_replay(analysis, &input);
         }
     }
-    stats
+
+    fn boundary_record(&mut self, session: u64, boundary: Option<TransactionBoundary>) {
+        if let Some(boundary) = boundary {
+            self.in_transaction
+                .insert(session, boundary != TransactionBoundary::End);
+        }
+    }
+
+    /// One call of a cacheable statement through the serve decision.
+    fn call_replay(&mut self, analysis: &CacheableAnalysis, input: &DecisionInput) {
+        let fingerprint = analysis.fingerprint;
+        let entry = self.entries.get(&fingerprint).copied();
+        match serve_decide(entry.as_ref(), input, || true) {
+            ServeDecision::Hit | ServeDecision::Coalesce => self.stats.hits += 1,
+            ServeDecision::LimitBump { .. } => {
+                self.stats.limit_bumps += 1;
+                if let Some(entry) = entry {
+                    self.entries
+                        .insert(fingerprint, entry.population_complete(input.rows_needed));
+                }
+            }
+            ServeDecision::Register { transition, action } => {
+                let claimed = EntrySnapshot {
+                    state: transition.new,
+                    max_limit: None,
+                };
+                self.registration_replay(analysis, claimed, action);
+            }
+            ServeDecision::Forward(_) => self.stats.pressure_forwards += 1,
+        }
+    }
+
+    /// The writer checks subsumption for both actions and serves a subsumed
+    /// query from the parent's rows; only a query that ends up Ready becomes
+    /// a subsumer itself.
+    fn registration_replay(
+        &mut self,
+        analysis: &CacheableAnalysis,
+        claimed: EntrySnapshot,
+        action: AdmitAction,
+    ) {
+        let fingerprint = analysis.fingerprint;
+        let cover = self.registry.query_cover(analysis);
+        if let Some(cover) = cover {
+            self.stats.subsumption_hits += 1;
+            match cover {
+                SubsumptionCover::Whole => {}
+                SubsumptionCover::Split => self.stats.subsumption_split_hits += 1,
+                SubsumptionCover::Join => self.stats.subsumption_join_hits += 1,
+            }
+        }
+        match (cover, action) {
+            (None, AdmitAction::CheckOnly) => {
+                self.stats.pending_forwards += 1;
+                self.entries.insert(fingerprint, claimed);
+            }
+            (None, AdmitAction::Admit) => {
+                self.stats.cold_misses += 1;
+                self.ready_record(analysis, claimed);
+            }
+            (Some(_), _) => self.ready_record(analysis, claimed),
+        }
+    }
+
+    fn ready_record(&mut self, analysis: &CacheableAnalysis, claimed: EntrySnapshot) {
+        self.entries.insert(
+            analysis.fingerprint,
+            claimed.population_complete(analysis.max_limit),
+        );
+        self.registry.subsumer_register(analysis);
+    }
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use self::rewrite::rls_rewrite;
 use super::core::WriterCore;
 use crate::cache::query::CacheableQuery;
-use crate::cache::refusals::RlsRefusal;
+use crate::cache::refusals::{NamedTable, RlsRefusal};
 use crate::cache::types::{RlsPolicyTerms, RlsRelationTerms, RlsRelations};
 use crate::cache::{CacheError, CacheResult, MapIntoReport, Report, ReportExt};
 use crate::catalog::{Catalog, FunctionCall, is_sql_form};
@@ -368,10 +368,9 @@ impl WriterCore {
             debug_assert!(false, "a secured reference is a table node");
             return;
         };
+        let schema = (!schema.is_empty()).then_some(schema.as_str());
         self.state_view.refusals.role_record(
-            &read.keying.search_path,
-            (!schema.is_empty()).then_some(schema.as_str()),
-            name,
+            NamedTable::new(&read.keying.search_path, schema, name),
             read.role,
             refusal,
         );

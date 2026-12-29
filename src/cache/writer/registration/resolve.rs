@@ -21,7 +21,7 @@ use crate::cache::mv::{query_has_join, query_has_window};
 use crate::cache::query::{
     CacheabilityError, CacheableQuery, SubstitutedQuery, query_tree_has_stable_call,
 };
-use crate::cache::refusals::TableRefusal;
+use crate::cache::refusals::{NamedTable, TableRefusal};
 use crate::cache::types::{AliasResolution, ReadFacts, SharedQueryShape, SharedResolvedQuery};
 use crate::cache::update_query::{UpdateQueries, UpdateQuery};
 use crate::cache::writer::core::WriterCore;
@@ -109,9 +109,7 @@ async fn query_tables_ensure(
         if let Err(e) = ensured {
             if let Some(refusal) = TableRefusal::of(e.current_context()) {
                 core.state_view.refusals.table_record(
-                    search_path,
-                    schema.as_deref(),
-                    table_name,
+                    NamedTable::new(search_path, schema.as_deref(), table_name),
                     refusal,
                 );
             }
