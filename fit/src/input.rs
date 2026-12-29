@@ -220,8 +220,10 @@ fn detail_parameters(detail: &str, dropped: &mut usize) -> Vec<Option<EcoString>
     }
 }
 
-/// A logged parameter: its 1-based index and its value (`None` = NULL).
-type IndexedParameter = (usize, Option<EcoString>);
+/// A logged parameter: its 1-based index and its value (`None` = NULL). The
+/// index is a `u16` because a Bind message counts its parameters in one, and
+/// the slots allocated for a list are bounded by its largest index.
+type IndexedParameter = (u16, Option<EcoString>);
 
 /// The outcome of reading the text after one `$`.
 struct ParameterScan<'a> {
@@ -251,7 +253,7 @@ fn parameter_scan(after_dollar: &str) -> Option<ParameterScan<'_>> {
         parameter: None,
         rest: after_index,
     };
-    let Ok(index) = digits.parse::<usize>() else {
+    let Ok(index) = digits.parse::<u16>() else {
         return Some(passed_over);
     };
     let Some(value_text) = after_index.strip_prefix(" = ") else {
@@ -263,7 +265,7 @@ fn parameter_scan(after_dollar: &str) -> Option<ParameterScan<'_>> {
 /// Read a parameter's value: `NULL` or a quoted string. Anything else
 /// yields no parameter, which leaves its slot NULL; an unterminated quote
 /// rejects the whole list.
-fn parameter_value_scan(index: usize, value_text: &str) -> Option<ParameterScan<'_>> {
+fn parameter_value_scan(index: u16, value_text: &str) -> Option<ParameterScan<'_>> {
     if let Some(rest) = value_text.strip_prefix("NULL") {
         return Some(ParameterScan {
             parameter: Some((index, None)),
@@ -291,9 +293,10 @@ fn parameter_slots_fill(parameters: Vec<IndexedParameter>) -> Option<Vec<Option<
         .map(|(index, _)| *index)
         .max()
         .unwrap_or(0);
-    let mut slots = vec![None; max_index];
+    let mut slots = vec![None; usize::from(max_index)];
     for (index, value) in parameters {
-        if let Some(slot) = slots.get_mut(index.checked_sub(1)?) {
+        let position = usize::from(index).checked_sub(1)?;
+        if let Some(slot) = slots.get_mut(position) {
             *slot = value;
         }
     }
@@ -665,8 +668,8 @@ mod tests {
 
     #[test]
     fn test_parameter_list_skips_what_is_not_a_parameter() {
-        // No digits after the `$`, no ` = ` after the index, an index too
-        // large to parse: each is passed over.
+        // No digits after the `$`, no ` = ` after the index, an index past
+        // what a Bind message can carry: each is passed over.
         assert_eq!(
             parameter_list_parse("$x = 'a', $1 = 'b'"),
             Some(texts(&[Some("b")]))
@@ -675,6 +678,15 @@ mod tests {
         assert_eq!(
             parameter_list_parse("$99999999999999999999999 = 'x'"),
             Some(Vec::new())
+        );
+        assert_eq!(
+            parameter_list_parse("$9999999999999 = 'x', $1 = 'b'"),
+            Some(texts(&[Some("b")]))
+        );
+        assert_eq!(parameter_list_parse("$65536 = 'x'"), Some(Vec::new()));
+        assert_eq!(
+            parameter_list_parse("$65535 = 'x'").map(|slots| slots.len()),
+            Some(65_535)
         );
         // A value that is neither NULL nor quoted leaves its slot NULL.
         assert_eq!(

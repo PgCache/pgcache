@@ -335,7 +335,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conn_url_shape() {
+    fn test_conn_url_shape() {
         assert_eq!(
             conn_url("postgres", 5599, "origin"),
             "postgres://postgres@127.0.0.1:5599/origin"
@@ -343,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn port_free_returns_bindable_port() {
+    fn test_port_free_returns_bindable_port() {
         let p = port_free().unwrap();
         assert!(p > 0);
         TcpListener::bind(("127.0.0.1", p)).unwrap();

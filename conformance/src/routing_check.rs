@@ -85,14 +85,14 @@ mod tests {
     }
 
     #[test]
-    fn any_always_passes() {
+    fn test_any_always_passes() {
         let b = StatusSnapshot::default();
         let a = snap(7, 0, 1);
         assert!(assert_routing(Routing::Any, &b, &a).is_ok());
     }
 
     #[test]
-    fn cached_requires_a_hit() {
+    fn test_cached_requires_a_hit() {
         let before = snap(7, 0, 0);
         let after_hit = snap(7, 1, 1);
         assert!(assert_routing(Routing::Cached, &before, &after_hit).is_ok());
@@ -102,21 +102,21 @@ mod tests {
     }
 
     #[test]
-    fn cached_counts_a_brand_new_fingerprint() {
+    fn test_cached_counts_a_brand_new_fingerprint() {
         let before = StatusSnapshot::default();
         let after = snap(42, 2, 1);
         assert!(assert_routing(Routing::Cached, &before, &after).is_ok());
     }
 
     #[test]
-    fn passthrough_rejects_any_hit() {
+    fn test_passthrough_rejects_any_hit() {
         let before = snap(7, 0, 0);
         let after = snap(7, 1, 0);
         assert!(assert_routing(Routing::Passthrough, &before, &after).is_err());
     }
 
     #[test]
-    fn passthrough_allows_miss_only() {
+    fn test_passthrough_allows_miss_only() {
         let before = snap(7, 0, 0);
         let after = snap(7, 0, 2);
         assert!(assert_routing(Routing::Passthrough, &before, &after).is_ok());

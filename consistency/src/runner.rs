@@ -30,25 +30,14 @@ const CONVERGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub async fn run(cli: Cli) -> Result<()> {
     let run = StressRun::start(cli).await?;
-    let reader = run.reads_warm().await?;
-
-    let (loop_result, mut tally) = run.load_drive(&reader).await;
-    let stats = match loop_result {
-        Ok(stats) => stats,
-        Err(error) => {
-            run.failure_diagnostics().await;
-            return Err(error);
+    match run.phases_run().await {
+        Ok(()) => {
+            db::teardown_begin();
+            run.stack.shutdown().await;
+            Ok(())
         }
-    };
-    let final_rows = match run.load_verify(&reader, tally.task_error.take()).await {
-        Ok(rows) => rows,
-        Err(error) => return run.failure_finish(error).await,
-    };
-    run.summary_log(&stats, &tally, final_rows).await?;
-
-    db::teardown_begin();
-    run.stack.shutdown().await;
-    Ok(())
+        Err(error) => run.failure_finish(error).await,
+    }
 }
 
 fn cli_check(cli: &Cli) -> Result<()> {
@@ -248,6 +237,16 @@ impl StressRun {
             queries,
             all_groups,
         })
+    }
+
+    /// Everything between provisioning and shutdown: warm the reads, drive
+    /// the load, verify what it left behind and log the summary.
+    async fn phases_run(&self) -> Result<()> {
+        let reader = self.reads_warm().await?;
+        let (loop_result, mut tally) = self.load_drive(&reader).await;
+        let stats = loop_result?;
+        let final_rows = self.load_verify(&reader, tally.task_error.take()).await?;
+        self.summary_log(&stats, &tally, final_rows).await
     }
 
     /// Let CDC catch up with the seed, then warm the probe query so the loop

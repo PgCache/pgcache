@@ -91,7 +91,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unmarked_defaults_to_any() {
+    fn test_unmarked_defaults_to_any() {
         assert_eq!(scan(std::iter::empty()).unwrap(), Routing::Any);
         assert_eq!(
             scan(["-- a comment", "# unrelated note"]).unwrap(),
@@ -100,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_each_variant() {
+    fn test_parses_each_variant() {
         assert_eq!(
             line_parse("# pgcache: cached").unwrap().unwrap(),
             Routing::Cached
@@ -113,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn tolerates_whitespace_and_case() {
+    fn test_tolerates_whitespace_and_case() {
         assert_eq!(
             line_parse("   #   pgcache:   CACHED  ").unwrap().unwrap(),
             Routing::Cached
@@ -121,20 +121,20 @@ mod tests {
     }
 
     #[test]
-    fn non_directive_comment_is_none() {
+    fn test_non_directive_comment_is_none() {
         assert!(line_parse("# just a comment").is_none());
         assert!(line_parse("not a comment at all").is_none());
     }
 
     #[test]
-    fn malformed_directive_is_error() {
+    fn test_malformed_directive_is_error() {
         let err = line_parse("# pgcache: cahced").unwrap().unwrap_err();
         assert_eq!(err.value, "cahced");
         assert!(scan(["# pgcache: bogus"]).is_err());
     }
 
     #[test]
-    fn last_directive_wins() {
+    fn test_last_directive_wins() {
         let routing = scan([
             "# pgcache: passthrough",
             "# a note in between",

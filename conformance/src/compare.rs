@@ -182,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_matches_in_every_mode() {
+    fn test_identical_matches_in_every_mode() {
         let a = qr(&[&["1", "x"], &["2", "y"]]);
         for s in [SortStrategy::None, SortStrategy::Rows, SortStrategy::Values] {
             assert!(results_match(&a, &a, s).is_ok());
@@ -190,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn row_order_fails_nosort_but_passes_rowsort() {
+    fn test_row_order_fails_nosort_but_passes_rowsort() {
         let a = qr(&[&["1"], &["2"]]);
         let b = qr(&[&["2"], &["1"]]);
         assert!(results_match(&a, &b, SortStrategy::None).is_err());
@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn valuesort_ignores_row_shape() {
+    fn test_valuesort_ignores_row_shape() {
         let a = qr(&[&["1", "2"], &["3", "4"]]);
         let b = qr(&[&["4", "3"], &["2", "1"]]);
         assert!(results_match(&a, &b, SortStrategy::Values).is_ok());
@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn divergent_value_is_reported() {
+    fn test_divergent_value_is_reported() {
         let a = qr(&[&["1"], &["2"]]);
         let b = qr(&[&["1"], &["9"]]);
         let err = results_match(&a, &b, SortStrategy::None).unwrap_err();
@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn row_count_mismatch_is_reported() {
+    fn test_row_count_mismatch_is_reported() {
         let a = qr(&[&["1"]]);
         let b = qr(&[&["1"], &["2"]]);
         assert!(
@@ -226,14 +226,14 @@ mod tests {
 
     /// PGC-281: ulp-scale float4 accumulation-order drift is tolerated.
     #[test]
-    fn float4_column_tolerates_ulp_drift() {
+    fn test_float4_column_tolerates_ulp_drift() {
         let a = qr_typed(&[&["431.7726"]], &[FLOAT4_OID]);
         let b = qr_typed(&[&["431.77258"]], &[FLOAT4_OID]);
         assert!(results_match(&a, &b, SortStrategy::None).is_ok());
     }
 
     #[test]
-    fn float4_column_rejects_real_divergence() {
+    fn test_float4_column_rejects_real_divergence() {
         let a = qr_typed(&[&["431.7726"]], &[FLOAT4_OID]);
         let b = qr_typed(&[&["431.8"]], &[FLOAT4_OID]);
         assert!(results_match(&a, &b, SortStrategy::None).is_err());
@@ -241,14 +241,14 @@ mod tests {
 
     /// Tolerance is gated on the column type: text/numeric stay exact.
     #[test]
-    fn non_float_column_stays_exact() {
+    fn test_non_float_column_stays_exact() {
         let a = qr_typed(&[&["431.7726"]], &[1700]); // numeric
         let b = qr_typed(&[&["431.77258"]], &[1700]);
         assert!(results_match(&a, &b, SortStrategy::None).is_err());
     }
 
     #[test]
-    fn float8_column_uses_tight_tolerance() {
+    fn test_float8_column_uses_tight_tolerance() {
         let a = qr_typed(&[&["431.77260909229517"]], &[FLOAT8_OID]);
         let b = qr_typed(&[&["431.77260909229523"]], &[FLOAT8_OID]);
         assert!(results_match(&a, &b, SortStrategy::None).is_ok());
@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn nan_matches_nan_infinity_is_exact() {
+    fn test_nan_matches_nan_infinity_is_exact() {
         let a = qr_typed(&[&["NaN", "Infinity"]], &[FLOAT8_OID, FLOAT8_OID]);
         assert!(results_match(&a, &a, SortStrategy::None).is_ok());
         let b = qr_typed(&[&["NaN", "-Infinity"]], &[FLOAT8_OID, FLOAT8_OID]);
@@ -267,7 +267,7 @@ mod tests {
     /// A served result type that differs from origin is a failure even
     /// when the text matches (the widening bug PGC-281 alleged).
     #[test]
-    fn column_type_divergence_is_reported() {
+    fn test_column_type_divergence_is_reported() {
         let a = qr_typed(&[&["431.7726"]], &[FLOAT4_OID]);
         let b = qr_typed(&[&["431.7726"]], &[FLOAT8_OID]);
         assert!(
@@ -278,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn valuesort_applies_float_tolerance_when_all_columns_float() {
+    fn test_valuesort_applies_float_tolerance_when_all_columns_float() {
         let a = qr_typed(&[&["1.5", "431.7726"]], &[FLOAT4_OID, FLOAT4_OID]);
         let b = qr_typed(&[&["1.5", "431.77258"]], &[FLOAT4_OID, FLOAT4_OID]);
         assert!(results_match(&a, &b, SortStrategy::Values).is_ok());
@@ -287,7 +287,7 @@ mod tests {
     /// Value-sort loses column identity, so tolerance must not bleed onto
     /// non-float columns that happen to parse as floats.
     #[test]
-    fn valuesort_mixed_columns_stay_exact() {
+    fn test_valuesort_mixed_columns_stay_exact() {
         let a = qr_typed(&[&["431.7726", "431.7726"]], &[1700, FLOAT4_OID]);
         let b = qr_typed(&[&["431.77258", "431.7726"]], &[1700, FLOAT4_OID]);
         assert!(results_match(&a, &b, SortStrategy::Values).is_err());
@@ -296,7 +296,7 @@ mod tests {
     /// A dropped column shortens the flattened multiset; zip must not
     /// silently truncate the comparison.
     #[test]
-    fn valuesort_value_count_mismatch_is_reported() {
+    fn test_valuesort_value_count_mismatch_is_reported() {
         let a = qr_typed(&[&["1", "x"], &["2", "y"]], &[23, 25]);
         let b = qr_typed(&[&["1"], &["2"]], &[23]);
         assert!(

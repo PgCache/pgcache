@@ -55,7 +55,7 @@ mod tests {
     use std::cell::Cell;
 
     #[tokio::test]
-    async fn returns_ok_when_step_breaks() {
+    async fn test_returns_ok_when_step_breaks() {
         poll_until(Duration::from_secs(1), Duration::from_millis(1), || async {
             Ok(ControlFlow::Break(()))
         })
@@ -64,7 +64,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn breaks_on_a_later_poll() {
+    async fn test_breaks_on_a_later_poll() {
         let n = Cell::new(0u32);
         poll_until(Duration::from_secs(1), Duration::from_millis(1), || async {
             n.set(n.get() + 1);
@@ -80,7 +80,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn times_out_with_the_callers_message() {
+    async fn test_times_out_with_the_callers_message() {
         let err = poll_until(
             Duration::from_millis(40),
             Duration::from_millis(5),
@@ -92,7 +92,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn propagates_step_error() {
+    async fn test_propagates_step_error() {
         let err = poll_until(Duration::from_secs(1), Duration::from_millis(1), || async {
             anyhow::bail!("step blew up")
         })

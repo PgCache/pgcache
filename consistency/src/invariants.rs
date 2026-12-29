@@ -210,7 +210,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn intra_reduce_accepts_consistent_groups() {
+    fn test_intra_reduce_accepts_consistent_groups() {
         let rows = vec![(1, 5), (1, 5), (2, 3), (2, 3)];
         let map = intra_snapshot_reduce(&rows).expect("consistent snapshot reduces");
         assert_eq!(map.get(&1), Some(&5));
@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn intra_reduce_flags_torn_group() {
+    fn test_intra_reduce_flags_torn_group() {
         let rows = vec![(1, 5), (1, 6)];
         let v = intra_snapshot_reduce(&rows).expect_err("torn group is a violation");
         assert_eq!(
@@ -236,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_accepts_nondecreasing() {
+    fn test_monotonic_accepts_nondecreasing() {
         let mut t = MonotonicTracker::new();
         let none = cache_served();
         assert_eq!(t.observe(&HashMap::from([(1, 1), (2, 1)]), &none), None);
@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_flags_backwards_move() {
+    fn test_monotonic_flags_backwards_move() {
         let mut t = MonotonicTracker::new();
         assert_eq!(t.observe(&HashMap::from([(1, 7)]), &cache_served()), None);
         assert_eq!(
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_counts_cache_read_below_forwarded_read() {
+    fn test_monotonic_counts_cache_read_below_forwarded_read() {
         let mut t = MonotonicTracker::new();
         assert_eq!(t.observe(&HashMap::from([(1, 5)]), &cache_served()), None);
         assert_eq!(
@@ -272,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_flags_cache_read_below_earlier_cache_read() {
+    fn test_monotonic_flags_cache_read_below_earlier_cache_read() {
         let mut t = MonotonicTracker::new();
         assert_eq!(t.observe(&HashMap::from([(1, 6)]), &cache_served()), None);
         assert_eq!(
@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_flags_forwarded_read_below_any_earlier_read() {
+    fn test_monotonic_flags_forwarded_read_below_any_earlier_read() {
         let mut t = MonotonicTracker::new();
         assert_eq!(t.observe(&HashMap::from([(1, 7)]), &cache_served()), None);
         assert_eq!(
@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn pair_check_accepts_equal_and_flags_unequal() {
+    fn test_pair_check_accepts_equal_and_flags_unequal() {
         let pairs = vec![(100, 101)];
         assert_eq!(
             pair_check(&HashMap::from([(100, 3), (101, 3)]), &pairs),
@@ -324,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn pair_check_skips_absent_side() {
+    fn test_pair_check_skips_absent_side() {
         let pairs = vec![(100, 101)];
         assert_eq!(pair_check(&HashMap::from([(100, 4)]), &pairs), None);
     }

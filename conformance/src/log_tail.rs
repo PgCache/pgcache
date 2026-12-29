@@ -110,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_only_lines_in_the_window() {
+    fn test_detects_only_lines_in_the_window() {
         let path = temp_log();
         append(&path, "INFO startup\nINFO ready\n");
 
@@ -132,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_is_empty_not_error() {
+    fn test_missing_file_is_empty_not_error() {
         let path = temp_log();
         let mut t = LogTailer::open(&path).unwrap();
         t.mark().unwrap();
