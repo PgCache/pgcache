@@ -10,7 +10,7 @@ use pgcache_lib::query::ast::rope::{
 };
 use pgcache_lib::query::ast::{LiteralValue, NodeId};
 
-use super::{Scope, ScopeEntry, SynthCatalog, Synthesizer};
+use super::{ColumnName, Scope, ScopeEntry, SynthCatalog, Synthesizer};
 
 /// The catalog a corpus of queries implies.
 pub fn catalog_synthesize<'a>(queries: impl IntoIterator<Item = &'a QueryTree>) -> SynthCatalog {
@@ -21,9 +21,6 @@ pub fn catalog_synthesize<'a>(queries: impl IntoIterator<Item = &'a QueryTree>) 
     }
     synthesizer.finish()
 }
-
-/// A column reference as `(qualifier, column)`.
-type ColumnName<'t> = (Option<&'t EcoString>, &'t EcoString);
 
 fn column_of(position: NodeRef<'_>) -> Option<ColumnName<'_>> {
     match position.kind() {
@@ -208,9 +205,9 @@ impl Synthesizer {
 
     /// `col op literal` on either side is evidence; anything else recurses.
     fn binary_infer(&mut self, binary: Binary<'_>, scopes: &[Scope]) {
-        if let Some(((table, column), literal)) = comparison_evidence(binary) {
+        if let Some((column, literal)) = comparison_evidence(binary) {
             if let Some(literal) = literal {
-                self.evidence_note(table, column, literal, scopes);
+                self.evidence_note(column, literal, scopes);
             }
             return;
         }
@@ -226,11 +223,11 @@ impl Synthesizer {
         let values = operands.len();
         let operand_values: Vec<WhereValue<'_>> = operands.filter_map(where_value).collect();
         let every_operand_a_value = values > 0 && operand_values.len() == values;
-        if let Some((table, column)) = subject
+        if let Some(column) = subject
             && every_operand_a_value
         {
             for literal in operand_values.into_iter().flatten() {
-                self.evidence_note(table, column, literal, scopes);
+                self.evidence_note(column, literal, scopes);
             }
             return;
         }

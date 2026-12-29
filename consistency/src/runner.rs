@@ -16,10 +16,10 @@ use tokio_postgres::Client;
 
 use crate::cli::Cli;
 use crate::db;
-use crate::invariants::{MonotonicTracker, intra_snapshot_reduce, pair_check};
+use crate::invariants::{MonotonicTracker, Violation, intra_snapshot_reduce, pair_check};
 use crate::scenario::Scenario;
 use crate::snapshot;
-use crate::workload::{OpCounts, TxnIsolation, TxnMix, reader_task, writer_task};
+use crate::workload::{LoadPlan, OpCounts, TxnIsolation, TxnMix, reader_task, writer_task};
 
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -29,15 +29,39 @@ const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub async fn run(cli: Cli) -> Result<()> {
+    let run = StressRun::start(cli).await?;
+    let reader = run.reads_warm().await?;
+
+    let (loop_result, mut tally) = run.load_drive(&reader).await;
+    let stats = match loop_result {
+        Ok(stats) => stats,
+        Err(error) => {
+            run.failure_diagnostics().await;
+            return Err(error);
+        }
+    };
+    let final_rows = match run.load_verify(&reader, tally.task_error.take()).await {
+        Ok(rows) => rows,
+        Err(error) => return run.failure_finish(error).await,
+    };
+    run.summary_log(&stats, &tally, final_rows).await?;
+
+    db::teardown_begin();
+    run.stack.shutdown().await;
+    Ok(())
+}
+
+fn cli_check(cli: &Cli) -> Result<()> {
     if cli.groups < 1 {
         bail!("--groups must be at least 1");
     }
     if cli.pairs < 1 {
         bail!("--pairs must be at least 1");
     }
+    Ok(())
+}
 
-    let seed = cli.seed.unwrap_or_else(rand::random::<u64>);
-    let scenario = Scenario::new(cli.scenario, cli.groups, cli.pairs);
+fn start_log(cli: &Cli, seed: u64) {
     tracing::info!(
         seed,
         scenario = ?cli.scenario,
@@ -53,337 +77,417 @@ pub async fn run(cli: Cli) -> Result<()> {
         txn_isolation = ?cli.txn_isolation,
         "starting consistency stress run (use --seed {seed} to reproduce)"
     );
-    let txn = TxnMix {
-        enabled: cli.txn_reads,
-        isolation: cli.txn_isolation,
-    };
+}
 
-    let mut env = Vec::new();
-    if let Some(ms) = cli.cdc_lag_ms.filter(|ms| *ms > 0) {
-        env.push(("PGCACHE_FAULT_CDC_APPLY_LAG_MS".to_owned(), ms.to_string()));
+/// The fault hooks a run asks the spawned pgcache for, and the slack they
+/// add to every wait.
+struct FaultPlan {
+    env: Vec<(String, String)>,
+    /// Whether the run asked for a fault the binary must support.
+    requested: bool,
+    /// Injected delays stretch every settle/converge phase; their budgets
+    /// are padded by this so a long configured lag isn't misreported as a
+    /// hang.
+    slack: Duration,
+}
+
+impl FaultPlan {
+    fn new(cli: &Cli) -> Self {
+        let mut env = Vec::new();
+        if let Some(ms) = cli.cdc_lag_ms.filter(|ms| *ms > 0) {
+            env.push(("PGCACHE_FAULT_CDC_APPLY_LAG_MS".to_owned(), ms.to_string()));
+        }
+        if let Some(ms) = cli.population_delay_ms.filter(|ms| *ms > 0) {
+            env.push((
+                "PGCACHE_FAULT_POPULATION_DELAY_MS".to_owned(),
+                ms.to_string(),
+            ));
+        }
+        let requested = !env.is_empty();
+        // Not a requested fault: a build without the hook ignores it, and the
+        // monotonicity check then treats every read as cache-served.
+        env.push(("PGCACHE_FAULT_FORWARD_NOTICE".to_owned(), "1".to_owned()));
+        let slack = Duration::from_millis(
+            cli.cdc_lag_ms.unwrap_or(0) + cli.population_delay_ms.unwrap_or(0),
+        );
+        Self {
+            env,
+            requested,
+            slack,
+        }
     }
-    if let Some(ms) = cli.population_delay_ms.filter(|ms| *ms > 0) {
-        env.push((
-            "PGCACHE_FAULT_POPULATION_DELAY_MS".to_owned(),
-            ms.to_string(),
-        ));
+}
+
+/// Fail when the run asked for faults the spawned pgcache was built
+/// without; warn when it only lacks the forward notice.
+async fn fault_support_check(status: &StatusClient, faults_requested: bool) -> Result<()> {
+    let supported = status
+        .fault_injection()
+        .await
+        .context("checking /status for fault-injection support")?;
+    if supported {
+        return Ok(());
     }
-    let faults_requested = !env.is_empty();
-    // Not a requested fault: a build without the hook ignores it, and the
-    // monotonicity check then treats every read as cache-served.
-    env.push(("PGCACHE_FAULT_FORWARD_NOTICE".to_owned(), "1".to_owned()));
-    // Injected delays stretch every settle/converge phase; pad their budgets
-    // so a long configured lag isn't misreported as a hang.
-    let fault_slack =
-        Duration::from_millis(cli.cdc_lag_ms.unwrap_or(0) + cli.population_delay_ms.unwrap_or(0));
-    let settle_timeout = SETTLE_TIMEOUT + fault_slack;
-    let converge_timeout = CONVERGE_TIMEOUT + fault_slack;
-
-    let stack = SpawnedPgcache::launch(SpawnOptions {
-        pgcache_bin: cli.pgcache_bin.clone(),
-        workers: cli.workers,
-        log_level: cli.log_level.clone(),
-        ready_timeout: READY_TIMEOUT,
-        env,
-    })
-    .await
-    .context("launching pgcache stack")?;
-
-    let status = StatusClient::new(stack.status_url.clone());
-    if faults_requested
-        && !status
-            .fault_injection()
-            .await
-            .context("checking /status for fault-injection support")?
-    {
+    if faults_requested {
         bail!(
             "--cdc-lag-ms / --population-delay-ms need fault hooks, but the spawned pgcache \
              was built without them; rebuild with `cargo build --features fault-injection` \
              (or point --pgcache-bin at a fault-enabled build)"
         );
     }
-    if !status
-        .fault_injection()
-        .await
-        .context("checking /status for fault-injection support")?
-    {
-        tracing::warn!(
-            "pgcache built without fault hooks: forwarded reads can't be told from cache \
-             serves, so a cache read below an earlier forwarded read (ADR-054) fails the run"
-        );
-    }
-    let origin = db::connect(&stack.origin_url).await?;
-    let proxy = db::connect(&stack.cache_url).await?;
-
-    scenario
-        .provision(&origin, cli.rows_per_group)
-        .await
-        .context("provisioning schema")?;
-
-    // The SQL each read uses, resolved once for the active scenario.
-    let per_group_sql = scenario.per_group_select();
-    let pair_sql = scenario.pair_select();
-    let cross_sql = scenario.cross_group_select(snapshot::PROBE_DATA_HI);
-    let full_sql = scenario.full_table_select();
-    let all_groups = scenario.model.all_groups();
-
-    // Let CDC catch up with the seed, then warm the snapshot queries so the
-    // loop reads cache hits.
-    settle(&status, origin_lsn(&origin).await?, settle_timeout)
-        .await
-        .context("settling after seed")?;
-    // Deliberately do NOT warm the per-group queries: they must populate
-    // *during* load so their population races the concurrent removals — that
-    // race is the bug under test. Warming them would make them cache hits
-    // before any write lands and mask it. Only the maintained-in-place probe
-    // is warmed.
-    snapshot::cross_group_probe(&proxy, &cross_sql).await?;
-    status
-        .cache_settle(settle_timeout)
-        .await
-        .context("warming probe query")?;
-
-    // Pool connects only now: it prepares the per-group query, which provision
-    // created the tables for above.
-    let reader =
-        snapshot::GroupReader::connect(&stack.cache_url, cli.snapshot_conns, &per_group_sql)
-            .await?;
-
-    let deadline = Instant::now() + Duration::from_secs(cli.duration_secs);
-
-    let mut writer_handles: Vec<JoinHandle<Result<OpCounts>>> = Vec::new();
-    for i in 0..cli.writers {
-        writer_handles.push(tokio::spawn(writer_task(
-            stack.cache_url.clone(),
-            scenario.clone(),
-            seed ^ (0x1000 + i as u64),
-            cli.write_think_ms,
-            cli.bump_groups,
-            txn,
-            deadline,
-        )));
-    }
-    let mut reader_handles: Vec<JoinHandle<Result<u64>>> = Vec::new();
-    for i in 0..cli.readers {
-        reader_handles.push(tokio::spawn(reader_task(
-            stack.cache_url.clone(),
-            scenario.clone(),
-            seed ^ (0x2000 + i as u64),
-            txn,
-            deadline,
-        )));
-    }
-
-    let loop_result = snapshot_loop(
-        &reader,
-        &proxy,
-        &scenario,
-        &all_groups,
-        &pair_sql,
-        &cross_sql,
-        deadline,
-        cli.snapshot_interval_ms,
-    )
-    .await;
-
-    if loop_result.is_err() {
-        for h in &writer_handles {
-            h.abort();
-        }
-        for h in &reader_handles {
-            h.abort();
-        }
-    }
-
-    // Task errors only count when the loop succeeded: a loop failure aborts
-    // the tasks, so their cancellation errors are expected noise.
-    let mut task_error: Option<anyhow::Error> = None;
-    let mut counts = OpCounts::default();
-    for h in writer_handles {
-        match h.await {
-            Ok(Ok(c)) => counts.merge(c),
-            Ok(Err(e)) if loop_result.is_ok() => {
-                task_error.get_or_insert(e.context("writer task"));
-            }
-            Ok(Err(_)) | Err(_) => {}
-        }
-    }
-    let mut reads = 0u64;
-    for h in reader_handles {
-        match h.await {
-            Ok(Ok(n)) => reads += n,
-            Ok(Err(e)) if loop_result.is_ok() => {
-                task_error.get_or_insert(e.context("reader task"));
-            }
-            Ok(Err(_)) | Err(_) => {}
-        }
-    }
-
-    if loop_result.is_err() || task_error.is_some() {
-        failure_diagnostics(&stack.metrics_url, &stack.origin_url, &stack.cache_db_url).await;
-    }
-    let stats = loop_result?;
-    if let Some(e) = task_error {
-        db::teardown_begin();
-        stack.shutdown().await;
-        return Err(e);
-    }
-
-    if txn.enabled
-        && let Err(e) = txn_metrics_check(&stack.metrics_url, txn.isolation).await
-    {
-        failure_diagnostics(&stack.metrics_url, &stack.origin_url, &stack.cache_db_url).await;
-        db::teardown_begin();
-        stack.shutdown().await;
-        return Err(e);
-    }
-
-    // Final convergence: cache must equal origin once everything drains.
-    let check = EqualityCheck {
-        metrics_url: &stack.metrics_url,
-        status: &status,
-        origin: &origin,
-        proxy: &proxy,
-        reader: &reader,
-        per_group_sql: &per_group_sql,
-        full_sql: &full_sql,
-        all_groups: &all_groups,
-        settle_timeout,
-        converge_timeout,
-    };
-    let final_rows = match equality_converge(&check).await {
-        Ok(n) => n,
-        Err(e) => {
-            failure_diagnostics(&stack.metrics_url, &stack.origin_url, &stack.cache_db_url).await;
-            db::teardown_begin();
-            stack.shutdown().await;
-            return Err(e);
-        }
-    };
-
-    let http = reqwest::Client::new();
-    let body = metrics_body(&http, &stack.metrics_url).await?;
-    let metric = |name: &str| metrics_lines_sum(&body, name);
-    let memo_hits = metric("pgcache_cache_memo_hits");
-    let memo_captures = metric("pgcache_cache_memo_captures");
-    let invalidations = metric("pgcache_cache_invalidations");
-    let toast_fallbacks = metric("pgcache_cache_cdc_toast_fallbacks");
-    let toast_stale_aborts = metric("pgcache_cache_cdc_toast_stale_aborts");
-    let populations = metric("pgcache_cache_population_task_seconds_count");
-    let readmissions = metric("pgcache_cache_readmissions");
-    let merges_applied = metric("pgcache_cache_merge_applied_total");
-    let merge_wait_seconds = metric("pgcache_cache_merge_wait_seconds_sum");
-    tracing::info!(
-        snapshots = stats.snapshots,
-        forwarded_group_reads = stats.forwarded_reads,
-        forward_regressions = stats.forward_regressions,
-        reads,
-        memo_hits,
-        memo_captures,
-        invalidations,
-        toast_fallbacks,
-        toast_stale_aborts,
-        populations,
-        readmissions,
-        merges_applied,
-        merge_wait_seconds,
-        writes = counts.total(),
-        version_bumps = counts.version_bump,
-        cross_group_txns = counts.cross_group_txn,
-        pk_updates = counts.pk_update,
-        inserts = counts.insert,
-        deletes = counts.delete,
-        serialization_failures = counts.serialization_failure,
-        final_rows,
-        "consistency stress run passed"
+    tracing::warn!(
+        "pgcache built without fault hooks: forwarded reads can't be told from cache \
+         serves, so a cache read below an earlier forwarded read (ADR-054) fails the run"
     );
-
-    db::teardown_begin();
-    stack.shutdown().await;
     Ok(())
 }
 
-/// Snapshot-and-check until `deadline`, returning the number of snapshots taken
-/// or the first invariant violation.
-#[allow(clippy::too_many_arguments)]
-async fn snapshot_loop(
-    reader: &snapshot::GroupReader,
-    proxy: &Client,
-    scenario: &Scenario,
-    groups: &[i32],
-    pair_sql: &str,
-    cross_sql: &str,
-    deadline: Instant,
-    interval_ms: u64,
-) -> Result<LoopStats> {
-    let interval = Duration::from_millis(interval_ms);
-    let pair_ids: Vec<i32> = scenario
-        .model
-        .pairs
-        .iter()
-        .flat_map(|&(a, b)| [a, b])
-        .collect();
-    let mut tracker = MonotonicTracker::new();
-    let mut snapshots = 0u64;
-    let mut forwarded_reads = 0u64;
+/// The SQL each read uses, resolved once for the active scenario.
+struct ReadQueries {
+    per_group: String,
+    pair: String,
+    cross: String,
+    full: String,
+}
 
-    while Instant::now() < deadline {
-        // Per-group reads (one query per group, each atomic), fanned across the
-        // connection pool: intra-group atomicity and per-group monotonicity.
-        let reads = reader.read_tagged(groups).await?;
-        let forwarded: HashSet<i32> = reads
-            .iter()
-            .filter(|read| read.forwarded)
-            .map(|read| read.group)
-            .collect();
-        forwarded_reads += forwarded.len() as u64;
-        let rows: Vec<_> = reads.into_iter().flat_map(|read| read.rows).collect();
-        let group_versions = snapshot::group_versions(&rows);
-        let group_versions = match intra_snapshot_reduce(&group_versions) {
-            Ok(map) => map,
-            Err(v) => {
-                // Forensics: the torn group's full served rows identify which
-                // rows are stale (e.g. a pk_update predecessor frozen at an
-                // old version next to its successor).
-                if let crate::invariants::Violation::Intra { group, .. } = &v {
-                    let torn: Vec<_> = rows.iter().filter(|r| r.1 == *group).collect();
-                    tracing::error!(
-                        ?torn,
-                        "torn group served rows (id, group_id, version, data, payload_len)"
-                    );
-                }
-                return violation_fail(v);
+/// What the load tasks did, and the first error one of them returned.
+struct LoadTally {
+    counts: OpCounts,
+    reads: u64,
+    task_error: Option<anyhow::Error>,
+}
+
+/// Each task's result, and the first error a task returned. A task that was
+/// aborted or panicked contributes neither.
+async fn tasks_join<T>(
+    handles: Vec<JoinHandle<Result<T>>>,
+    what: &'static str,
+) -> (Vec<T>, Option<anyhow::Error>) {
+    let mut results = Vec::new();
+    let mut first_error = None;
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(result)) => results.push(result),
+            Ok(Err(error)) => {
+                first_error.get_or_insert(error.context(what));
             }
+            Err(_) => {}
+        }
+    }
+    (results, first_error)
+}
+
+/// A launched stack with the scenario provisioned on origin, and what every
+/// later phase of the run reads from.
+struct StressRun {
+    cli: Cli,
+    seed: u64,
+    scenario: Scenario,
+    txn: TxnMix,
+    /// Settle/converge budgets, padded by any injected fault delays.
+    settle_timeout: Duration,
+    converge_timeout: Duration,
+    stack: SpawnedPgcache,
+    status: StatusClient,
+    origin: Client,
+    proxy: Client,
+    queries: ReadQueries,
+    all_groups: Vec<i32>,
+}
+
+impl StressRun {
+    async fn start(cli: Cli) -> Result<Self> {
+        cli_check(&cli)?;
+        let seed = cli.seed.unwrap_or_else(rand::random::<u64>);
+        let scenario = Scenario::new(cli.scenario, cli.groups, cli.pairs);
+        start_log(&cli, seed);
+        let txn = TxnMix {
+            enabled: cli.txn_reads,
+            isolation: cli.txn_isolation,
         };
-        if let Some(v) = tracker.observe(&group_versions, &forwarded) {
-            return violation_fail(v);
-        }
 
-        // Paired groups read in one atomic query: cross-group frame atomicity.
-        let pair_rows = snapshot::pair_versions(proxy, pair_sql, &pair_ids).await?;
-        let pair_map = match intra_snapshot_reduce(&pair_rows) {
-            Ok(map) => map,
-            Err(v) => return violation_fail(v),
+        let faults = FaultPlan::new(&cli);
+        let stack = SpawnedPgcache::launch(SpawnOptions {
+            pgcache_bin: cli.pgcache_bin.clone(),
+            workers: cli.workers,
+            log_level: cli.log_level.clone(),
+            ready_timeout: READY_TIMEOUT,
+            env: faults.env,
+        })
+        .await
+        .context("launching pgcache stack")?;
+
+        let status = StatusClient::new(stack.status_url.clone());
+        fault_support_check(&status, faults.requested).await?;
+        let origin = db::connect(&stack.origin_url).await?;
+        let proxy = db::connect(&stack.cache_url).await?;
+
+        scenario
+            .provision(&origin, cli.rows_per_group)
+            .await
+            .context("provisioning schema")?;
+
+        let queries = ReadQueries {
+            per_group: scenario.per_group_select(),
+            pair: scenario.pair_select(),
+            cross: scenario.cross_group_select(snapshot::PROBE_DATA_HI),
+            full: scenario.full_table_select(),
         };
-        if let Some(v) = pair_check(&pair_map, &scenario.model.pairs) {
-            return violation_fail(v);
-        }
-
-        // Predicated cached query: its result must also be internally atomic.
-        let probe = snapshot::cross_group_probe(proxy, cross_sql).await?;
-        if let Err(v) = intra_snapshot_reduce(&probe) {
-            return violation_fail(v);
-        }
-
-        snapshots += 1;
-        tokio::time::sleep(interval).await;
+        let all_groups = scenario.model.all_groups();
+        Ok(Self {
+            cli,
+            seed,
+            scenario,
+            txn,
+            settle_timeout: SETTLE_TIMEOUT + faults.slack,
+            converge_timeout: CONVERGE_TIMEOUT + faults.slack,
+            stack,
+            status,
+            origin,
+            proxy,
+            queries,
+            all_groups,
+        })
     }
 
-    Ok(LoopStats {
-        snapshots,
-        forwarded_reads,
-        forward_regressions: tracker.forward_regressions(),
-    })
+    /// Let CDC catch up with the seed, then warm the probe query so the loop
+    /// reads cache hits, and connect the per-group reader pool.
+    async fn reads_warm(&self) -> Result<snapshot::GroupReader> {
+        let seeded = origin_lsn(&self.origin).await?;
+        settle(&self.status, seeded, self.settle_timeout)
+            .await
+            .context("settling after seed")?;
+        // Deliberately do NOT warm the per-group queries: they must populate
+        // *during* load so their population races the concurrent removals —
+        // that race is the bug under test. Warming them would make them cache
+        // hits before any write lands and mask it. Only the maintained-in-place
+        // probe is warmed.
+        snapshot::cross_group_probe(&self.proxy, &self.queries.cross).await?;
+        self.status
+            .cache_settle(self.settle_timeout)
+            .await
+            .context("warming probe query")?;
+
+        // Pool connects only now: it prepares the per-group query, which
+        // provision created the tables for.
+        snapshot::GroupReader::connect(
+            &self.stack.cache_url,
+            self.cli.snapshot_conns,
+            &self.queries.per_group,
+        )
+        .await
+    }
+
+    /// Run the writer and reader tasks under the snapshot loop until the
+    /// run's duration elapses or the loop finds a violation.
+    async fn load_drive(&self, reader: &snapshot::GroupReader) -> (Result<LoopStats>, LoadTally) {
+        let deadline = Instant::now() + Duration::from_secs(self.cli.duration_secs);
+        let plan = LoadPlan {
+            proxy_url: self.stack.cache_url.clone(),
+            scenario: self.scenario.clone(),
+            txn: self.txn,
+            deadline,
+            write_think_ms: self.cli.write_think_ms,
+            bump_groups: self.cli.bump_groups,
+        };
+        let writers: Vec<JoinHandle<Result<OpCounts>>> = (0..self.cli.writers)
+            .map(|i| tokio::spawn(writer_task(plan.clone(), self.seed ^ (0x1000 + i as u64))))
+            .collect();
+        let readers: Vec<JoinHandle<Result<u64>>> = (0..self.cli.readers)
+            .map(|i| tokio::spawn(reader_task(plan.clone(), self.seed ^ (0x2000 + i as u64))))
+            .collect();
+
+        let loop_result = self.snapshot_loop(reader, deadline).await;
+        if loop_result.is_err() {
+            writers.iter().for_each(JoinHandle::abort);
+            readers.iter().for_each(JoinHandle::abort);
+        }
+
+        let (writer_counts, writer_error) = tasks_join(writers, "writer task").await;
+        let (reader_reads, reader_error) = tasks_join(readers, "reader task").await;
+        let mut counts = OpCounts::default();
+        writer_counts
+            .into_iter()
+            .for_each(|task_counts| counts.merge(task_counts));
+        // Task errors only count when the loop succeeded: a loop failure
+        // aborts the tasks, so their cancellation errors are expected noise.
+        let task_error = match &loop_result {
+            Ok(_) => writer_error.or(reader_error),
+            Err(_) => None,
+        };
+        let tally = LoadTally {
+            counts,
+            reads: reader_reads.into_iter().sum(),
+            task_error,
+        };
+        (loop_result, tally)
+    }
+
+    /// Snapshot-and-check until `deadline`, returning what the loop observed
+    /// or the first invariant violation.
+    async fn snapshot_loop(
+        &self,
+        reader: &snapshot::GroupReader,
+        deadline: Instant,
+    ) -> Result<LoopStats> {
+        let interval = Duration::from_millis(self.cli.snapshot_interval_ms);
+        let pairs = &self.scenario.model.pairs;
+        let pair_ids: Vec<i32> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let mut tracker = MonotonicTracker::new();
+        let mut snapshots = 0u64;
+        let mut forwarded_reads = 0u64;
+
+        while Instant::now() < deadline {
+            // Per-group reads (one query per group, each atomic), fanned across
+            // the connection pool: intra-group atomicity and per-group
+            // monotonicity.
+            let reads = reader.read_tagged(&self.all_groups).await?;
+            let forwarded: HashSet<i32> = reads
+                .iter()
+                .filter(|read| read.forwarded)
+                .map(|read| read.group)
+                .collect();
+            forwarded_reads += forwarded.len() as u64;
+            let rows: Vec<_> = reads.into_iter().flat_map(|read| read.rows).collect();
+            let group_versions = snapshot::group_versions(&rows);
+            let group_versions = match intra_snapshot_reduce(&group_versions) {
+                Ok(map) => map,
+                Err(violation) => {
+                    torn_group_log(&violation, &rows);
+                    return violation_fail(violation);
+                }
+            };
+            if let Some(violation) = tracker.observe(&group_versions, &forwarded) {
+                return violation_fail(violation);
+            }
+
+            // Paired groups read in one atomic query: cross-group frame
+            // atomicity.
+            let pair_rows =
+                snapshot::pair_versions(&self.proxy, &self.queries.pair, &pair_ids).await?;
+            let pair_map = match intra_snapshot_reduce(&pair_rows) {
+                Ok(map) => map,
+                Err(violation) => return violation_fail(violation),
+            };
+            if let Some(violation) = pair_check(&pair_map, pairs) {
+                return violation_fail(violation);
+            }
+
+            // Predicated cached query: its result must also be internally
+            // atomic.
+            let probe = snapshot::cross_group_probe(&self.proxy, &self.queries.cross).await?;
+            if let Err(violation) = intra_snapshot_reduce(&probe) {
+                return violation_fail(violation);
+            }
+
+            snapshots += 1;
+            tokio::time::sleep(interval).await;
+        }
+
+        Ok(LoopStats {
+            snapshots,
+            forwarded_reads,
+            forward_regressions: tracker.forward_regressions(),
+        })
+    }
+
+    /// What the load must leave behind: no task error, the in-transaction
+    /// serving the isolation level calls for, and a cache equal to origin
+    /// once everything drains. Returns the converged row count.
+    async fn load_verify(
+        &self,
+        reader: &snapshot::GroupReader,
+        task_error: Option<anyhow::Error>,
+    ) -> Result<usize> {
+        if let Some(error) = task_error {
+            return Err(error);
+        }
+        if self.txn.enabled {
+            txn_metrics_check(&self.stack.metrics_url, self.txn.isolation).await?;
+        }
+        equality_converge(&EqualityCheck {
+            metrics_url: &self.stack.metrics_url,
+            status: &self.status,
+            origin: &self.origin,
+            proxy: &self.proxy,
+            reader,
+            per_group_sql: &self.queries.per_group,
+            full_sql: &self.queries.full,
+            all_groups: &self.all_groups,
+            settle_timeout: self.settle_timeout,
+            converge_timeout: self.converge_timeout,
+        })
+        .await
+    }
+
+    async fn summary_log(
+        &self,
+        stats: &LoopStats,
+        tally: &LoadTally,
+        final_rows: usize,
+    ) -> Result<()> {
+        let http = reqwest::Client::new();
+        let body = metrics_body(&http, &self.stack.metrics_url).await?;
+        let metric = |name: &str| metrics_lines_sum(&body, name);
+        let counts = &tally.counts;
+        tracing::info!(
+            snapshots = stats.snapshots,
+            forwarded_group_reads = stats.forwarded_reads,
+            forward_regressions = stats.forward_regressions,
+            reads = tally.reads,
+            memo_hits = metric("pgcache_cache_memo_hits"),
+            memo_captures = metric("pgcache_cache_memo_captures"),
+            invalidations = metric("pgcache_cache_invalidations"),
+            toast_fallbacks = metric("pgcache_cache_cdc_toast_fallbacks"),
+            toast_stale_aborts = metric("pgcache_cache_cdc_toast_stale_aborts"),
+            populations = metric("pgcache_cache_population_task_seconds_count"),
+            readmissions = metric("pgcache_cache_readmissions"),
+            merges_applied = metric("pgcache_cache_merge_applied_total"),
+            merge_wait_seconds = metric("pgcache_cache_merge_wait_seconds_sum"),
+            writes = counts.total(),
+            version_bumps = counts.version_bump,
+            cross_group_txns = counts.cross_group_txn,
+            pk_updates = counts.pk_update,
+            inserts = counts.insert,
+            deletes = counts.delete,
+            serialization_failures = counts.serialization_failure,
+            final_rows,
+            "consistency stress run passed"
+        );
+        Ok(())
+    }
+
+    /// Best-effort failure diagnostics: dump pgcache's per-query states and
+    /// key gauges and both databases' non-idle backends (with wait events),
+    /// so an intermittent stall leaves evidence instead of just an
+    /// op-timeout message.
+    async fn failure_diagnostics(&self) {
+        status_dump(&self.stack.metrics_url).await;
+        gauges_dump(&self.stack.metrics_url).await;
+        backends_dump("origin", &self.stack.origin_url).await;
+        backends_dump("cache-db", &self.stack.cache_db_url).await;
+    }
+
+    /// Dump the diagnostics, stop the stack and fail the run with `error`.
+    async fn failure_finish(self, error: anyhow::Error) -> Result<()> {
+        self.failure_diagnostics().await;
+        db::teardown_begin();
+        self.stack.shutdown().await;
+        Err(error)
+    }
+}
+
+/// Forensics: the torn group's full served rows identify which rows are
+/// stale (e.g. a pk_update predecessor frozen at an old version next to its
+/// successor).
+fn torn_group_log(violation: &Violation, rows: &[snapshot::ItemRow]) {
+    if let Violation::Intra { group, .. } = violation {
+        let torn: Vec<_> = rows.iter().filter(|row| row.1 == *group).collect();
+        tracing::error!(
+            ?torn,
+            "torn group served rows (id, group_id, version, data, payload_len)"
+        );
+    }
 }
 
 /// What the snapshot loop observed, for the run summary.
@@ -396,7 +500,7 @@ struct LoopStats {
 }
 
 /// Log the violation and fail the run.
-fn violation_fail<T>(violation: crate::invariants::Violation) -> Result<T> {
+fn violation_fail<T>(violation: Violation) -> Result<T> {
     tracing::error!(%violation, "consistency violation in served view");
     bail!("consistency violation: {violation}");
 }
@@ -552,57 +656,66 @@ async fn writer_queues_drain(
     .await
 }
 
-/// Sum of the three writer channel-queue gauges scraped from `/metrics`.
-/// Best-effort failure diagnostics: dump pgcache's key gauges and both
-/// databases' non-idle backends (with wait events) so an intermittent stall
-/// leaves evidence instead of just an op-timeout message.
-async fn failure_diagnostics(metrics_url: &str, origin_url: &str, cache_db_url: &str) {
-    // Per-query states: which fingerprints are non-Ready (and might hold
-    // parked coalesce waiters).
-    if let Ok(resp) = reqwest::get(metrics_url.replace("/metrics", "/status")).await
-        && let Ok(body) = resp.text().await
-    {
+/// Best-effort GET for diagnostics: `None` on any failure.
+async fn body_fetch(url: &str) -> Option<String> {
+    reqwest::get(url).await.ok()?.text().await.ok()
+}
+
+/// Per-query states: which fingerprints are non-Ready (and might hold parked
+/// coalesce waiters).
+async fn status_dump(metrics_url: &str) {
+    if let Some(body) = body_fetch(&metrics_url.replace("/metrics", "/status")).await {
         let head: String = body.chars().take(4000).collect();
         tracing::error!("diagnostics /status: {head}");
     }
-    if let Ok(resp) = reqwest::get(metrics_url).await
-        && let Ok(body) = resp.text().await
-    {
-        for line in body.lines() {
-            if line.starts_with("pgcache_cache_writer_cdc_queue")
-                || line.starts_with("pgcache_cdc_applied_lsn")
-                || line.starts_with("pgcache_cdc_received_lsn")
-                || line.starts_with("pgcache_cache_queries_loading")
-                || line.starts_with("pgcache_cache_coalesce_waiting")
-                || line.starts_with("pgcache_connections_active")
-            {
-                tracing::error!("diagnostics: {line}");
-            }
-        }
-    }
-    for (label, url) in [("origin", origin_url), ("cache-db", cache_db_url)] {
-        let Ok(client) = db::connect(url).await else {
-            continue;
-        };
-        let Ok(rows) = client
-            .query(
-                "select pid::text, coalesce(state,'-'),                  coalesce(wait_event_type,'-') || '/' || coalesce(wait_event,'-'),                  coalesce(round(extract(epoch from now()-query_start))::text,'-'),                  left(coalesce(query,''),120)                  from pg_stat_activity                  where state <> 'idle' and pid <> pg_backend_pid()",
-                &[],
-            )
-            .await
-        else {
-            continue;
-        };
-        for row in rows {
-            let (pid, state, wait, dur, q): (String, String, String, String, String) =
-                (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
-            tracing::error!(
-                "diagnostics {label}: pid={pid} state={state} wait={wait} dur={dur}s q={q}"
-            );
-        }
+}
+
+const DIAGNOSTIC_GAUGES: [&str; 6] = [
+    "pgcache_cache_writer_cdc_queue",
+    "pgcache_cdc_applied_lsn",
+    "pgcache_cdc_received_lsn",
+    "pgcache_cache_queries_loading",
+    "pgcache_cache_coalesce_waiting",
+    "pgcache_connections_active",
+];
+
+async fn gauges_dump(metrics_url: &str) {
+    let Some(body) = body_fetch(metrics_url).await else {
+        return;
+    };
+    let gauge_lines = body
+        .lines()
+        .filter(|line| DIAGNOSTIC_GAUGES.iter().any(|name| line.starts_with(name)));
+    for line in gauge_lines {
+        tracing::error!("diagnostics: {line}");
     }
 }
 
+const ACTIVE_BACKENDS_SQL: &str = "select pid::text, coalesce(state,'-'), \
+     coalesce(wait_event_type,'-') || '/' || coalesce(wait_event,'-'), \
+     coalesce(round(extract(epoch from now()-query_start))::text,'-'), \
+     left(coalesce(query,''),120) \
+     from pg_stat_activity \
+     where state <> 'idle' and pid <> pg_backend_pid()";
+
+/// One database's non-idle backends, with their wait events.
+async fn backends_dump(label: &str, url: &str) {
+    let Ok(client) = db::connect(url).await else {
+        return;
+    };
+    let Ok(rows) = client.query(ACTIVE_BACKENDS_SQL, &[]).await else {
+        return;
+    };
+    for row in rows {
+        let (pid, state, wait, dur, q): (String, String, String, String, String) =
+            (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
+        tracing::error!(
+            "diagnostics {label}: pid={pid} state={state} wait={wait} dur={dur}s q={q}"
+        );
+    }
+}
+
+/// Sum of the three writer channel-queue gauges scraped from `/metrics`.
 async fn writer_queue_depth(http: &reqwest::Client, metrics_url: &str) -> Result<f64> {
     const NAMES: [&str; 3] = [
         "pgcache_cache_writer_query_queue",
@@ -636,22 +749,22 @@ async fn metric_sum(http: &reqwest::Client, metrics_url: &str, name: &str) -> Re
 }
 
 fn metrics_lines_sum(body: &str, name: &str) -> f64 {
-    let mut sum = 0.0;
-    for line in body.lines() {
-        if line.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix(name)
-            && matches!(rest.chars().next(), Some(' ') | Some('{'))
-            && let Some(value) = rest
-                .rsplit(' ')
-                .next()
-                .and_then(|v| v.trim().parse::<f64>().ok())
-        {
-            sum += value;
-        }
+    body.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| sample_value(line, name))
+        .fold(0.0, |sum, value| sum + value)
+}
+
+/// The value of `line` when it is a sample of `name`: the name must be
+/// followed by its label set or by the value, so a longer metric name that
+/// starts with `name` does not match.
+fn sample_value(line: &str, name: &str) -> Option<f64> {
+    let rest = line.strip_prefix(name)?;
+    if !matches!(rest.chars().next(), Some(' ') | Some('{')) {
+        return None;
     }
-    sum
+    let value = rest.rsplit(' ').next()?;
+    value.trim().parse::<f64>().ok()
 }
 
 async fn origin_lsn(client: &Client) -> Result<u64> {

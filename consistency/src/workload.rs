@@ -10,6 +10,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tokio::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, Statement};
 
 use crate::db;
 use crate::invariants::{Violation, intra_snapshot_reduce};
@@ -126,182 +127,290 @@ fn write_op_pick(rng: &mut StdRng) -> &'static WriteOp {
     &WriteOp::VersionBump
 }
 
-/// One in-block bump: `BEGIN; bump g RETURNING; read g (own-write check);
-/// read other (uniformity); COMMIT`. Errors propagate with the block still
-/// open; the caller rolls back.
-async fn txn_bump_block(
-    client: &tokio_postgres::Client,
-    txn: TxnMix,
-    bump_returning: &tokio_postgres::Statement,
-    per_group: &tokio_postgres::Statement,
-    g: i32,
-    other: i32,
-) -> Result<()> {
-    db::batch_timed(client, txn.isolation.begin_sql(), "txn begin").await?;
-    let bumped = db::query_timed(client, bump_returning, &[&vec![g]], "txn version bump").await?;
-    let expected: i32 = bumped.first().map(|r| r.get(1)).unwrap_or(0);
-    let rows = db::query_timed(client, per_group, &[&g], "txn own-write read").await?;
-    if let Some(observed) = rows
-        .iter()
-        .map(|r| r.get::<_, i32>(2))
-        .find(|v| *v != expected)
-    {
-        bail!(
-            "consistency violation: {}",
-            Violation::OwnWrite {
-                group: g,
-                expected,
-                observed,
-            }
-        );
-    }
-    let rows = db::query_timed(client, per_group, &[&other], "txn other-group read").await?;
-    rows_uniform_check(&rows, "txn other-group read")?;
-    db::batch_timed(client, "COMMIT", "txn commit").await
+/// What every load task runs with.
+#[derive(Clone)]
+pub struct LoadPlan {
+    pub proxy_url: String,
+    pub scenario: Scenario,
+    pub txn: TxnMix,
+    pub deadline: Instant,
+    /// Pause between a writer's ops, capping the aggregate write rate.
+    pub write_think_ms: u64,
+    /// Groups one version bump touches in one statement (>1 = fat CDC
+    /// frame).
+    pub bump_groups: usize,
 }
 
-/// Drive writes through the proxy until `deadline`, pausing `think_ms` between
+/// The statements a writer prepares once and runs for the whole load.
+struct WriteStatements {
+    bump: Statement,
+    bump_returning: Statement,
+    per_group: Statement,
+    delete: Statement,
+    pk_update: Statement,
+    insert: Statement,
+}
+
+impl WriteStatements {
+    async fn prepare(client: &Client, scenario: &Scenario) -> Result<Self> {
+        Ok(Self {
+            bump: client.prepare(&scenario.version_bump()).await?,
+            bump_returning: client.prepare(&scenario.version_bump_returning()).await?,
+            per_group: client.prepare(&scenario.per_group_select()).await?,
+            delete: client.prepare(&scenario.item_delete()).await?,
+            pk_update: client.prepare(&scenario.pk_update()).await?,
+            insert: client.prepare(&scenario.item_insert()).await?,
+        })
+    }
+}
+
+/// One writer connection and the state its ops draw on.
+struct Writer {
+    client: Client,
+    scenario: Scenario,
+    txn: TxnMix,
+    rng: StdRng,
+    counts: OpCounts,
+    statements: WriteStatements,
+    /// Normal groups; paired groups are excluded from single-group ops.
+    groups: i32,
+    /// Groups one version bump touches, clamped to the normal-group count.
+    bump_span: i32,
+}
+
+impl Writer {
+    async fn connect(plan: &LoadPlan, seed: u64) -> Result<Self> {
+        let client = db::connect(&plan.proxy_url).await?;
+        let groups = plan.scenario.model.groups;
+        let statements = WriteStatements::prepare(&client, &plan.scenario).await?;
+        Ok(Self {
+            client,
+            scenario: plan.scenario.clone(),
+            txn: plan.txn,
+            rng: StdRng::seed_from_u64(seed),
+            counts: OpCounts::default(),
+            statements,
+            groups,
+            bump_span: plan.bump_groups.clamp(1, groups as usize) as i32,
+        })
+    }
+
+    async fn op_run(&mut self) -> Result<()> {
+        match write_op_pick(&mut self.rng) {
+            WriteOp::VersionBump if self.txn.roll(&mut self.rng) => self.txn_bump().await,
+            WriteOp::VersionBump => self.version_bump().await,
+            WriteOp::CrossGroupTxn => self.cross_group_txn().await,
+            WriteOp::Delete => self.item_delete().await,
+            WriteOp::Insert => self.item_insert().await,
+            WriteOp::PkUpdate => self.pk_update().await,
+        }
+    }
+
+    fn group_pick(&mut self) -> i32 {
+        self.rng.random_range(0..self.groups)
+    }
+
+    /// Bump one group inside a block, then read it back inside the same
+    /// block: every row must show the bumped version — the block's own
+    /// uncommitted write can never be hidden by a cache serve (PGC-387). A
+    /// second, untouched group is read too (it may serve from cache at READ
+    /// COMMITTED) and must be uniform.
+    async fn txn_bump(&mut self) -> Result<()> {
+        let group = self.group_pick();
+        let other = self.group_pick();
+        match self.txn_bump_block(group, other).await {
+            Ok(()) => self.counts.version_bump += 1,
+            // A strict-level block can fail at any step up to and including
+            // COMMIT when it races another writer.
+            Err(e) if serialization_failure(&e) => {
+                db::batch_timed(&self.client, "ROLLBACK", "txn rollback").await?;
+                self.counts.serialization_failure += 1;
+            }
+            Err(e) => {
+                let _ = db::batch_timed(&self.client, "ROLLBACK", "txn rollback").await;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// One in-block bump: `BEGIN; bump group RETURNING; read group
+    /// (own-write check); read other (uniformity); COMMIT`. Errors propagate
+    /// with the block still open; the caller rolls back.
+    async fn txn_bump_block(&self, group: i32, other: i32) -> Result<()> {
+        let client = &self.client;
+        let WriteStatements {
+            bump_returning,
+            per_group,
+            ..
+        } = &self.statements;
+        db::batch_timed(client, self.txn.isolation.begin_sql(), "txn begin").await?;
+        let bumped =
+            db::query_timed(client, bump_returning, &[&vec![group]], "txn version bump").await?;
+        let expected: i32 = bumped.first().map(|r| r.get(1)).unwrap_or(0);
+        let rows = db::query_timed(client, per_group, &[&group], "txn own-write read").await?;
+        if let Some(observed) = rows
+            .iter()
+            .map(|r| r.get::<_, i32>(2))
+            .find(|v| *v != expected)
+        {
+            bail!(
+                "consistency violation: {}",
+                Violation::OwnWrite {
+                    group,
+                    expected,
+                    observed,
+                }
+            );
+        }
+        let rows = db::query_timed(client, per_group, &[&other], "txn other-group read").await?;
+        rows_uniform_check(&rows, "txn other-group read")?;
+        db::batch_timed(client, "COMMIT", "txn commit").await
+    }
+
+    /// Contiguous window of `bump_span` normal groups → a frame with that
+    /// many row changes on the version table.
+    async fn version_bump(&mut self) -> Result<()> {
+        let start = self.rng.random_range(0..=(self.groups - self.bump_span));
+        let group_ids: Vec<i32> = (start..start + self.bump_span).collect();
+        db::execute_timed(
+            &self.client,
+            &self.statements.bump,
+            &[&group_ids],
+            "version bump",
+        )
+        .await?;
+        self.counts.version_bump += 1;
+        Ok(())
+    }
+
+    async fn cross_group_txn(&mut self) -> Result<()> {
+        let pairs = &self.scenario.model.pairs;
+        let (a, b) = pairs[self.rng.random_range(0..pairs.len())];
+        let sql = self.scenario.cross_group_txn(a, b);
+        db::batch_timed(&self.client, &sql, "cross-group txn").await?;
+        self.counts.cross_group_txn += 1;
+        Ok(())
+    }
+
+    async fn item_delete(&mut self) -> Result<()> {
+        let group = self.group_pick();
+        db::execute_timed(&self.client, &self.statements.delete, &[&group], "delete").await?;
+        self.counts.delete += 1;
+        Ok(())
+    }
+
+    async fn item_insert(&mut self) -> Result<()> {
+        let data = self.rng.random_range(0..DATA_MAX);
+        let insert = &self.statements.insert;
+        match self.scenario.variant {
+            // Single-table: a brand-new group at version 0.
+            Variant::SingleTable => {
+                db::execute_timed(&self.client, insert, &[&data], "insert").await?;
+            }
+            // Two-table: a new item in an existing normal group, which
+            // grows and so invalidates that group's join query.
+            Variant::TwoTable => {
+                let group = self.rng.random_range(0..self.groups);
+                db::execute_timed(&self.client, insert, &[&group, &data], "insert").await?;
+            }
+        }
+        self.counts.insert += 1;
+        Ok(())
+    }
+
+    async fn pk_update(&mut self) -> Result<()> {
+        let group = self.group_pick();
+        db::execute_timed(
+            &self.client,
+            &self.statements.pk_update,
+            &[&group],
+            "pk update",
+        )
+        .await?;
+        self.counts.pk_update += 1;
+        Ok(())
+    }
+}
+
+/// Drive writes through the proxy until the plan's deadline, pausing between
 /// ops to cap the aggregate write rate.
-pub async fn writer_task(
-    proxy_url: String,
-    scenario: Scenario,
-    seed: u64,
-    think_ms: u64,
-    bump_groups: usize,
-    txn: TxnMix,
-    deadline: Instant,
-) -> Result<OpCounts> {
-    let client = db::connect(&proxy_url).await?;
-    let mut rng = StdRng::seed_from_u64(seed);
-    let mut counts = OpCounts::default();
-    let groups = scenario.model.groups;
-    let think = (think_ms > 0).then(|| Duration::from_millis(think_ms));
-    // A version bump touches this many groups in one statement/txn (>1 = fat
-    // CDC frame). Clamped to the normal-group count; paired groups are excluded.
-    let bump_span = bump_groups.clamp(1, groups as usize) as i32;
+pub async fn writer_task(plan: LoadPlan, seed: u64) -> Result<OpCounts> {
+    let mut writer = Writer::connect(&plan, seed).await?;
+    let think = (plan.write_think_ms > 0).then(|| Duration::from_millis(plan.write_think_ms));
 
-    let bump = client.prepare(&scenario.version_bump()).await?;
-    let bump_returning = client.prepare(&scenario.version_bump_returning()).await?;
-    let per_group = client.prepare(&scenario.per_group_select()).await?;
-    let delete = client.prepare(&scenario.item_delete()).await?;
-    let pk_update = client.prepare(&scenario.pk_update()).await?;
-    let insert = client.prepare(&scenario.item_insert()).await?;
-
-    while Instant::now() < deadline {
-        match write_op_pick(&mut rng) {
-            WriteOp::VersionBump if txn.roll(&mut rng) => {
-                // Bump one group inside a block, then read it back inside the
-                // same block: every row must show the bumped version — the
-                // block's own uncommitted write can never be hidden by a cache
-                // serve (PGC-387). A second, untouched group is read too (it
-                // may serve from cache at READ COMMITTED) and must be uniform.
-                let g = rng.random_range(0..groups);
-                let other = rng.random_range(0..groups);
-                match txn_bump_block(&client, txn, &bump_returning, &per_group, g, other).await {
-                    Ok(()) => counts.version_bump += 1,
-                    // A strict-level block can fail at any step up to and
-                    // including COMMIT when it races another writer.
-                    Err(e) if serialization_failure(&e) => {
-                        db::batch_timed(&client, "ROLLBACK", "txn rollback").await?;
-                        counts.serialization_failure += 1;
-                    }
-                    Err(e) => {
-                        let _ = db::batch_timed(&client, "ROLLBACK", "txn rollback").await;
-                        return Err(e);
-                    }
-                }
-            }
-            WriteOp::VersionBump => {
-                // Contiguous window of `bump_span` normal groups → a frame with
-                // that many row changes on the version table.
-                let start = rng.random_range(0..=(groups - bump_span));
-                let group_ids: Vec<i32> = (start..start + bump_span).collect();
-                db::execute_timed(&client, &bump, &[&group_ids], "version bump").await?;
-                counts.version_bump += 1;
-            }
-            WriteOp::CrossGroupTxn => {
-                let (a, b) = scenario.model.pairs[rng.random_range(0..scenario.model.pairs.len())];
-                db::batch_timed(&client, &scenario.cross_group_txn(a, b), "cross-group txn")
-                    .await?;
-                counts.cross_group_txn += 1;
-            }
-            WriteOp::Delete => {
-                let g = rng.random_range(0..groups);
-                db::execute_timed(&client, &delete, &[&g], "delete").await?;
-                counts.delete += 1;
-            }
-            WriteOp::Insert => {
-                let data = rng.random_range(0..DATA_MAX);
-                match scenario.variant {
-                    // Single-table: a brand-new group at version 0.
-                    Variant::SingleTable => {
-                        db::execute_timed(&client, &insert, &[&data], "insert").await?;
-                    }
-                    // Two-table: a new item in an existing normal group, which
-                    // grows and so invalidates that group's join query.
-                    Variant::TwoTable => {
-                        let g = rng.random_range(0..groups);
-                        db::execute_timed(&client, &insert, &[&g, &data], "insert").await?;
-                    }
-                }
-                counts.insert += 1;
-            }
-            WriteOp::PkUpdate => {
-                let g = rng.random_range(0..groups);
-                db::execute_timed(&client, &pk_update, &[&g], "pk update").await?;
-                counts.pk_update += 1;
-            }
-        }
-
-        if let Some(d) = think {
-            tokio::time::sleep(d).await;
+    while Instant::now() < plan.deadline {
+        writer.op_run().await?;
+        if let Some(pause) = think {
+            tokio::time::sleep(pause).await;
         }
     }
 
-    Ok(counts)
+    Ok(writer.counts)
 }
 
-/// Drive cacheable reads through the proxy until `deadline`, keeping queries
-/// populated and served. Returns the number of reads issued.
-pub async fn reader_task(
-    proxy_url: String,
-    scenario: Scenario,
-    seed: u64,
+/// One reader connection and the two reads it issues.
+struct Reader {
+    client: Client,
     txn: TxnMix,
-    deadline: Instant,
-) -> Result<u64> {
-    let client = db::connect(&proxy_url).await?;
+    single: Statement,
+    cross: String,
+}
+
+impl Reader {
+    /// Two reads inside one block: each must be internally atomic (PGC-387
+    /// in-transaction serving).
+    async fn txn_reads_run(&self, group: i32) -> Result<()> {
+        let client = &self.client;
+        db::batch_timed(client, self.txn.isolation.begin_sql(), "txn begin").await?;
+        let rows =
+            db::query_timed(client, &self.single, &[&group], "txn single-group read").await?;
+        rows_uniform_check(&rows, "txn single-group read")?;
+        let probe = db::query_timed(client, &self.cross, &[], "txn cross-group read").await?;
+        let pairs: Vec<(i32, i32)> = probe.iter().map(|r| (r.get(0), r.get(1))).collect();
+        if let Err(v) = intra_snapshot_reduce(&pairs) {
+            bail!("consistency violation (txn cross-group read): {v}");
+        }
+        db::batch_timed(client, "COMMIT", "txn commit").await
+    }
+}
+
+/// Drive cacheable reads through the proxy until the plan's deadline, keeping
+/// queries populated and served. Returns the number of reads issued.
+pub async fn reader_task(plan: LoadPlan, seed: u64) -> Result<u64> {
+    let client = db::connect(&plan.proxy_url).await?;
     let mut rng = StdRng::seed_from_u64(seed);
 
     // Normal and paired groups both get single-group read traffic.
-    let readable = scenario.model.all_groups();
+    let readable = plan.scenario.model.all_groups();
 
-    let single = client.prepare(&scenario.per_group_select()).await?;
-    let cross = scenario.cross_group_select(PROBE_DATA_HI);
+    let single = client.prepare(&plan.scenario.per_group_select()).await?;
+    let reader = Reader {
+        client,
+        txn: plan.txn,
+        single,
+        cross: plan.scenario.cross_group_select(PROBE_DATA_HI),
+    };
 
     let mut reads = 0u64;
-    while Instant::now() < deadline {
-        if txn.roll(&mut rng) {
-            // Two reads inside one block: each must be internally atomic
-            // (PGC-387 in-transaction serving).
-            let g = readable[rng.random_range(0..readable.len())];
-            db::batch_timed(&client, txn.isolation.begin_sql(), "txn begin").await?;
-            let rows = db::query_timed(&client, &single, &[&g], "txn single-group read").await?;
-            rows_uniform_check(&rows, "txn single-group read")?;
-            let probe = db::query_timed(&client, &cross, &[], "txn cross-group read").await?;
-            let pairs: Vec<(i32, i32)> = probe.iter().map(|r| (r.get(0), r.get(1))).collect();
-            if let Err(v) = intra_snapshot_reduce(&pairs) {
-                bail!("consistency violation (txn cross-group read): {v}");
-            }
-            db::batch_timed(&client, "COMMIT", "txn commit").await?;
+    while Instant::now() < plan.deadline {
+        if plan.txn.roll(&mut rng) {
+            let group = readable[rng.random_range(0..readable.len())];
+            reader.txn_reads_run(group).await?;
             reads += 2;
             continue;
         }
         if rng.random_range(0..100) < 70 {
-            let g = readable[rng.random_range(0..readable.len())];
-            db::query_timed(&client, &single, &[&g], "single-group read").await?;
+            let group = readable[rng.random_range(0..readable.len())];
+            db::query_timed(
+                &reader.client,
+                &reader.single,
+                &[&group],
+                "single-group read",
+            )
+            .await?;
         } else {
-            db::query_timed(&client, &cross, &[], "cross-group read").await?;
+            db::query_timed(&reader.client, &reader.cross, &[], "cross-group read").await?;
         }
         reads += 1;
     }

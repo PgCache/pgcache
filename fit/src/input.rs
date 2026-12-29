@@ -1,6 +1,8 @@
 //! Statement sources: plain SQL files, postgres logs (csvlog + best-effort
 //! stderr), and pg_stat_statements CSV dumps.
 
+use std::collections::HashMap;
+
 use anyhow::Context;
 use bytes::Bytes;
 use clap::ValueEnum;
@@ -218,44 +220,84 @@ fn detail_parameters(detail: &str, dropped: &mut usize) -> Vec<Option<EcoString>
     }
 }
 
+/// A logged parameter: its 1-based index and its value (`None` = NULL).
+type IndexedParameter = (usize, Option<EcoString>);
+
+/// The outcome of reading the text after one `$`.
+struct ParameterScan<'a> {
+    /// The parameter the text starts, when it starts one.
+    parameter: Option<IndexedParameter>,
+    /// Where the scan for the next `$` resumes.
+    rest: &'a str,
+}
+
 fn parameter_list_parse(list: &str) -> Option<Vec<Option<EcoString>>> {
-    let mut values: Vec<(usize, Option<EcoString>)> = Vec::new();
-    let bytes = list.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'$' {
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let index_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        let Ok(index) = list.get(index_start..i)?.parse::<usize>() else {
-            continue;
-        };
-        let Some(after_eq) = list.get(i..).and_then(|s| s.strip_prefix(" = ")) else {
-            continue;
-        };
-        i = list.len() - after_eq.len();
-        if after_eq.starts_with("NULL") {
-            values.push((index, None));
-            i += 4;
-        } else if after_eq.starts_with('\'') {
-            let (value, consumed) = quoted_value_parse(after_eq)?;
-            values.push((index, Some(value)));
-            i += consumed;
-        }
+    let mut parameters: Vec<IndexedParameter> = Vec::new();
+    let mut rest = list;
+    while let Some((_, after_dollar)) = rest.split_once('$') {
+        let scan = parameter_scan(after_dollar)?;
+        parameters.extend(scan.parameter);
+        rest = scan.rest;
     }
-    let max_index = values.iter().map(|(i, _)| *i).max().unwrap_or(0);
-    let mut out = vec![None; max_index];
-    for (index, value) in values {
-        if let Some(slot) = out.get_mut(index.checked_sub(1)?) {
+    parameter_slots_fill(parameters)
+}
+
+/// Read `<index> = <value>` from the text after a `$`. Text that is not an
+/// index followed by ` = ` is passed over; `None` rejects the whole list.
+fn parameter_scan(after_dollar: &str) -> Option<ParameterScan<'_>> {
+    let digits_len = after_dollar.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, after_index) = after_dollar.split_at_checked(digits_len)?;
+    let passed_over = ParameterScan {
+        parameter: None,
+        rest: after_index,
+    };
+    let Ok(index) = digits.parse::<usize>() else {
+        return Some(passed_over);
+    };
+    let Some(value_text) = after_index.strip_prefix(" = ") else {
+        return Some(passed_over);
+    };
+    parameter_value_scan(index, value_text)
+}
+
+/// Read a parameter's value: `NULL` or a quoted string. Anything else
+/// yields no parameter, which leaves its slot NULL; an unterminated quote
+/// rejects the whole list.
+fn parameter_value_scan(index: usize, value_text: &str) -> Option<ParameterScan<'_>> {
+    if let Some(rest) = value_text.strip_prefix("NULL") {
+        return Some(ParameterScan {
+            parameter: Some((index, None)),
+            rest,
+        });
+    }
+    if !value_text.starts_with('\'') {
+        return Some(ParameterScan {
+            parameter: None,
+            rest: value_text,
+        });
+    }
+    let (value, consumed) = quoted_value_parse(value_text)?;
+    Some(ParameterScan {
+        parameter: Some((index, Some(value))),
+        rest: value_text.get(consumed..)?,
+    })
+}
+
+/// Place each value at its index; indexes no parameter named stay NULL.
+/// Index 0 rejects the whole list.
+fn parameter_slots_fill(parameters: Vec<IndexedParameter>) -> Option<Vec<Option<EcoString>>> {
+    let max_index = parameters
+        .iter()
+        .map(|(index, _)| *index)
+        .max()
+        .unwrap_or(0);
+    let mut slots = vec![None; max_index];
+    for (index, value) in parameters {
+        if let Some(slot) = slots.get_mut(index.checked_sub(1)?) {
             *slot = value;
         }
     }
-    Some(out)
+    Some(slots)
 }
 
 /// Parse a leading `'...'` value with `''` escapes; returns the unescaped
@@ -282,119 +324,146 @@ fn quoted_value_parse(s: &str) -> Option<(EcoString, usize)> {
     None
 }
 
+/// A statement whose log message has started and not yet ended.
+struct PendingStatement {
+    sql: EcoString,
+    duration_ms: Option<f64>,
+    detail: Option<String>,
+    session: u64,
+}
+
+/// The message a continuation line attaches to, by backend pid.
+#[derive(Clone, Copy)]
+enum LastMessage {
+    Statement(u64),
+    Detail(u64),
+}
+
+/// The stderr log reader's state: one open statement per backend, and the
+/// statements already ended.
+#[derive(Default)]
+struct StderrLog {
+    pending: HashMap<u64, PendingStatement>,
+    statements: Vec<TraceStatement>,
+    parameter_details_dropped: usize,
+    last_message: Option<LastMessage>,
+}
+
+impl StderrLog {
+    fn line_add(&mut self, line: &str) {
+        if line.starts_with('\t') || line.starts_with("        ") {
+            self.continuation_add(line.trim_start_matches('\t'));
+            return;
+        }
+        let Some((pid, severity, rest)) = log_line_split(line) else {
+            return;
+        };
+        match severity {
+            "LOG" => self.log_message_add(pid, rest),
+            "DETAIL" => self.detail_add(pid, rest),
+            _ => self.statement_end(pid),
+        }
+    }
+
+    fn continuation_add(&mut self, continuation: &str) {
+        match self.last_message {
+            Some(LastMessage::Statement(pid)) => self.statement_continue(pid, continuation),
+            Some(LastMessage::Detail(pid)) => self.detail_continue(pid, continuation),
+            None => {}
+        }
+    }
+
+    fn statement_continue(&mut self, pid: u64, continuation: &str) {
+        if let Some(statement) = self.pending.get_mut(&pid) {
+            statement.sql.push('\n');
+            statement.sql.push_str(continuation);
+        }
+    }
+
+    fn detail_continue(&mut self, pid: u64, continuation: &str) {
+        let statement = self.pending.get_mut(&pid);
+        if let Some(detail) = statement.and_then(|statement| statement.detail.as_mut()) {
+            detail.push(' ');
+            detail.push_str(continuation.trim_start());
+        }
+    }
+
+    /// Any LOG message for a backend ends its open statement; a statement
+    /// message opens the next one.
+    fn log_message_add(&mut self, pid: u64, message: &str) {
+        self.statement_end(pid);
+        let Some((sql, duration_ms)) = log_message_statement(message) else {
+            return;
+        };
+        self.pending.insert(
+            pid,
+            PendingStatement {
+                sql: sql.into(),
+                duration_ms,
+                detail: None,
+                session: pid,
+            },
+        );
+        self.last_message = Some(LastMessage::Statement(pid));
+    }
+
+    fn detail_add(&mut self, pid: u64, detail: &str) {
+        let detail = detail.trim_start();
+        if !detail.starts_with("Parameters: ") {
+            return;
+        }
+        if let Some(statement) = self.pending.get_mut(&pid) {
+            statement.detail = Some(detail.to_owned());
+            self.last_message = Some(LastMessage::Detail(pid));
+        }
+    }
+
+    fn statement_end(&mut self, pid: u64) {
+        if let Some(statement) = self.pending.remove(&pid) {
+            self.statement_flush(statement);
+        }
+        self.last_message = None;
+    }
+
+    fn statement_flush(&mut self, statement: PendingStatement) {
+        let parameters = statement
+            .detail
+            .as_deref()
+            .map(|detail| detail_parameters(detail, &mut self.parameter_details_dropped))
+            .unwrap_or_default();
+        self.statements.push(TraceStatement {
+            sql: statement.sql,
+            parameters,
+            calls: None,
+            total_time_ms: statement.duration_ms,
+            session: statement.session,
+        });
+    }
+
+    fn finish(mut self) -> TraceRead {
+        // Flush remaining in stable order for deterministic output.
+        let mut open: Vec<PendingStatement> = self.pending.drain().map(|(_, s)| s).collect();
+        open.sort_by_key(|statement| statement.session);
+        for statement in open {
+            self.statement_flush(statement);
+        }
+        TraceRead {
+            statements: self.statements,
+            parameter_details_dropped: self.parameter_details_dropped,
+        }
+    }
+}
+
 /// Best-effort stderr-format log reader: `LOG:  statement:` / `LOG:  execute`
 /// lines with optional `DETAIL:  Parameters:` lines, grouped by the `[pid]`
 /// from the line prefix when present. Continuation lines (leading tab) attach
 /// to the most recently started message.
 fn stderr_log_read(content: &str) -> TraceRead {
-    #[derive(Default)]
-    struct Pending {
-        sql: EcoString,
-        duration_ms: Option<f64>,
-        detail: Option<String>,
-        session: u64,
-    }
-
-    enum LastMessage {
-        Statement(u64),
-        Detail(u64),
-    }
-
-    let mut pending: std::collections::HashMap<u64, Pending> = std::collections::HashMap::new();
-    let mut out = Vec::new();
-    let mut parameter_details_dropped = 0;
-    let mut last_message: Option<LastMessage> = None;
-
-    let flush = |p: Pending, out: &mut Vec<TraceStatement>, dropped: &mut usize| {
-        let parameters = p
-            .detail
-            .as_deref()
-            .map(|detail| detail_parameters(detail, dropped))
-            .unwrap_or_default();
-        out.push(TraceStatement {
-            sql: p.sql,
-            parameters,
-            calls: None,
-            total_time_ms: p.duration_ms,
-            session: p.session,
-        });
-    };
-
+    let mut log = StderrLog::default();
     for line in content.lines() {
-        if line.starts_with('\t') || line.starts_with("        ") {
-            let continuation = line.trim_start_matches('\t');
-            match &last_message {
-                Some(LastMessage::Statement(pid)) => {
-                    if let Some(p) = pending.get_mut(pid) {
-                        p.sql.push('\n');
-                        p.sql.push_str(continuation);
-                    }
-                }
-                Some(LastMessage::Detail(pid)) => {
-                    if let Some(p) = pending.get_mut(pid)
-                        && let Some(d) = &mut p.detail
-                    {
-                        d.push(' ');
-                        d.push_str(continuation.trim_start());
-                    }
-                }
-                None => {}
-            }
-            continue;
-        }
-        let Some((pid, severity, rest)) = log_line_split(line) else {
-            continue;
-        };
-        match severity {
-            "LOG" => {
-                if let Some((sql, duration_ms)) = log_message_statement(rest) {
-                    if let Some(previous) = pending.remove(&pid) {
-                        flush(previous, &mut out, &mut parameter_details_dropped);
-                    }
-                    pending.insert(
-                        pid,
-                        Pending {
-                            sql: sql.into(),
-                            duration_ms,
-                            detail: None,
-                            session: pid,
-                        },
-                    );
-                    last_message = Some(LastMessage::Statement(pid));
-                } else {
-                    // Any other LOG message for this backend ends the statement.
-                    if let Some(previous) = pending.remove(&pid) {
-                        flush(previous, &mut out, &mut parameter_details_dropped);
-                    }
-                    last_message = None;
-                }
-            }
-            "DETAIL" => {
-                if rest.trim_start().starts_with("Parameters: ")
-                    && let Some(p) = pending.get_mut(&pid)
-                {
-                    p.detail = Some(rest.trim_start().to_owned());
-                    last_message = Some(LastMessage::Detail(pid));
-                }
-            }
-            _ => {
-                if let Some(previous) = pending.remove(&pid) {
-                    flush(previous, &mut out, &mut parameter_details_dropped);
-                }
-                last_message = None;
-            }
-        }
+        log.line_add(line);
     }
-    // Flush remaining in stable order for deterministic output.
-    let mut rest: Vec<(u64, Pending)> = pending.into_iter().collect();
-    rest.sort_by_key(|(pid, _)| *pid);
-    for (_, p) in rest {
-        flush(p, &mut out, &mut parameter_details_dropped);
-    }
-    TraceRead {
-        statements: out,
-        parameter_details_dropped,
-    }
+    log.finish()
 }
 
 const SEVERITIES: &[(&str, &str)] = &[
@@ -567,6 +636,101 @@ mod tests {
         let params = detail_parameters("Failed row contains (1, x).", &mut dropped);
         assert!(params.is_empty());
         assert_eq!(dropped, 1);
+    }
+
+    fn texts(values: &[Option<&str>]) -> Vec<Option<EcoString>> {
+        values
+            .iter()
+            .map(|value| value.map(EcoString::from))
+            .collect()
+    }
+
+    #[test]
+    fn test_parameter_list_fills_slots_by_index() {
+        assert_eq!(
+            parameter_list_parse("$2 = '7', $1 = '1.5'"),
+            Some(texts(&[Some("1.5"), Some("7")]))
+        );
+        // A gap in the indexes stays NULL.
+        assert_eq!(
+            parameter_list_parse("$1 = '42', $3 = NULL"),
+            Some(texts(&[Some("42"), None, None]))
+        );
+        assert_eq!(
+            parameter_list_parse("$1 = 'é''s', $2 = 'a $3 = b'"),
+            Some(texts(&[Some("é's"), Some("a $3 = b")]))
+        );
+        assert_eq!(parameter_list_parse(""), Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_parameter_list_skips_what_is_not_a_parameter() {
+        // No digits after the `$`, no ` = ` after the index, an index too
+        // large to parse: each is passed over.
+        assert_eq!(
+            parameter_list_parse("$x = 'a', $1 = 'b'"),
+            Some(texts(&[Some("b")]))
+        );
+        assert_eq!(parameter_list_parse("$1"), Some(Vec::new()));
+        assert_eq!(
+            parameter_list_parse("$99999999999999999999999 = 'x'"),
+            Some(Vec::new())
+        );
+        // A value that is neither NULL nor quoted leaves its slot NULL.
+        assert_eq!(
+            parameter_list_parse("$1 = bare, $2 = 'q'"),
+            Some(texts(&[None, Some("q")]))
+        );
+    }
+
+    #[test]
+    fn test_parameter_list_rejects_index_zero_and_open_quote() {
+        assert_eq!(parameter_list_parse("$0 = 'a'"), None);
+        assert_eq!(parameter_list_parse("$1 = 'open"), None);
+    }
+
+    #[test]
+    fn test_stderr_log_detail_continuation_joins_the_parameters() {
+        let log = "\
+2026-08-28 10:00:00.000 PDT [1] LOG:  execute s: SELECT * FROM t WHERE a = $1 AND b = $2
+2026-08-28 10:00:00.001 PDT [1] DETAIL:  Parameters: $1 = 'a',
+\t$2 = 'b'
+";
+        let statements = stderr_log_read(log).statements;
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].parameters, texts(&[Some("a"), Some("b")]));
+    }
+
+    #[test]
+    fn test_stderr_log_other_message_ends_the_statement() {
+        let log = "\
+2026-08-28 10:00:00.000 PDT [1] LOG:  statement: SELECT 1
+2026-08-28 10:00:00.001 PDT [1] ERROR:  boom
+\tnot part of the statement
+2026-08-28 10:00:00.002 PDT [1] DETAIL:  Parameters: $1 = 'z'
+2026-08-28 10:00:00.003 PDT [2] LOG:  statement: SELECT 2
+2026-08-28 10:00:00.004 PDT [2] LOG:  checkpoint starting
+\tnot part of the statement either
+";
+        let read = stderr_log_read(log);
+        let sql: Vec<&str> = read.statements.iter().map(|s| s.sql.as_str()).collect();
+        assert_eq!(sql, ["SELECT 1", "SELECT 2"]);
+        assert!(read.statements.iter().all(|s| s.parameters.is_empty()));
+        assert_eq!(read.parameter_details_dropped, 0);
+    }
+
+    #[test]
+    fn test_stderr_log_open_statements_flush_in_pid_order() {
+        let log = "\
+2026-08-28 10:00:00.000 PDT [9] LOG:  statement: SELECT 9
+2026-08-28 10:00:00.001 PDT [3] LOG:  duration: 2.000 ms  statement: SELECT 3
+2026-08-28 10:00:00.002 PDT [3] DETAIL:  Parameters: $1 = 'open
+";
+        let read = stderr_log_read(log);
+        let sessions: Vec<u64> = read.statements.iter().map(|s| s.session).collect();
+        assert_eq!(sessions, [3, 9]);
+        assert_eq!(read.statements[0].total_time_ms, Some(2.0));
+        assert_eq!(read.parameter_details_dropped, 1);
     }
 
     #[test]

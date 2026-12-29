@@ -26,7 +26,7 @@ use crate::classify::{
 };
 use crate::hitrate::ReplayConfig;
 use crate::input::{TraceFormat, TraceStatement, statements_read};
-use crate::report::{CheckReport, HitrateReport};
+use crate::report::{AssumptionInputs, CheckReport, HitrateReport};
 use crate::volatility::builtin_functions_load;
 
 /// A parsed and classified trace: every occurrence carries a shared verdict
@@ -142,9 +142,11 @@ pub fn hitrate_run(analysis: &Analysis, config: ReplayConfig) -> anyhow::Result<
     Ok(report::hitrate_report_build(
         stats,
         config,
-        &analysis.catalog.stats,
-        analysis.inferred_parameters,
-        analysis.format,
-        analysis.parameter_details_dropped,
+        &AssumptionInputs {
+            synth: &analysis.catalog.stats,
+            inferred_parameters: analysis.inferred_parameters,
+            format: analysis.format,
+            parameter_details_dropped: analysis.parameter_details_dropped,
+        },
     ))
 }

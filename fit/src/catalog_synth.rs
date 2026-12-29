@@ -43,6 +43,9 @@ pub struct SynthCatalog {
 
 type TableKey = (EcoString, EcoString);
 
+/// A column reference as `(qualifier, column)`.
+type ColumnName<'t> = (Option<&'t EcoString>, &'t EcoString);
+
 #[derive(Clone, Copy, PartialEq)]
 enum TypeEvidence {
     Integer,
@@ -54,11 +57,120 @@ enum TypeEvidence {
     Conflicted,
 }
 
+impl TypeEvidence {
+    /// What a literal compared with a column says about the column's type.
+    fn of_literal(literal: &LiteralValue) -> Option<Self> {
+        match literal {
+            LiteralValue::Integer(_) => Some(Self::Integer),
+            LiteralValue::Numeric(_) | LiteralValue::Float(_) => Some(Self::Float),
+            LiteralValue::String(_)
+            | LiteralValue::StringWithCast(..)
+            | LiteralValue::Boolean(_) => Some(Self::Text),
+            _ => None,
+        }
+    }
+
+    /// The evidence two observations of one column add up to.
+    fn merge(self, observed: Self) -> Self {
+        match (self, observed) {
+            (Self::Integer, Self::Integer) => Self::Integer,
+            (Self::Integer, Self::Float)
+            | (Self::Float, Self::Integer)
+            | (Self::Float, Self::Float) => Self::Float,
+            (Self::Text, Self::Text) => Self::Text,
+            _ => Self::Conflicted,
+        }
+    }
+}
+
 #[derive(Default)]
 struct TableFacts {
     columns: Vec<EcoString>,
     seen: HashSet<EcoString>,
     evidence: HashMap<EcoString, TypeEvidence>,
+}
+
+impl TableFacts {
+    /// `id` when the corpus references it, else the first referenced
+    /// column, else an assumed `id`.
+    fn primary_key_pick(&self) -> EcoString {
+        if self.seen.contains("id") {
+            return "id".into();
+        }
+        self.columns.first().cloned().unwrap_or_else(|| "id".into())
+    }
+
+    /// The column's type from its literal evidence, counting inferred and
+    /// conflicted columns. Without evidence a primary key is `int4` and any
+    /// other column text.
+    fn column_type_infer(
+        &self,
+        name: &EcoString,
+        is_primary_key: bool,
+        stats: &mut SynthesisStats,
+    ) -> (Type, &'static str) {
+        match self.evidence.get(name) {
+            Some(TypeEvidence::Integer) => {
+                stats.inferred_columns += 1;
+                (Type::INT8, "int8")
+            }
+            Some(TypeEvidence::Float) => {
+                stats.inferred_columns += 1;
+                (Type::FLOAT8, "float8")
+            }
+            Some(TypeEvidence::Text) => (Type::TEXT, "text"),
+            Some(TypeEvidence::Conflicted) => {
+                stats.conflicted_columns += 1;
+                (Type::TEXT, "text")
+            }
+            None if is_primary_key => (Type::INT4, "int4"),
+            None => (Type::TEXT, "text"),
+        }
+    }
+
+    /// The table's metadata; `index` is its position in first-seen order.
+    fn table_build(
+        &self,
+        index: usize,
+        key: &TableKey,
+        stats: &mut SynthesisStats,
+    ) -> TableMetadata {
+        let primary_key = self.primary_key_pick();
+        let mut column_names = self.columns.clone();
+        if !self.seen.contains(&primary_key) {
+            column_names.insert(0, primary_key.clone());
+        }
+
+        let columns = ColumnStore::new(column_names.iter().enumerate().map(|(i, name)| {
+            let is_primary_key = *name == primary_key;
+            let (data_type, type_name) = self.column_type_infer(name, is_primary_key, stats);
+            ColumnMetadata {
+                name: name.clone(),
+                position: ColumnPosition::from_index(i).unwrap_or(ColumnPosition::FIRST),
+                type_oid: TypeOid::from_type(&data_type),
+                data_type,
+                type_name: type_name.into(),
+                cache_type_name: type_name.into(),
+                type_modifier: TypeModifier::NONE,
+                is_primary_key,
+                collation: ColumnCollation::LINGUISTIC,
+            }
+        }));
+
+        TableMetadata {
+            replica_identity_full: false,
+            row_security: false,
+            partitions: Vec::new(),
+            ancestors: Vec::new(),
+            write_aliases: Vec::new(),
+            relation_oid: Oid::from_raw(100_000 + u32::try_from(index).unwrap_or(0)),
+            name: key.1.clone(),
+            schema: key.0.clone(),
+            primary_key_columns: vec![primary_key],
+            columns,
+            indexes: Vec::new(),
+        }
+    }
 }
 
 struct ScopeEntry {
@@ -159,22 +271,12 @@ impl Synthesizer {
         }
     }
 
-    fn evidence_note(
-        &mut self,
-        table: Option<&EcoString>,
-        column: &EcoString,
-        literal: &LiteralValue,
-        scopes: &[Scope],
-    ) {
-        let observed = match literal {
-            LiteralValue::Integer(_) => Some(TypeEvidence::Integer),
-            LiteralValue::Numeric(_) | LiteralValue::Float(_) => Some(TypeEvidence::Float),
-            LiteralValue::String(_)
-            | LiteralValue::StringWithCast(..)
-            | LiteralValue::Boolean(_) => Some(TypeEvidence::Text),
-            _ => None,
+    /// Record what a literal compared with a column says about its type.
+    fn evidence_note(&mut self, column: ColumnName<'_>, literal: &LiteralValue, scopes: &[Scope]) {
+        let (table, name) = column;
+        let Some(observed) = TypeEvidence::of_literal(literal) else {
+            return;
         };
-        let Some(observed) = observed else { return };
         let Some(key) = self.column_key_resolve(table, scopes) else {
             return;
         };
@@ -183,17 +285,8 @@ impl Synthesizer {
         };
         facts
             .evidence
-            .entry(column.clone())
-            .and_modify(|existing| {
-                *existing = match (*existing, observed) {
-                    (TypeEvidence::Integer, TypeEvidence::Integer) => TypeEvidence::Integer,
-                    (TypeEvidence::Integer, TypeEvidence::Float)
-                    | (TypeEvidence::Float, TypeEvidence::Integer)
-                    | (TypeEvidence::Float, TypeEvidence::Float) => TypeEvidence::Float,
-                    (TypeEvidence::Text, TypeEvidence::Text) => TypeEvidence::Text,
-                    _ => TypeEvidence::Conflicted,
-                };
-            })
+            .entry(name.clone())
+            .and_modify(|existing| *existing = existing.merge(observed))
             .or_insert(observed);
     }
 
@@ -210,66 +303,7 @@ impl Synthesizer {
             let Some(facts) = self.tables.get(key) else {
                 continue;
             };
-            let primary_key: EcoString = if facts.seen.contains("id") {
-                "id".into()
-            } else if let Some(first) = facts.columns.first() {
-                first.clone()
-            } else {
-                "id".into()
-            };
-            let mut column_names = facts.columns.clone();
-            if !facts.seen.contains(&primary_key) {
-                column_names.insert(0, primary_key.clone());
-            }
-
-            let columns = ColumnStore::new(column_names.iter().enumerate().map(|(i, name)| {
-                let is_primary_key = *name == primary_key;
-                let (data_type, type_name) = match facts.evidence.get(name) {
-                    Some(TypeEvidence::Integer) => {
-                        stats.inferred_columns += 1;
-                        (Type::INT8, "int8")
-                    }
-                    Some(TypeEvidence::Float) => {
-                        stats.inferred_columns += 1;
-                        (Type::FLOAT8, "float8")
-                    }
-                    Some(TypeEvidence::Text) => (Type::TEXT, "text"),
-                    Some(TypeEvidence::Conflicted) => {
-                        stats.conflicted_columns += 1;
-                        (Type::TEXT, "text")
-                    }
-                    None if is_primary_key => (Type::INT4, "int4"),
-                    None => (Type::TEXT, "text"),
-                };
-                ColumnMetadata {
-                    name: name.clone(),
-                    position: ColumnPosition::from_index(i).unwrap_or(ColumnPosition::FIRST),
-                    type_oid: TypeOid::from_type(&data_type),
-                    data_type,
-                    type_name: type_name.into(),
-                    cache_type_name: type_name.into(),
-                    type_modifier: TypeModifier::NONE,
-                    is_primary_key,
-                    collation: ColumnCollation::LINGUISTIC,
-                }
-            }));
-
-            tables.insert_overwrite(
-                TableMetadata {
-                    replica_identity_full: false,
-                    row_security: false,
-                    partitions: Vec::new(),
-                    ancestors: Vec::new(),
-                    write_aliases: Vec::new(),
-                    relation_oid: Oid::from_raw(100_000 + u32::try_from(index).unwrap_or(0)),
-                    name: key.1.clone(),
-                    schema: key.0.clone(),
-                    primary_key_columns: vec![primary_key],
-                    columns,
-                    indexes: Vec::new(),
-                }
-                .into(),
-            );
+            tables.insert_overwrite(facts.table_build(index, key, &mut stats).into());
         }
 
         SynthCatalog { tables, stats }
