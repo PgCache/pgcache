@@ -29,7 +29,7 @@ use crate::cache::{CacheError, CacheResult, MapIntoReport, ReportExt};
 use crate::catalog::{FunctionCall, FunctionCatalog, FunctionRow, PathFunctions, is_sql_form};
 use crate::oid::{FunctionOid, Oid};
 use crate::query::Fingerprint;
-use crate::query::ast::rope::{Body, NodeKind, QueryTree};
+use crate::query::ast::rope::{Body, Node, NodeKind, QueryTree};
 use crate::query::keying_settings::KeyingSettings;
 use crate::query::resolve::{ResolvedQuery, TableSlot};
 use crate::query::transform::{InlinedCall, query_tree_term_fragments_replace};
@@ -159,42 +159,69 @@ async fn functions_resolve(
 ) -> CacheResult<Vec<FunctionOid>> {
     let catalog = core.function_catalog.load_full();
     let mut oids = inlined_calls_resolve(&catalog, inlined, search_path)?;
-    for node in tree.nodes() {
-        let NodeKind::Function {
-            schema,
-            name,
-            arg_count,
-            ..
-        } = &node.kind
-        else {
-            continue;
-        };
-        if schema.is_none() && is_sql_form(name) {
-            continue;
-        }
-        let call = FunctionCall {
-            schema: schema.as_deref(),
-            name,
-            arg_count: *arg_count,
-        };
+    for call in tree.nodes().filter_map(function_call_of) {
         let candidates: Vec<&FunctionRow> = catalog.on_path(call, search_path).collect();
         if candidates.is_empty() {
             return Err(function_refusal(CacheError::FunctionUnknown {
-                function: name.clone(),
-                arg_count: *arg_count,
+                function: EcoString::from(call.name),
+                arg_count: call.arg_count,
             }));
         }
-        for row in candidates {
-            if !row.oid.is_builtin() && !function_on_cache(core, row).await? {
-                return Err(function_refusal(CacheError::FunctionNotOnCache {
-                    function: row.identity.clone(),
-                }));
-            }
-            oids.push(row.oid);
-        }
+        candidates_admit(core, &candidates, &mut oids).await?;
     }
+    path_volatility_check(tree, &catalog, search_path)?;
+    oids.sort_unstable();
+    oids.dedup();
+    Ok(oids)
+}
+
+/// The call a function node spells, unless it is one of the parser's own
+/// forms, which have no catalog row.
+fn function_call_of(node: &Node) -> Option<FunctionCall<'_>> {
+    let NodeKind::Function {
+        schema,
+        name,
+        arg_count,
+        ..
+    } = &node.kind
+    else {
+        return None;
+    };
+    if schema.is_none() && is_sql_form(name) {
+        return None;
+    }
+    Some(FunctionCall {
+        schema: schema.as_deref(),
+        name,
+        arg_count: *arg_count,
+    })
+}
+
+/// Record each candidate's oid, refusing one the cache database cannot run.
+async fn candidates_admit(
+    core: &mut WriterCore,
+    candidates: &[&FunctionRow],
+    oids: &mut Vec<FunctionOid>,
+) -> CacheResult<()> {
+    for row in candidates {
+        if !row.oid.is_builtin() && !function_on_cache(core, row).await? {
+            return Err(function_refusal(CacheError::FunctionNotOnCache {
+                function: row.identity.clone(),
+            }));
+        }
+        oids.push(row.oid);
+    }
+    Ok(())
+}
+
+/// The volatility rule over the functions `search_path` resolves.
+fn path_volatility_check(
+    tree: &QueryTree,
+    catalog: &FunctionCatalog,
+    search_path: &[&str],
+) -> CacheResult<()> {
     let on_path = PathFunctions {
-        catalog: &catalog,
+        catalog,
         search_path,
     };
     CacheableQuery::cacheable(tree, &on_path).map_err(|e| {
@@ -208,9 +235,7 @@ async fn functions_resolve(
             })
         }
     })?;
-    oids.sort_unstable();
-    oids.dedup();
-    Ok(oids)
+    Ok(())
 }
 
 /// The oid of each inlined call, each still naming on `search_path` the
@@ -589,10 +614,13 @@ impl WriterRegistration {
         let uq_start = Instant::now();
         let relation_oids = self.update_queries_register(
             core,
-            fingerprint,
-            &bound,
-            decorrelated.as_ref(),
-            max_limit.is_some(),
+            AdmissionQuery {
+                bound: &bound,
+                decorrelated: decorrelated.as_ref(),
+                fingerprint,
+                has_limit: max_limit.is_some(),
+                join_region: bound.predicates().join_region(),
+            },
         )?;
         crate::metrics::handles()
             .reg
@@ -623,19 +651,12 @@ impl WriterRegistration {
     fn update_queries_register(
         &self,
         core: &mut WriterCore,
-        fingerprint: Fingerprint,
-        bound: &Arc<ResolvedQuery>,
-        decorrelated: Option<&Arc<ResolvedQuery>>,
-        has_limit: bool,
+        query: AdmissionQuery<'_>,
     ) -> CacheResult<Vec<Oid>> {
+        let fingerprint = query.fingerprint;
+        let has_limit = query.has_limit;
         let analysis = query_admission_analyze(
-            AdmissionQuery {
-                bound,
-                decorrelated,
-                fingerprint,
-                has_limit,
-                join_region: bound.predicates().join_region(),
-            },
+            query,
             &self.aggregate_functions,
             &core.cache.tables,
             AdmissionDepth::Full,

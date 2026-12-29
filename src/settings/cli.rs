@@ -279,18 +279,50 @@ enum DynamicField {
     LogLevel,
 }
 
+/// A flag that sets one field of [`CliArgs`] itself: a value, or a switch.
+#[derive(Clone, Copy)]
+enum CliField {
+    CdcPublicationName,
+    CdcSlotName,
+    ListenSocket,
+    NumWorkers,
+    PopulationWorkersMin,
+    PopulationWorkersMax,
+    RolePollInterval,
+    PortalSnapshotMaxRows,
+    TlsCert,
+    TlsKey,
+    MetricsSocket,
+    PinnedQueries,
+    PinnedTables,
+    TelemetryOff,
+    Check,
+    Cleanup,
+    Purge,
+    Healthcheck,
+    OriginLocale,
+}
+
 /// A flag handled by a grouped setter rather than its own match arm. Resolved
 /// from the flag name before the value is read, so no borrow of the parser
 /// outlives the lookup.
 enum FlagRoute {
     Pg(PgTarget, PgField),
     Dynamic(DynamicField),
+    Cli(CliField),
 }
 
 fn flag_route(name: &str) -> Option<FlagRoute> {
     if let Some((target, field)) = pg_flag(name) {
         return Some(FlagRoute::Pg(target, field));
     }
+    if let Some(field) = dynamic_flag(name) {
+        return Some(FlagRoute::Dynamic(field));
+    }
+    cli_flag(name).map(FlagRoute::Cli)
+}
+
+fn dynamic_flag(name: &str) -> Option<DynamicField> {
     let field = match name {
         "cache_size" => DynamicField::CacheSize,
         "cache_policy" => DynamicField::CachePolicy,
@@ -305,7 +337,33 @@ fn flag_route(name: &str) -> Option<FlagRoute> {
         "log_level" => DynamicField::LogLevel,
         _ => return None,
     };
-    Some(FlagRoute::Dynamic(field))
+    Some(field)
+}
+
+fn cli_flag(name: &str) -> Option<CliField> {
+    let field = match name {
+        "cdc_publication_name" => CliField::CdcPublicationName,
+        "cdc_slot_name" => CliField::CdcSlotName,
+        "listen_socket" => CliField::ListenSocket,
+        "num_workers" => CliField::NumWorkers,
+        "population_workers_min" => CliField::PopulationWorkersMin,
+        "population_workers_max" => CliField::PopulationWorkersMax,
+        "role_poll_interval" => CliField::RolePollInterval,
+        "portal_snapshot_max_rows" => CliField::PortalSnapshotMaxRows,
+        "tls_cert" => CliField::TlsCert,
+        "tls_key" => CliField::TlsKey,
+        "metrics_socket" => CliField::MetricsSocket,
+        "pinned_queries" => CliField::PinnedQueries,
+        "pinned_tables" => CliField::PinnedTables,
+        "telemetry_off" => CliField::TelemetryOff,
+        "check" => CliField::Check,
+        "cleanup" => CliField::Cleanup,
+        "purge" => CliField::Purge,
+        "healthcheck" => CliField::Healthcheck,
+        "origin_locale" => CliField::OriginLocale,
+        _ => return None,
+    };
+    Some(field)
 }
 
 /// Flag names for the required fields of a connection built from CLI args
@@ -416,6 +474,46 @@ impl CliArgs {
             PgTarget::Cache => &mut self.cache,
         }
     }
+
+    /// Set what a routed flag names, reading its value when it takes one.
+    fn flag_set(&mut self, route: FlagRoute, parser: &mut lexopt::Parser) -> ConfigResult<()> {
+        match route {
+            FlagRoute::Pg(target, field) => self.pg_mut(target).flag_set(field, parser),
+            FlagRoute::Dynamic(field) => self.dynamic.flag_set(field, parser),
+            FlagRoute::Cli(field) => self.field_set(field, parser),
+        }
+    }
+
+    fn field_set(&mut self, field: CliField, parser: &mut lexopt::Parser) -> ConfigResult<()> {
+        match field {
+            CliField::CdcPublicationName => self.cdc_publication_name = Some(arg_string(parser)?),
+            CliField::CdcSlotName => self.cdc_slot_name = Some(arg_string(parser)?),
+            CliField::ListenSocket => self.listen_socket = Some(arg_parse(parser)?),
+            CliField::NumWorkers => self.num_workers = Some(arg_parse(parser)?),
+            CliField::PopulationWorkersMin => {
+                self.population_workers_min = Some(arg_parse(parser)?);
+            }
+            CliField::PopulationWorkersMax => {
+                self.population_workers_max = Some(arg_parse(parser)?);
+            }
+            CliField::RolePollInterval => self.role_poll_interval = Some(arg_parse(parser)?),
+            CliField::PortalSnapshotMaxRows => {
+                self.portal_snapshot_max_rows = Some(arg_parse(parser)?);
+            }
+            CliField::TlsCert => self.tls_cert = Some(PathBuf::from(arg_string(parser)?)),
+            CliField::TlsKey => self.tls_key = Some(PathBuf::from(arg_string(parser)?)),
+            CliField::MetricsSocket => self.metrics_socket = Some(arg_parse(parser)?),
+            CliField::PinnedQueries => self.pinned_queries = Some(arg_string(parser)?),
+            CliField::PinnedTables => self.pinned_tables = Some(arg_string(parser)?),
+            CliField::TelemetryOff => self.telemetry_off = true,
+            CliField::Check => self.check = true,
+            CliField::Cleanup => self.cleanup = true,
+            CliField::Purge => self.purge = true,
+            CliField::Healthcheck => self.healthcheck = true,
+            CliField::OriginLocale => self.origin_locale = true,
+        }
+        Ok(())
+    }
 }
 
 /// Where the config file stands once the flags are read.
@@ -457,51 +555,15 @@ fn cli_args_parse() -> ConfigResult<(CliArgs, ConfigFile)> {
             Long(name) => flag_route(name),
             Short(_) | Value(_) => None,
         };
-        match routed {
-            Some(FlagRoute::Pg(target, field)) => {
-                args.pg_mut(target).flag_set(field, &mut parser)?;
-                continue;
-            }
-            Some(FlagRoute::Dynamic(field)) => {
-                args.dynamic.flag_set(field, &mut parser)?;
-                continue;
-            }
-            None => {}
+        if let Some(route) = routed {
+            args.flag_set(route, &mut parser)?;
+            continue;
         }
         match arg {
             Short('c') | Long("config") => {
                 config_path = Some(PathBuf::from(arg_string(&mut parser)?));
             }
             Long("config_create") => config_create = true,
-            Long("cdc_publication_name") => {
-                args.cdc_publication_name = Some(arg_string(&mut parser)?)
-            }
-            Long("cdc_slot_name") => args.cdc_slot_name = Some(arg_string(&mut parser)?),
-            Long("listen_socket") => args.listen_socket = Some(arg_parse(&mut parser)?),
-            Long("num_workers") => args.num_workers = Some(arg_parse(&mut parser)?),
-            Long("population_workers_min") => {
-                args.population_workers_min = Some(arg_parse(&mut parser)?);
-            }
-            Long("population_workers_max") => {
-                args.population_workers_max = Some(arg_parse(&mut parser)?);
-            }
-            Long("role_poll_interval") => {
-                args.role_poll_interval = Some(arg_parse(&mut parser)?);
-            }
-            Long("portal_snapshot_max_rows") => {
-                args.portal_snapshot_max_rows = Some(arg_parse(&mut parser)?);
-            }
-            Long("tls_cert") => args.tls_cert = Some(PathBuf::from(arg_string(&mut parser)?)),
-            Long("tls_key") => args.tls_key = Some(PathBuf::from(arg_string(&mut parser)?)),
-            Long("metrics_socket") => args.metrics_socket = Some(arg_parse(&mut parser)?),
-            Long("pinned_queries") => args.pinned_queries = Some(arg_string(&mut parser)?),
-            Long("pinned_tables") => args.pinned_tables = Some(arg_string(&mut parser)?),
-            Long("telemetry_off") => args.telemetry_off = true,
-            Long("check") => args.check = true,
-            Long("cleanup") => args.cleanup = true,
-            Long("purge") => args.purge = true,
-            Long("healthcheck") => args.healthcheck = true,
-            Long("origin_locale") => args.origin_locale = true,
             Long("help") => {
                 Settings::print_usage_and_exit(parser.bin_name().unwrap_or_default());
             }
@@ -1039,7 +1101,7 @@ mod tests {
     fn pg_route(name: &str) -> Option<(PgTarget, PgField)> {
         match flag_route(name)? {
             FlagRoute::Pg(target, field) => Some((target, field)),
-            FlagRoute::Dynamic(_) => None,
+            FlagRoute::Dynamic(_) | FlagRoute::Cli(_) => None,
         }
     }
 
@@ -1071,10 +1133,25 @@ mod tests {
         ));
     }
 
+    /// A flag whose name starts like a connection flag's still reaches its
+    /// own field.
+    #[test]
+    fn test_flag_route_own_field_flags() {
+        assert!(matches!(
+            flag_route("num_workers"),
+            Some(FlagRoute::Cli(CliField::NumWorkers))
+        ));
+        assert!(matches!(
+            flag_route("origin_locale"),
+            Some(FlagRoute::Cli(CliField::OriginLocale))
+        ));
+    }
+
     #[test]
     fn test_flag_route_unknown_flags() {
         assert!(flag_route("origin_hostname").is_none());
-        assert!(flag_route("num_workers").is_none());
+        assert!(flag_route("config").is_none());
+        assert!(flag_route("help").is_none());
         assert!(flag_route("bogus").is_none());
     }
 }

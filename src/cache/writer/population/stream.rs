@@ -166,14 +166,6 @@ enum ReadCap {
 }
 
 impl ReadCap {
-    fn of(branch: Select<'_>, limit: Option<u64>) -> Self {
-        match limit {
-            None => Self::None,
-            Some(rows) if branch_single_table(branch) => Self::Rows(rows),
-            Some(_) => Self::Folded,
-        }
-    }
-
     /// Whether a read that returned `rows` rows lost none to the cap.
     fn cut_nothing(self, rows: u64) -> bool {
         match self {
@@ -202,14 +194,19 @@ fn population_reads(
         // A LIMIT bounds the result's rows, never a subquery's.
         let limit = max_limit.filter(|_| root.is_some_and(|root| root.id() == branch.id()));
         let padding = padding_scope_build(population, branch)?;
+        let read = BranchRead {
+            population,
+            branch,
+            limit,
+        };
         for table_node in branch.direct_tables() {
             let dropped = padding.dropped_for(population, table_node);
-            let select = population_select_build(population, table_node, branch, limit, dropped);
+            let select = read.select_build(table_node, dropped);
             if issued.insert((table_relation_oid(population, table_node), select.clone())) {
                 reads.push(PopulationRead {
                     table_node,
                     select,
-                    cap: ReadCap::of(branch, limit),
+                    cap: read.cap(),
                 });
             }
         }
@@ -348,54 +345,72 @@ async fn staging_table_create(
         .map_into_report::<CacheError>()
 }
 
-/// The origin SELECT for one table of a branch: the branch's FROM and WHERE
-/// with the table's columns as the select list, less the conjuncts at
-/// `dropped`. DISTINCT folds join fan-out; GROUP BY and HAVING are dropped
-/// because the cache holds raw rows and aggregates at retrieval.
-///
-/// `limit` is the root's cap, which a plain projection with an ORDER BY it
-/// can render has (`population_max_limit`): the read is sorted as the query
-/// is, so it loads the rows of the query's top N. One table needs no
-/// DISTINCT. A join's table is projected from the join's top N rows inside a
-/// subquery, since the sort may name another table's column, and DISTINCT
-/// folds the fan-out outside it (PGC-570).
-fn population_select_build(
-    population: &ResolvedQuery,
-    table_node: Table<'_>,
-    branch: Select<'_>,
+/// One branch of the population and the root's cap, when the branch is the
+/// root: what every read of the branch's tables shares.
+#[derive(Clone, Copy)]
+struct BranchRead<'a> {
+    population: &'a ResolvedQuery,
+    branch: Select<'a>,
     limit: Option<u64>,
-    dropped: &[NodeId],
-) -> String {
-    let single_table = branch_single_table(branch);
-    let window = limit.and_then(|limit| {
-        let order_by = population_order_by(population, branch);
-        debug_assert!(order_by.is_some(), "a capped population renders its sort");
-        Some((order_by?, limit))
-    });
-    let mut buf = String::with_capacity(1024);
-    let mut cx = population.deparse_context_dropping(dropped);
-    let capped_join = window.is_some() && !single_table;
-    buf.push_str(match (window.is_some(), capped_join) {
-        (true, true) => "SELECT DISTINCT * FROM (SELECT",
-        (true, false) => "SELECT",
-        (false, _) => "SELECT DISTINCT",
-    });
-    population.source_columns_into(table_node.id(), &mut buf);
-    from_deparse_with(branch.from(), &mut cx, &mut buf);
-    where_clause_deparse_with(
-        branch.where_clause(),
-        FilterClause::Where,
-        &mut cx,
-        &mut buf,
-    );
-    if let Some((order_by, limit)) = window {
-        buf.push_str(&order_by);
-        write!(buf, " LIMIT {limit}").ok();
+}
+
+impl BranchRead<'_> {
+    fn cap(self) -> ReadCap {
+        match self.limit {
+            None => ReadCap::None,
+            Some(rows) if branch_single_table(self.branch) => ReadCap::Rows(rows),
+            Some(_) => ReadCap::Folded,
+        }
     }
-    if capped_join {
-        buf.push_str(") top");
+
+    /// The origin SELECT for one table of the branch: the branch's FROM and
+    /// WHERE with the table's columns as the select list, less the conjuncts
+    /// at `dropped`. DISTINCT folds join fan-out; GROUP BY and HAVING are
+    /// dropped because the cache holds raw rows and aggregates at retrieval.
+    ///
+    /// `limit` is the root's cap, which a plain projection with an ORDER BY
+    /// it can render has (`population_max_limit`): the read is sorted as the
+    /// query is, so it loads the rows of the query's top N. One table needs
+    /// no DISTINCT. A join's table is projected from the join's top N rows
+    /// inside a subquery, since the sort may name another table's column, and
+    /// DISTINCT folds the fan-out outside it (PGC-570).
+    fn select_build(self, table_node: Table<'_>, dropped: &[NodeId]) -> String {
+        let Self {
+            population,
+            branch,
+            limit,
+        } = self;
+        let single_table = branch_single_table(branch);
+        let window = limit.and_then(|limit| {
+            let order_by = population_order_by(population, branch);
+            debug_assert!(order_by.is_some(), "a capped population renders its sort");
+            Some((order_by?, limit))
+        });
+        let mut buf = String::with_capacity(1024);
+        let mut cx = population.deparse_context_dropping(dropped);
+        let capped_join = window.is_some() && !single_table;
+        buf.push_str(match (window.is_some(), capped_join) {
+            (true, true) => "SELECT DISTINCT * FROM (SELECT",
+            (true, false) => "SELECT",
+            (false, _) => "SELECT DISTINCT",
+        });
+        population.source_columns_into(table_node.id(), &mut buf);
+        from_deparse_with(branch.from(), &mut cx, &mut buf);
+        where_clause_deparse_with(
+            branch.where_clause(),
+            FilterClause::Where,
+            &mut cx,
+            &mut buf,
+        );
+        if let Some((order_by, limit)) = window {
+            buf.push_str(&order_by);
+            write!(buf, " LIMIT {limit}").ok();
+        }
+        if capped_join {
+            buf.push_str(") top");
+        }
+        buf
     }
-    buf
 }
 
 /// The query's ORDER BY over `select`'s FROM, empty when it has none; `None`

@@ -13,7 +13,7 @@
 //! as `BuildingDirty` and discarded).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ecow::EcoString;
 use tokio::runtime::Handle;
@@ -70,6 +70,14 @@ pub(super) struct MvBuildContext {
     pub mv_size_ratio: u64,
     /// ComputeAvoid row threshold from dynamic config at dispatch time.
     pub mv_compute_min_rows: u64,
+}
+
+impl MvBuildContext {
+    fn failed(&self) -> MvBuildOutcome {
+        MvBuildOutcome::Failed {
+            has_table: self.has_table,
+        }
+    }
 }
 
 /// Pool of cache-DB connections for build tasks, using the codebase's bounded
@@ -200,16 +208,12 @@ async fn mv_build_run(pool: &MvBuildPool, ctx: &MvBuildContext) -> MvBuildOutcom
                         ctx.fingerprint,
                         error_chain_format(e.current_context())
                     );
-                    return MvBuildOutcome::Failed {
-                        has_table: ctx.has_table,
-                    };
+                    return ctx.failed();
                 }
             },
             Err(e) => {
                 error!("mv build connect failed for {}: {e}", ctx.fingerprint);
-                return MvBuildOutcome::Failed {
-                    has_table: ctx.has_table,
-                };
+                return ctx.failed();
             }
         },
     };
@@ -224,56 +228,82 @@ async fn mv_build_run(pool: &MvBuildPool, ctx: &MvBuildContext) -> MvBuildOutcom
 /// The build itself: Measure gate (first build only), output-column describe,
 /// then the build batch. SQL only — no `MvState` transitions.
 async fn mv_build_execute(client: &Client, ctx: &MvBuildContext) -> MvBuildOutcome {
-    let fingerprint = ctx.fingerprint;
-
-    if !ctx.has_table {
-        match mv_gate_passes(client, ctx).await {
-            Ok(true) => {}
-            Ok(false) => {
-                trace!("mv build: size gate failed for {fingerprint}");
-                return MvBuildOutcome::Ineligible;
-            }
-            Err(e) => {
-                error!(
-                    "mv build failed for {fingerprint}: size gate: {}",
-                    error_chain_format(e.current_context()),
-                );
-                return MvBuildOutcome::Failed {
-                    has_table: ctx.has_table,
-                };
-            }
-        }
+    if let Some(stop) = mv_gate_stop(client, ctx).await {
+        return stop;
     }
-
-    // Captured once, reused on rebuild. Failure aborts the build so a
-    // Fresh MV always has names.
-    let names = match &ctx.output_columns {
-        Some(cols) => Arc::clone(cols),
-        None => match mv_output_columns(client, ctx).await {
-            Ok(n) if !n.is_empty() => n,
-            Ok(_) => {
-                error!("mv build failed for {fingerprint}: query describe returned no columns");
-                return MvBuildOutcome::Failed {
-                    has_table: ctx.has_table,
-                };
-            }
-            Err(e) => {
-                error!(
-                    "mv build failed for {fingerprint}: output-column describe: {}",
-                    error_chain_format(e.current_context()),
-                );
-                return MvBuildOutcome::Failed {
-                    has_table: ctx.has_table,
-                };
-            }
-        },
+    let Some(names) = mv_output_columns_resolve(client, ctx).await else {
+        return ctx.failed();
     };
 
     let start = Instant::now();
-    let mv_table = mv_table_name(fingerprint);
-    let batch = mv_build_batch(&mv_table, ctx, ctx.has_table, names.len());
+    if !mv_batch_run(client, ctx, names.len()).await {
+        return ctx.failed();
+    }
+    mv_build_record(ctx, start.elapsed());
 
-    if let Err(e) = client
+    MvBuildOutcome::Built {
+        output_columns: names,
+        was_first_build: !ctx.has_table,
+    }
+}
+
+/// The outcome that ends a first build at the size gate; `None` lets the
+/// build proceed (a rebuild never runs the gate).
+async fn mv_gate_stop(client: &Client, ctx: &MvBuildContext) -> Option<MvBuildOutcome> {
+    if ctx.has_table {
+        return None;
+    }
+    let fingerprint = ctx.fingerprint;
+    match mv_gate_passes(client, ctx).await {
+        Ok(true) => None,
+        Ok(false) => {
+            trace!("mv build: size gate failed for {fingerprint}");
+            Some(MvBuildOutcome::Ineligible)
+        }
+        Err(e) => {
+            error!(
+                "mv build failed for {fingerprint}: size gate: {}",
+                error_chain_format(e.current_context()),
+            );
+            Some(ctx.failed())
+        }
+    }
+}
+
+/// Output column names: captured once, reused on rebuild. `None` (logged)
+/// aborts the build so a Fresh MV always has names.
+async fn mv_output_columns_resolve(
+    client: &Client,
+    ctx: &MvBuildContext,
+) -> Option<Arc<[EcoString]>> {
+    if let Some(columns) = &ctx.output_columns {
+        return Some(Arc::clone(columns));
+    }
+    let fingerprint = ctx.fingerprint;
+    match mv_output_columns(client, ctx).await {
+        Ok(names) if !names.is_empty() => Some(names),
+        Ok(_) => {
+            error!("mv build failed for {fingerprint}: query describe returned no columns");
+            None
+        }
+        Err(e) => {
+            error!(
+                "mv build failed for {fingerprint}: output-column describe: {}",
+                error_chain_format(e.current_context()),
+            );
+            None
+        }
+    }
+}
+
+/// Run the build batch; `false` (logged) means it failed and its partial
+/// work was cleaned up.
+async fn mv_batch_run(client: &Client, ctx: &MvBuildContext, column_count: usize) -> bool {
+    let fingerprint = ctx.fingerprint;
+    let mv_table = mv_table_name(fingerprint);
+    let batch = mv_build_batch(&mv_table, ctx, ctx.has_table, column_count);
+
+    let Err(e) = client
         .batch_execute(&batch)
         .await
         .map_into_report::<CacheError>()
@@ -282,43 +312,35 @@ async fn mv_build_execute(client: &Client, ctx: &MvBuildContext) -> MvBuildOutco
         } else {
             "creating MV table on first build"
         })
-    {
-        error!(
-            "mv build failed for {fingerprint}: {}",
-            error_chain_format(e.current_context()),
-        );
-        let cleanup = if ctx.has_table {
-            "ROLLBACK; SET mem.query_generation = 0;".to_owned()
-        } else {
-            format!("SET mem.query_generation = 0; DROP TABLE IF EXISTS {mv_table};")
-        };
-        let _ = client.batch_execute(&cleanup).await;
-        return MvBuildOutcome::Failed {
-            has_table: ctx.has_table,
-        };
-    }
+    else {
+        return true;
+    };
 
-    let elapsed = start.elapsed();
-    let mv = &crate::metrics::handles().mv;
-    let build_handle = if ctx.has_table {
-        &mv.build_rebuild
+    error!(
+        "mv build failed for {fingerprint}: {}",
+        error_chain_format(e.current_context()),
+    );
+    let cleanup = if ctx.has_table {
+        "ROLLBACK; SET mem.query_generation = 0;".to_owned()
     } else {
-        &mv.build_first_pop
+        format!("SET mem.query_generation = 0; DROP TABLE IF EXISTS {mv_table};")
+    };
+    let _ = client.batch_execute(&cleanup).await;
+    false
+}
+
+fn mv_build_record(ctx: &MvBuildContext, elapsed: Duration) {
+    let mv = &crate::metrics::handles().mv;
+    let (build_handle, path) = if ctx.has_table {
+        (&mv.build_rebuild, "rebuild")
+    } else {
+        (&mv.build_first_pop, "first_pop")
     };
     build_handle.record(elapsed.as_secs_f64());
     trace!(
-        "mv build ({}): built for {fingerprint} in {elapsed:?}",
-        if ctx.has_table {
-            "rebuild"
-        } else {
-            "first_pop"
-        }
+        "mv build ({path}): built for {} in {elapsed:?}",
+        ctx.fingerprint
     );
-
-    MvBuildOutcome::Built {
-        output_columns: names,
-        was_first_build: !ctx.has_table,
-    }
 }
 
 /// PostgreSQL's output column names for the query, captured by describing
