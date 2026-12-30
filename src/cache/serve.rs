@@ -3,7 +3,6 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tokio_stream::StreamExt;
 use tokio_util::bytes::Bytes;
 use tokio_util::codec::FramedRead;
@@ -20,6 +19,7 @@ use super::{
 };
 use crate::cache::messages::DescribeReply;
 use crate::pg::cache_connection::{CacheConnection, NamedQuerySend, PrepareOutcome};
+use crate::pg::cache_stream::CacheStream;
 use crate::pg::protocol::backend::{PgBackendMessageCodec, TransactionStatus};
 use crate::pg::protocol::encode::{BIND_COMPLETE_MSG, PARSE_COMPLETE_MSG};
 use crate::timing::QueryTiming;
@@ -382,7 +382,7 @@ pub(super) async fn handle_cached_query(
 async fn response_relay(
     relay: &mut Relay,
     client: &mut ServeClient<'_>,
-    framed: &mut FramedRead<TcpStream, PgBackendMessageCodec>,
+    framed: &mut FramedRead<CacheStream, PgBackendMessageCodec>,
     timing: &mut QueryTiming,
 ) -> ControlFlow<ServeResult> {
     // PGC-278: bound the whole serve. The primary read arm (`framed.next()`) has

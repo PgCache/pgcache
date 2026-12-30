@@ -34,15 +34,17 @@ pub fn config_build(settings: &PgSettings) -> Config {
 pub async fn connect(settings: &PgSettings, context: &str) -> Result<Client, Error> {
     let config = config_build(settings);
     debug!(
-        "[{context}] connecting to postgres {}:{} db={} user={} ssl={:?}",
-        settings.host, settings.port, settings.database, settings.user, settings.ssl_mode
+        "[{context}] connecting to postgres {} db={} user={} ssl={:?}",
+        settings.endpoint(),
+        settings.database,
+        settings.user,
+        settings.ssl_mode
     );
     let result = config_connect(config, settings.ssl_mode, context).await;
     if let Err(ref e) = result {
         warn!(
-            "[{context}] connection failed to {}:{} db={} user={} ssl={:?}: {}",
-            settings.host,
-            settings.port,
+            "[{context}] connection failed to {} db={} user={} ssl={:?}: {}",
+            settings.endpoint(),
             settings.database,
             settings.user,
             settings.ssl_mode,

@@ -16,7 +16,7 @@ Conventions: files are `ADR-XXX-brief-title.md` with the next sequential number;
 - [ADR-006](ADR-006-search-path-support.md) — Per-connection `search_path` tracking for schema resolution *(acquisition superseded by ADR-056; keying stands)*
 - [ADR-008](ADR-008-origin-tls-support.md) — Origin TLS (rustls + SSLRequest negotiation)
 - [ADR-009](ADR-009-client-tls-support.md) — Client TLS (shared `ServerConnection` across threads)
-- [ADR-025](ADR-025-cache-connection-hot-path.md) — CacheConnection hot path: zero-copy frame forwarding, no `tokio_postgres`
+- [ADR-025](ADR-025-cache-connection-hot-path.md) — CacheConnection hot path: zero-copy frame forwarding, no `tokio_postgres` *(amended: Unix socket transport)*
 - [ADR-042](ADR-042-hot-path-allocation-elimination.md) — Hot-path allocation elimination across serve encoding + CDC apply *(extends ADR-025)*
 - [ADR-048](ADR-048-per-connection-read-after-write.md) — Per-connection read-after-write: forwarded-write log + post-commit LSN probe, forward-not-wait
 - [ADR-049](ADR-049-predicate-disjointness-update-delete.md) — Predicate-disjointness for UPDATE/DELETE read-after-write (one `ranges_disjoint` primitive across all write kinds) *(extends ADR-048)*

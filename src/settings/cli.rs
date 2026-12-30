@@ -1060,6 +1060,7 @@ impl Settings {
             [--replication_host HOST] [--replication_port PORT] [--replication_user USER] [--replication_database DB] \n \
             [--replication_password PASSWORD] [--replication_ssl_mode disable|require|verify-full] \n \
             --cache_host HOST --cache_port PORT --cache_user USER --cache_database DB \n \
+            (--cache_host may be the directory of the cache PostgreSQL's Unix socket, a path starting with /) \n \
             --cdc_publication_name NAME --cdc_slot_name SLOT_NAME \n \
             --listen_socket IP_AND_PORT \n \
             --num_workers NUMBER \n \

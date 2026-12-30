@@ -87,11 +87,10 @@ async fn connection_pool_create(
 
     for i in 0..initial {
         debug!(
-            "Creating connection {}/{} to cache db at {}:{}",
+            "Creating connection {}/{} to cache db at {}",
             i + 1,
             initial,
-            settings.cache.host,
-            settings.cache.port
+            settings.cache.endpoint()
         );
 
         let conn = CacheConnection::connect(&settings.cache)

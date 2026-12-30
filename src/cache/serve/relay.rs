@@ -5,7 +5,6 @@ use std::num::NonZeroU32;
 use std::time::Instant;
 
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use tokio_util::codec::FramedRead;
 use tracing::{debug, error, trace, warn};
@@ -24,6 +23,7 @@ use crate::cache::types::CacheStateView;
 use crate::cache::write_queue::WriteQueue;
 use crate::cache::{CacheError, CacheResult};
 use crate::pg::cache_connection::{CacheConnection, ParkedConnection, PrepareOutcome};
+use crate::pg::cache_stream::CacheStream;
 use crate::pg::protocol::PgMessage;
 use crate::pg::protocol::backend::{PgBackendMessageCodec, PgBackendMessageType, data_rows_prefix};
 use crate::pg::protocol::encode::{PORTAL_SUSPENDED_MSG, SERVE_ERROR_MSG};
@@ -471,7 +471,7 @@ impl Relay {
     /// it already received a complete response.
     pub(super) fn connection_return_or_discard(
         &mut self,
-        framed: FramedRead<TcpStream, PgBackendMessageCodec>,
+        framed: FramedRead<CacheStream, PgBackendMessageCodec>,
         parked: ParkedConnection,
     ) {
         let residual = framed.read_buffer().len();

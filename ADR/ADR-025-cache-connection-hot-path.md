@@ -41,4 +41,24 @@ Replace `tokio_postgres::Client` on the worker hot path with `CacheConnection` �
 - Under sustained errors, poisoning can drain the pool; recovered on cache restart
 
 ## Implementation Notes
-`CacheConnection` in `src/pg/cache_connection.rs`, `ConnectionGuard` and worker hot path in `src/cache/worker.rs`, pool creation in `src/cache/runtime.rs`.
+`CacheConnection` in `src/pg/cache_connection.rs` over a `CacheStream` (`src/pg/cache_stream.rs`). The serve hot path is `src/cache/serve.rs` with the frame relay in `src/cache/serve/relay.rs`. `ConnectionGuard` and pool creation are in `src/cache/runtime/serve_pool.rs`; the pool's size is no longer fixed (ADR-053).
+
+## Amendment: Unix socket transport
+
+### Status
+Accepted
+
+### Context
+Every cache hit that the memo (ADR-036) does not answer is a round trip to the cache PostgreSQL, which runs on the same host. Over loopback TCP that round trip crosses the whole TCP stack twice, and any netfilter rules on the host with it.
+
+### Decision
+The stream under a `CacheConnection` is a `CacheStream`: TCP, or a Unix socket when `cache.host` is a socket directory (a path starting with `/`, as libpq reads it; the socket is `<host>/.s.PGSQL.<port>`). There is no separate setting. `tokio_postgres` applies the same rule to the same host value, so the writer, reset and population connections move with the serve pool.
+
+### Rationale
+- **One setting, libpq's meaning.** Operators already know a `/`-prefixed host from `psql`, and a second setting could leave the serve pool and the `tokio_postgres` connections on different transports.
+- **Measured, small, never worse.** A `SELECT 1` round trip to the cache PostgreSQL costs 31 µs over loopback TCP and 25 µs over the socket on Linux (m6g.large, kernel 6.18), about 21 µs and 10 µs on macOS. With conntrack and NAT modules loaded, as on a host that runs Docker, loopback TCP rises to 41 µs and the socket stays at 26 µs.
+
+### Consequences
+- A cached read is far more than its round trip, so the end-to-end gain is modest: within run-to-run noise (under 3%) on the dba benchmark on Linux, 9–28% on macOS where loopback TCP is slow. The gain grows with the share of small results served from the cache PostgreSQL and with netfilter on the host.
+- Same host only, and the cache PostgreSQL needs a `local` line in `pg_hba.conf` in place of the `host` line.
+- TCP stays the default where the cache host is a hostname; nothing changes for a remote cache PostgreSQL.

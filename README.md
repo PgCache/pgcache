@@ -121,7 +121,8 @@ pgcache -c pgcache.toml
 
 Every setting also has an equivalent CLI flag (`--origin_host`, `--cache_host`,
 `--cdc_publication_name`, `--listen_socket`, `--num_workers`, …), and a flag overrides the
-file; run `pgcache --help` for the full list.
+file; run `pgcache --help` for the full list. When the cache PostgreSQL runs on the same host,
+`[cache]` `host` can be the directory of its Unix socket (a path starting with `/`).
 
 **3.** Point your application at pgcache by changing one connection string:
 

@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -243,6 +243,33 @@ pub struct PgSettings {
     pub database: String,
     #[serde(default)]
     pub ssl_mode: SslMode,
+}
+
+impl PgSettings {
+    /// The Unix socket this connection uses when `host` is a socket directory:
+    /// a host starting with `/`, as libpq reads it. `None` for a TCP host, and
+    /// always on a platform without Unix sockets.
+    pub fn unix_socket_path(&self) -> Option<PathBuf> {
+        (cfg!(unix) && self.host.starts_with('/'))
+            .then(|| Path::new(&self.host).join(format!(".s.PGSQL.{}", self.port)))
+    }
+
+    /// Where this connection goes, for log lines: `host:port` or the socket path.
+    pub fn endpoint(&self) -> PgEndpoint<'_> {
+        PgEndpoint(self)
+    }
+}
+
+/// Displays a [`PgSettings`] connection target; see [`PgSettings::endpoint`].
+pub struct PgEndpoint<'a>(&'a PgSettings);
+
+impl fmt::Display for PgEndpoint<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.unix_socket_path() {
+            Some(path) => write!(f, "{}", path.display()),
+            None => write!(f, "{}:{}", self.0.host, self.0.port),
+        }
+    }
 }
 
 /// Partial PostgreSQL settings where all fields are optional.

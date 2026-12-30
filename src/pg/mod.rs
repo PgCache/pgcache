@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "proxy")]
 pub(crate) mod cache_connection;
 #[cfg(feature = "proxy")]
+pub(crate) mod cache_stream;
+#[cfg(feature = "proxy")]
 pub(crate) mod cdc;
 #[cfg(feature = "proxy")]
 pub(crate) mod connect;

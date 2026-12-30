@@ -757,6 +757,47 @@ fn test_settings_build_cache_flags_override_cache_table() {
     assert_eq!(settings.cache.database, "cache_db");
 }
 
+#[test]
+fn test_settings_build_cache_host_flag_names_a_socket_directory() {
+    let mut args = CliArgs::default();
+    args.cache.host = Some("/var/run/postgresql".to_owned());
+
+    let settings = settings_build(args, Some(base_toml_config()), None).expect("build settings");
+
+    assert_eq!(settings.cache.host, "/var/run/postgresql");
+    assert_eq!(settings.cache.unix_socket_path().is_some(), cfg!(unix));
+}
+
+#[test]
+fn test_pg_settings_hostname_is_a_tcp_endpoint() {
+    let settings = base_settings();
+
+    assert_eq!(settings.unix_socket_path(), None);
+    assert_eq!(
+        settings.endpoint().to_string(),
+        format!("{}:{}", settings.host, settings.port)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pg_settings_directory_host_is_a_unix_socket_endpoint() {
+    let settings = PgSettings {
+        host: "/var/run/postgresql".to_owned(),
+        port: 5433,
+        ..base_settings()
+    };
+
+    assert_eq!(
+        settings.unix_socket_path(),
+        Some(PathBuf::from("/var/run/postgresql/.s.PGSQL.5433"))
+    );
+    assert_eq!(
+        settings.endpoint().to_string(),
+        "/var/run/postgresql/.s.PGSQL.5433"
+    );
+}
+
 /// A file with no `[cache]` table does not differ from the running cache
 /// connection, which came from flags; an edited static field still does.
 #[test]

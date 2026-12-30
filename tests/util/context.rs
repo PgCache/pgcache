@@ -198,6 +198,20 @@ impl TestContext {
         Ok(Self::assemble(dbs, origin, connected))
     }
 
+    /// Set up a test context whose pgcache reaches the cache database through
+    /// the cache cluster's Unix socket instead of TCP.
+    pub(crate) async fn setup_cache_unix_socket(extra_args: &[&str]) -> Result<Self, Error> {
+        let (dbs, origin) = start_databases().await?;
+        let socket_dir = dbs.cache.data_dir();
+        let socket_dir = socket_dir
+            .to_str()
+            .ok_or_else(|| Error::other("cache data directory is not UTF-8"))?;
+        // Given after the harness's own `--cache_host`, so this one is used.
+        let args = [&["--cache_host", socket_dir], extra_args].concat();
+        let connected = connect_pgcache_args(&dbs, &args).await?;
+        Ok(Self::assemble(dbs, origin, connected))
+    }
+
     /// [`Self::setup_before_start`] with extra pgcache CLI args, for state
     /// the args point at (an origin database `before_start` creates).
     pub(crate) async fn setup_before_start_with_args<F, Fut>(

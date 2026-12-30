@@ -3,11 +3,11 @@ use std::io;
 
 use ecow::EcoString;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_util::bytes::{BufMut, BytesMut};
 use tokio_util::codec::{Decoder, FramedRead};
 use tracing::debug;
 
+use super::cache_stream::CacheStream;
 use super::protocol::PgMessage;
 use super::protocol::backend::{
     AUTHENTICATION_OK, PgBackendMessageCodec, PgBackendMessageType, data_rows_first_columns,
@@ -101,12 +101,12 @@ pub(crate) struct PrepareOutcome {
     pub sent_close: bool,
 }
 
-/// Raw TCP connection to the cache database with PG protocol framing.
+/// Raw connection to the cache database with PG protocol framing.
 ///
 /// Avoids per-row overhead of tokio-postgres by providing direct access
 /// to the underlying stream and codec for zero-copy frame forwarding.
 pub(crate) struct CacheConnection {
-    pub stream: TcpStream,
+    pub stream: CacheStream,
     pub read_buf: BytesMut,
     pub codec: PgBackendMessageCodec,
     /// Recycled SQL assembly buffer. The worker clears and rewrites this on every
@@ -167,7 +167,7 @@ impl CacheConnection {
     pub(crate) fn into_framed(
         self,
     ) -> (
-        FramedRead<TcpStream, PgBackendMessageCodec>,
+        FramedRead<CacheStream, PgBackendMessageCodec>,
         ParkedConnection,
     ) {
         let mut framed = FramedRead::with_capacity(self.stream, self.codec, 0);
@@ -188,7 +188,7 @@ impl CacheConnection {
     /// Reassemble a `CacheConnection` from a `FramedRead` and the parked state
     /// returned by [`into_framed`](Self::into_framed).
     pub(crate) fn from_framed(
-        framed: FramedRead<TcpStream, PgBackendMessageCodec>,
+        framed: FramedRead<CacheStream, PgBackendMessageCodec>,
         parked: ParkedConnection,
     ) -> Self {
         let parts = framed.into_parts();
@@ -208,11 +208,9 @@ impl CacheConnection {
     /// Connect to the cache database and complete the PG startup handshake.
     /// Assumes trust authentication (no password exchange).
     pub(crate) async fn connect(settings: &PgSettings) -> CacheResult<Self> {
-        let addr = format!("{}:{}", settings.host, settings.port);
-        let stream = TcpStream::connect(&addr)
+        let stream = CacheStream::connect(settings)
             .await
             .map_into_report::<CacheError>()?;
-        let _ = stream.set_nodelay(true);
 
         let mut conn = Self {
             stream,
@@ -237,10 +235,7 @@ impl CacheConnection {
         // AuthenticationOk → ParameterStatus* → BackendKeyData → ReadyForQuery
         conn.startup_handshake().await?;
 
-        debug!(
-            "cache connection established to {}:{}",
-            settings.host, settings.port
-        );
+        debug!("cache connection established to {}", settings.endpoint());
         Ok(conn)
     }
 
