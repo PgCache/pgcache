@@ -186,9 +186,8 @@ pub fn cast_target_rejects_text(target: &CastTarget, text: &str) -> Option<&'sta
         CastTarget::Numeric => {
             (!numeric_text_accepts(text)).then_some("text the numeric type rejects")
         }
-        CastTarget::Other(name) => {
-            (name == "uuid" && !uuid_text_accepts(text)).then_some("text the uuid type rejects")
-        }
+        CastTarget::Other(name) => (name == "uuid" && uuid_hex_digits(text).is_none())
+            .then_some("text the uuid type rejects"),
         CastTarget::Int4 | CastTarget::Int8 | CastTarget::Text | CastTarget::Date => None,
     }
 }
@@ -286,28 +285,44 @@ fn numeric_text_accepts(text: &str) -> bool {
         || Decimal::parse(text).is_some()
 }
 
-/// Whether `text` is a `uuid` input as `uuid_in` reads it: 32 hex digits,
-/// optionally in braces, a hyphen allowed after any group of four digits.
-fn uuid_text_accepts(text: &str) -> bool {
-    let Some(inner) = braces_strip(text) else {
-        return false;
-    };
-    let mut hex_digits = 0usize;
+/// The hex digits of `text` as `uuid_in` reads a `uuid`, lowercased: 32 of
+/// them, optionally in braces, a hyphen allowed after any group of four.
+/// `None` for text the type rejects.
+fn uuid_hex_digits(text: &str) -> Option<[u8; 32]> {
+    let inner = braces_strip(text)?;
+    let mut digits = [0u8; 32];
+    let mut count = 0usize;
     let mut previous_hyphen = false;
-    for c in inner.chars() {
-        if c == '-' {
-            if previous_hyphen || !uuid_hyphen_follows(hex_digits) {
-                return false;
+    for byte in inner.bytes() {
+        if byte == b'-' {
+            if previous_hyphen || !uuid_hyphen_follows(count) {
+                return None;
             }
             previous_hyphen = true;
-        } else if c.is_ascii_hexdigit() {
+        } else if byte.is_ascii_hexdigit() {
             previous_hyphen = false;
-            hex_digits += 1;
+            *digits.get_mut(count)? = byte.to_ascii_lowercase();
+            count += 1;
         } else {
-            return false;
+            return None;
         }
     }
-    hex_digits == 32 && !previous_hyphen
+    (count == 32 && !previous_hyphen).then_some(digits)
+}
+
+/// A `uuid` input as PostgreSQL prints the value, so every spelling of one
+/// uuid is the same text: lowercase digits in groups of 8-4-4-4-12. `None`
+/// for text the type rejects.
+pub(crate) fn uuid_canonical_text(text: &str) -> Option<String> {
+    let digits = uuid_hex_digits(text)?;
+    let mut canonical = String::with_capacity(36);
+    for (index, digit) in digits.into_iter().enumerate() {
+        if matches!(index, 8 | 12 | 16 | 20) {
+            canonical.push('-');
+        }
+        canonical.push(char::from(digit));
+    }
+    Some(canonical)
 }
 
 /// `text` without the braces around it; `None` for an opening brace that is

@@ -1136,8 +1136,8 @@ mod point {
         assert!(none.is_empty());
     }
 
-    /// `[id int4 (pk), at timestamp, price numeric, day date]` — row layout
-    /// `[id, at, price, day]`.
+    /// `[id int4 (pk), at timestamp, price numeric, day date, ref uuid]` —
+    /// row layout `[id, at, price, day, ref]`.
     fn typed_table() -> TableMetadata {
         let column = |name: &str, position: i16, data_type: Type, type_name: &str| ColumnMetadata {
             name: name.into(),
@@ -1158,6 +1158,7 @@ mod point {
                 column("at", 2, Type::TIMESTAMP, "timestamp"),
                 column("price", 3, Type::NUMERIC, "numeric"),
                 column("day", 4, Type::DATE, "date"),
+                column("ref", 5, Type::UUID, "uuid"),
             ],
         )
     }
@@ -1181,12 +1182,27 @@ mod point {
         );
         idx.insert(fp(4), &ranges(&[eq("at", value("at", "Jan 15 2024"))]));
         idx.insert(fp(5), &ranges(&[eq("at", value("at", "2024-01-16 10:00"))]));
+        idx.insert(
+            fp(6),
+            &ranges(&[eq(
+                "ref",
+                value("ref", "{A0EEBC999C0B4EF8BB6D6BB9BD380A11}"),
+            )]),
+        );
+        idx.insert(
+            fp(7),
+            &ranges(&[eq(
+                "ref",
+                value("ref", "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+            )]),
+        );
 
         let row = [
             bs("1"),
             bs("2024-01-15 10:00:00"),
             bs("10.5"),
             bs("2024-01-15"),
+            bs("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
         ];
         let found = idx.candidates_point(|c| row_value_forms(&t, ProbeRow::Complete(&row), c));
         assert!(found.contains(&fp(1)), "timestamp without seconds");
@@ -1197,6 +1213,8 @@ mod point {
             !found.contains(&fp(5)),
             "a different instant is not returned"
         );
+        assert!(found.contains(&fp(6)), "uuid in braces without hyphens");
+        assert!(!found.contains(&fp(7)), "a different uuid is not returned");
 
         // The region probe keys the new query's value the same way.
         let region = idx.candidates(&ranges(&[eq("at", value("at", "2024-01-15T10:00:00"))]));

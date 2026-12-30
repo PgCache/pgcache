@@ -174,3 +174,49 @@ async fn test_timestamptz_in_list_literals_round() -> Result<(), Error> {
     })
     .await
 }
+
+/// A uuid in braces is the uuid a row prints without them.
+#[tokio::test]
+async fn test_uuid_literal_in_braces_matches() -> Result<(), Error> {
+    literal_case_run(&LiteralCase {
+        table: "uuid_braces",
+        column: "ref uuid",
+        predicate: "ref = '{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}'",
+        seed: "(1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), (2, 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+        seeded_ids: &["1"],
+        inserts: "(3, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), (4, 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+        inserted_ids: &["1", "3"],
+    })
+    .await
+}
+
+/// Members of an IN list written without hyphens, or with them after other
+/// groups of four digits, are the uuids rows print.
+#[tokio::test]
+async fn test_uuid_in_list_spellings_match() -> Result<(), Error> {
+    literal_case_run(&LiteralCase {
+        table: "uuid_in",
+        column: "ref uuid",
+        predicate: "ref in ('a0eebc999c0b4ef8bb6d6bb9bd380a11', 'b0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11')",
+        seed: "(1, 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+        seeded_ids: &[],
+        inserts: "(2, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), (3, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), (4, 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12')",
+        inserted_ids: &["2", "3"],
+    })
+    .await
+}
+
+/// A uuid range bound in another spelling orders rows as the value does.
+#[tokio::test]
+async fn test_uuid_range_bound_spelling_orders_as_value() -> Result<(), Error> {
+    literal_case_run(&LiteralCase {
+        table: "uuid_range",
+        column: "ref uuid",
+        predicate: "ref >= '{b0eebc999c0b4ef8bb6d6bb9bd380a11}'",
+        seed: "(1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), (2, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+        seeded_ids: &["2"],
+        inserts: "(3, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a10'), (4, 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+        inserted_ids: &["2", "4"],
+    })
+    .await
+}

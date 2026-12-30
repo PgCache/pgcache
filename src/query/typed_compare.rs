@@ -25,7 +25,7 @@ use postgres_types::{Kind, Type};
 
 use crate::catalog::{ColumnMetadata, TextOrder};
 use crate::query::ast::{BinaryOp, Deparse, LiteralValue};
-use crate::query::cast::bool_literal_parse;
+use crate::query::cast::{bool_literal_parse, uuid_canonical_text};
 use crate::query::decimal::Decimal;
 use crate::query::literal_settings::{DateOrder, LiteralSettings};
 
@@ -52,7 +52,7 @@ pub enum ValueKind {
     Text,
     /// `bpchar`: bytes with trailing spaces ignored, under the same limit.
     Bpchar,
-    /// `uuid`: case-insensitive hex.
+    /// `uuid`: the value's digits, however the text spells them.
     Uuid,
     /// An enum: equality on the label only.
     Enum,
@@ -970,7 +970,7 @@ fn text_parse(kind: ValueKind, text: &str) -> Option<TypedValue> {
             .or_else(|| timestamptz_parse(text).map(TypedValue::TimestampTz)),
         ValueKind::Text => Some(TypedValue::Text(text.to_owned())),
         ValueKind::Bpchar => Some(TypedValue::Text(text.trim_end_matches(' ').to_owned())),
-        ValueKind::Uuid => Some(TypedValue::Text(text.trim().to_ascii_lowercase())),
+        ValueKind::Uuid => uuid_canonical_text(text).map(TypedValue::Text),
         ValueKind::Enum => Some(TypedValue::Text(text.to_owned())),
         ValueKind::Unsupported => None,
     }
@@ -2000,6 +2000,68 @@ mod tests {
             Some(false),
             "a present value never equals NULL"
         );
+    }
+
+    /// Every spelling origin accepts for a uuid (observed on PostgreSQL 18)
+    /// is the value a row prints: it equals that row, orders as it, and
+    /// keys as it. A spelling origin rejects is not read.
+    #[test]
+    fn test_uuid_spellings_are_one_value() {
+        const ROW: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        const ROW_ABOVE: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12";
+        for literal in [
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+            "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}",
+            "a0eebc999c0b4ef8bb6d6bb9bd380a11",
+            "{a0eebc999c0b4ef8bb6d6bb9bd380a11}",
+            "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11",
+        ] {
+            assert_eq!(
+                cmp(&Type::UUID, text(literal), ROW, Equal),
+                Some(true),
+                "{literal}"
+            );
+            assert_eq!(
+                cmp(&Type::UUID, text(literal), ROW_ABOVE, GreaterThan),
+                Some(true),
+                "{literal}"
+            );
+            assert_eq!(
+                cmp(&Type::UUID, text(literal), ROW_ABOVE, Equal),
+                Some(false),
+                "{literal}"
+            );
+            assert_eq!(
+                literal_index_key(ValueKind::Uuid, &text(literal)),
+                wire_text_index_key(ValueKind::Uuid, ROW),
+                "{literal}"
+            );
+        }
+        for literal in [
+            " a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 ",
+            "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}",
+            "a0e-ebc999c0b4ef8bb6d6bb9bd380a11",
+            "a0eebc99--9c0b4ef8bb6d6bb9bd380a11",
+            "-a0eebc999c0b4ef8bb6d6bb9bd380a11",
+            "a0eebc999c0b4ef8bb6d6bb9bd380a11-",
+            "a0eebc999c0b4ef8bb6d6bb9bd380a1",
+            "a0eebc999c0b4ef8bb6d6bb9bd380a111",
+            "g0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "",
+        ] {
+            assert_eq!(
+                cmp(&Type::UUID, text(literal), ROW, Equal),
+                None,
+                "{literal}"
+            );
+            assert!(
+                !literal_locally_comparable(bytes(&Type::UUID), &text(literal), Equal),
+                "{literal}"
+            );
+        }
     }
 
     /// Only text kinds read the collation: a uuid or a number orders the
