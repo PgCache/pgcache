@@ -17,9 +17,9 @@
 
 use std::cmp::Ordering;
 
-use jiff::civil::{Date, DateTime};
+use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, Zoned};
+use jiff::{SignedDuration, Timestamp, Zoned};
 use ordered_float::NotNan;
 use postgres_types::{Kind, Type};
 
@@ -673,12 +673,12 @@ pub fn literal_canonical_text(
         }
         ValueKind::Timestamp => {
             let (date, time, _) = datetime_split_ordered(text, settings.date_order)?;
-            let civil = civil_parse_date(date, time)?;
+            let civil = civil_parse(date, time)?;
             Some(civil_text(civil))
         }
         ValueKind::TimestampTz => {
             let (date, time, offset) = datetime_split_ordered(text, settings.date_order)?;
-            let civil = civil_parse_date(date, time)?;
+            let civil = civil_parse(date, time)?;
             let instant = match offset {
                 Some(offset) => civil
                     .to_zoned(TimeZone::fixed(offset_parse(offset)?))
@@ -785,13 +785,6 @@ fn year_field_parse(field: &str) -> Option<i16> {
     } else {
         1900 + year
     })
-}
-
-fn civil_parse_date(date: Date, time: Option<&str>) -> Option<DateTime> {
-    match time {
-        Some(time) => Some(date.to_datetime(time_parse(time)?)),
-        None => Some(date.to_datetime(jiff::civil::Time::midnight())),
-    }
 }
 
 /// Parse a predicate literal as `kind`. A typed literal (`'…'::type`) must
@@ -1049,32 +1042,73 @@ fn date_bc_adjust(date: Date, bc: bool) -> Option<Date> {
     Date::new(1 - date.year(), date.month(), date.day()).ok()
 }
 
-fn civil_bc_adjust(civil: DateTime, bc: bool) -> Option<DateTime> {
-    Some(date_bc_adjust(civil.date(), bc)?.to_datetime(civil.time()))
-}
-
 fn date_parse(text: &str) -> Option<Date> {
     let (text, bc) = bc_strip(text);
     let (date, _, _) = datetime_split(text)?;
-    date_bc_adjust(date.parse().ok()?, bc)
+    date_part_parse(date, bc)
 }
 
-/// `HH:MM[:SS[.ffffff]]` as a jiff civil time, via the ISO string form.
-fn time_parse(time: &str) -> Option<jiff::civil::Time> {
-    let padded = match time.matches(':').count() {
-        1 => format!("{time}:00"),
-        2 => time.to_owned(),
-        _ => return None,
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const MICROS_PER_DAY: i64 = 86_400 * MICROS_PER_SECOND;
+
+/// `HH:MM[:SS[.fraction]]` as microseconds since midnight, within the range
+/// PostgreSQL's time input takes: second 60 and hour 24 are the next minute
+/// and the next day, and nothing reaches past the end of the day.
+fn time_parse(time: &str) -> Option<i64> {
+    let (clock, fraction) = match time.find('.') {
+        Some(dot) => time.split_at_checked(dot)?,
+        None => (time, ""),
     };
-    padded.parse().ok()
+    let mut fields = clock.split(':');
+    let hour = two_digits_parse(fields.next()?)?;
+    let minute = two_digits_parse(fields.next()?)?;
+    let second = fields.next().map(two_digits_parse);
+    if fields.next().is_some() {
+        return None;
+    }
+    let (second, fraction) = match (second, fraction) {
+        (None, "") => (0, 0),
+        (Some(second), "") => (second?, 0),
+        (Some(second), fraction) => (second?, fraction_micros(fraction)?),
+        // `MM:SS.fraction` at origin, which this does not read.
+        (None, _) => return None,
+    };
+    if hour > 24 || minute > 59 || second > 60 {
+        return None;
+    }
+    let micros = i64::from((hour * 60 + minute) * 60 + second) * MICROS_PER_SECOND + fraction;
+    (micros <= MICROS_PER_DAY).then_some(micros)
 }
 
-fn civil_parse(date: &str, time: Option<&str>) -> Option<DateTime> {
-    let date: Date = date.parse().ok()?;
-    match time {
-        Some(time) => Some(date.to_datetime(time_parse(time)?)),
-        None => Some(date.to_datetime(jiff::civil::Time::midnight())),
+/// `.digits` of a second in microseconds as PostgreSQL's time input rounds
+/// it, `rint(strtod(fraction) * 1e6)`: the double decides a tie, which goes
+/// to the even microsecond, and the result can be a whole second.
+fn fraction_micros(fraction: &str) -> Option<i64> {
+    let digits = fraction.strip_prefix('.')?;
+    if digits.is_empty() || !digits_only(digits) {
+        return None;
     }
+    let seconds: f64 = fraction.parse().ok()?;
+    // Within 0..=1_000_000: `seconds` is in 0..=1.
+    #[allow(clippy::cast_possible_truncation)]
+    Some((seconds * 1e6).round_ties_even() as i64)
+}
+
+/// `time` of day on `date`, midnight without one; a time that reaches the
+/// end of its day is in the next.
+fn civil_parse(date: Date, time: Option<&str>) -> Option<DateTime> {
+    let midnight = date.to_datetime(Time::midnight());
+    let Some(time) = time else {
+        return Some(midnight);
+    };
+    midnight
+        .checked_add(SignedDuration::from_micros(time_parse(time)?))
+        .ok()
+}
+
+/// The date of ISO-shaped text's date part, in the year `bc` puts it in.
+fn date_part_parse(date: &str, bc: bool) -> Option<Date> {
+    date_bc_adjust(date.parse().ok()?, bc)
 }
 
 fn timestamp_parse(text: &str) -> Option<DateTime> {
@@ -1082,7 +1116,7 @@ fn timestamp_parse(text: &str) -> Option<DateTime> {
     // PostgreSQL ignores it.
     let (text, bc) = bc_strip(text);
     let (date, time, _) = datetime_split(text)?;
-    civil_bc_adjust(civil_parse(date, time)?, bc)
+    civil_parse(date_part_parse(date, bc)?, time)
 }
 
 /// A `timestamptz`: an instant, so the text needs an offset or `Z`; without
@@ -1091,7 +1125,7 @@ fn timestamp_parse(text: &str) -> Option<DateTime> {
 fn timestamptz_parse(text: &str) -> Option<Timestamp> {
     let (text, bc) = bc_strip(text);
     let (date, time, offset) = datetime_split(text)?;
-    let civil = civil_bc_adjust(civil_parse(date, time)?, bc)?;
+    let civil = civil_parse(date_part_parse(date, bc)?, time)?;
     let offset = offset_parse(offset?)?;
     civil
         .to_zoned(TimeZone::fixed(offset))
@@ -1129,7 +1163,9 @@ fn offset_parse(text: &str) -> Option<jiff::tz::Offset> {
 }
 
 fn two_digits_parse(part: &str) -> Option<i32> {
-    (part.len() == 2).then(|| part.parse().ok()).flatten()
+    (part.len() == 2 && digits_only(part))
+        .then(|| part.parse().ok())
+        .flatten()
 }
 
 #[cfg(test)]
@@ -1523,7 +1559,7 @@ mod tests {
                 column(Type::TIMESTAMP, -1),
                 AssignmentLimit::SecondPrecision(6),
                 "2024-01-01 00:00:00.123456",
-                Some("2024-01-01 00:00:00.1234567"),
+                None,
             ),
             (
                 column(Type::TIMESTAMPTZ, 3),
@@ -1558,6 +1594,18 @@ mod tests {
                 );
             }
         }
+        // Digits past the sixth are rounded on input, before any limit: the
+        // column stores the rounded value.
+        let timestamp = ColumnCompare::of_column(&column(Type::TIMESTAMP, -1));
+        let stored = ColumnValue::parse(timestamp, &text("2024-01-01 00:00:00.123457"))
+            .expect("a value of the column");
+        assert_eq!(
+            stored.assigned_parse(
+                &text("2024-01-01 00:00:00.1234567"),
+                AssignmentLimit::SecondPrecision(6)
+            ),
+            Some(stored)
+        );
     }
 
     #[test]
@@ -1775,6 +1823,141 @@ mod tests {
             Some("2024-01-02 10:00:00+00")
         );
         assert_eq!(canon(ValueKind::Integer, "1", &mdy), None);
+    }
+
+    /// A time of day is read as origin reads it (observed on PostgreSQL
+    /// 18): digits past the sixth round as a double does, a tie to the even
+    /// microsecond; second 60 and hour 24 are the next minute and day; and
+    /// each carries into the date. The canonical text is what origin prints
+    /// for the literal, and a row printed that way equals it.
+    #[test]
+    fn test_time_of_day_rounds_and_carries_as_origin() {
+        let settings = LiteralSettings::default();
+        #[rustfmt::skip]
+        let cases = [
+            ("2024-01-01 00:00:00.1234567",                       "2024-01-01 00:00:00.123457"),
+            ("2024-01-01 12:00:00.1234565",                       "2024-01-01 12:00:00.123456"),
+            ("2024-01-01 12:00:00.1234575",                       "2024-01-01 12:00:00.123458"),
+            ("2024-01-01 12:00:00.12345650000000000000000000001", "2024-01-01 12:00:00.123456"),
+            ("2024-01-01 12:00:00.0000005",                       "2024-01-01 12:00:00"),
+            ("2024-01-01 12:00:00.0000015",                       "2024-01-01 12:00:00.000002"),
+            ("2024-01-01 12:00:00.0000025",                       "2024-01-01 12:00:00.000002"),
+            ("2024-01-01 00:00:00.9999995",                       "2024-01-01 00:00:01"),
+            ("2024-01-01 12:00:59.9999995",                       "2024-01-01 12:01:00"),
+            ("2024-01-01 23:59:59.9999999",                       "2024-01-02 00:00:00"),
+            ("2024-02-29 23:59:59.9999996",                       "2024-03-01 00:00:00"),
+            ("2024-12-31 23:59:59.9999999",                       "2025-01-01 00:00:00"),
+            ("2024-01-01 12:00:60",                               "2024-01-01 12:01:00"),
+            ("2024-01-01 12:00:60.5",                             "2024-01-01 12:01:00.5"),
+            ("2024-01-01 23:59:60",                               "2024-01-02 00:00:00"),
+            ("2024-01-01 24:00:00",                               "2024-01-02 00:00:00"),
+            ("2024-01-01 24:00:00.0000001",                       "2024-01-02 00:00:00"),
+        ];
+        for (literal, origin) in cases {
+            assert_eq!(
+                literal_canonical_text(ValueKind::Timestamp, literal, &settings).as_deref(),
+                Some(origin),
+                "{literal}"
+            );
+            assert_eq!(
+                cmp(&Type::TIMESTAMP, text(literal), origin, Equal),
+                Some(true),
+                "{literal}"
+            );
+            assert_eq!(
+                literal_index_key(ValueKind::Timestamp, &text(literal)),
+                wire_text_index_key(ValueKind::Timestamp, origin),
+                "{literal}"
+            );
+        }
+    }
+
+    /// A time origin rejects, or reads in a way this parser does not follow
+    /// (`MM:SS.fraction`, one-digit fields, an exponent), is not read at
+    /// all, and neither is one whose carry leaves the supported years.
+    #[test]
+    fn test_time_of_day_beyond_the_parser_is_unread() {
+        let settings = LiteralSettings::default();
+        for literal in [
+            "2024-01-01 23:59:60.5",
+            "2024-01-01 24:00:00.0000009",
+            "2024-01-01 24:00:01",
+            "2024-01-01 25:00:00",
+            "2024-01-01 12:00:61",
+            "2024-01-01 12:60:00",
+            "2024-01-01 12:00:00,5",
+            "2024-01-01 12:00:00.",
+            "2024-01-01 12:00:00.5e0",
+            "2024-01-01 12:00.5",
+            "2024-01-01 1:2:3",
+            "2024-01-01 12:00:00:00",
+            "9999-12-31 23:59:59.9999999",
+        ] {
+            assert_eq!(
+                literal_canonical_text(ValueKind::Timestamp, literal, &settings),
+                None,
+                "{literal}"
+            );
+            assert_eq!(
+                cmp(
+                    &Type::TIMESTAMP,
+                    text(literal),
+                    "2024-01-01 12:00:00",
+                    Equal
+                ),
+                None,
+                "{literal}"
+            );
+        }
+    }
+
+    /// An instant rounds before its offset applies, and orders against a
+    /// row by the rounded value: the row a nanosecond literal equals at
+    /// origin is not above it.
+    #[test]
+    fn test_timestamptz_literal_rounds_to_microseconds() {
+        let settings = LiteralSettings::default();
+        #[rustfmt::skip]
+        let cases = [
+            ("2024-01-01T00:00:00.123456789Z",    "2024-01-01 00:00:00.123457+00"),
+            ("2024-01-01 12:00:00.9999999+05:30", "2024-01-01 06:30:01+00"),
+            ("2024-01-01 23:59:60-08",            "2024-01-02 08:00:00+00"),
+        ];
+        for (literal, origin) in cases {
+            assert_eq!(
+                literal_canonical_text(ValueKind::TimestampTz, literal, &settings).as_deref(),
+                Some(origin),
+                "{literal}"
+            );
+            assert_eq!(
+                cmp(&Type::TIMESTAMPTZ, text(literal), origin, Equal),
+                Some(true),
+                "{literal}"
+            );
+            assert_eq!(
+                cmp(&Type::TIMESTAMPTZ, text(literal), origin, GreaterThan),
+                Some(false),
+                "{literal}"
+            );
+        }
+    }
+
+    /// A BC date's carry runs forward in its own year: the end of 44 BC is
+    /// the start of 43 BC, and the end of 1 BC the start of 1 AD.
+    #[test]
+    fn test_bc_time_of_day_carries_forward() {
+        #[rustfmt::skip]
+        let cases = [
+            ("0044-12-31 24:00:00 BC", "0043-01-01 00:00:00 BC"),
+            ("0001-12-31 23:59:60 BC", "0001-01-01 00:00:00"),
+        ];
+        for (literal, origin) in cases {
+            assert_eq!(
+                cmp(&Type::TIMESTAMP, text(literal), origin, Equal),
+                Some(true),
+                "{literal}"
+            );
+        }
     }
 
     /// Linguistically collated text tells equal from unequal by bytes and
