@@ -39,8 +39,10 @@ The row's candidate queries come from the constraint index (ADR-037).
 ### Typed comparison (PGC-478, amendment)
 A `column op literal` comparison is decided by parsing both sides as the column's type (`query/typed_compare.rs`): integers and decimals as numbers, `date`, `timestamp` and `timestamptz` as values, text families as bytes. `comparison_is_simple` keeps a comparison local only when the literal parses as the type, so a spelling the parser does not handle (a month name, a zone-less `timestamptz` literal without a known session zone) falls to PgEval rather than to a byte comparison. Row text is parsed under the ISO `DateStyle` the replication session is pinned to (ADR-056).
 
-### Undecided verdict (PGC-712, amendment)
-The classifier sees a query, not the rows that will arrive, so it cannot keep every undecidable comparison off LocalEval: a row's text may be one the typed comparator does not read (a year past 9999). The evaluator therefore answers match, no match or undecided, carried through `AND`, `OR` and `NOT`, and only a no-match drops the row. An undecided row is upserted as a match is, and the cache database decides it when the query is served. A shape the compiler does not model compiles to undecided as well, so a classifier that lets one through costs cached rows, never a missing one.
+### Verdict (PGC-712, PGC-713, amendment)
+The classifier sees a query, not the rows that will arrive, so it cannot keep every undecidable comparison off LocalEval: a row's text may be one the typed comparator does not read (a year past 9999). The evaluator therefore answers with the set of SQL values the predicate may have for the row: true, false or NULL where it reads the row, all three where it does not. `AND`, `OR` and `NOT` combine the sets by SQL's truth tables, and a row is dropped when true is not possible. A row that may match is upserted, and the cache database decides it when the query is served. A shape the compiler does not model compiles to all three values, so a classifier that lets one through costs cached rows, never a missing one.
+
+NULL is carried as its own value because it does not survive being folded into false: `NOT` would turn it into a match, and every row with a NULL under a negation would be cached and dirty its query's materialized view.
 
 ## Consequences
 

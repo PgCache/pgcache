@@ -4,7 +4,10 @@
 
 use std::io::Error;
 
-use crate::util::{CachedRowsCase, cached_rows_case_run};
+use crate::util::{
+    CachedRowsCase, TestContext, assert_proxy_rows_match_origin, cached_rows_case_run,
+    metrics_delta,
+};
 
 mod util;
 
@@ -175,4 +178,46 @@ async fn test_boolean_literal_conjunct() -> Result<(), Error> {
         inserted_ids: &["1", "3"],
     })
     .await
+}
+
+/// A negated predicate that is NULL for a row does not match it: the row
+/// is not written to the cache, where one the predicate holds for is.
+#[tokio::test]
+async fn test_null_under_negation_is_not_a_local_match() -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    ctx.origin_query(
+        "create table null_not (id integer primary key, v integer, active boolean)",
+        &[],
+    )
+    .await?;
+    ctx.origin_query(
+        "insert into null_not values (1, 5, false), (2, 5, true)",
+        &[],
+    )
+    .await?;
+    let sql = "select id from null_not where not active and not (v = 6) order by id";
+    ctx.simple_query(sql).await?;
+    ctx.cache_settle().await?;
+
+    // (id, v, active) and whether the predicate holds: `active` NULL, then
+    // `v` NULL, then neither.
+    for (row, matches) in [
+        ("(3, 5, null)", false),
+        ("(4, null, false)", false),
+        ("(5, 5, false)", true),
+    ] {
+        let before = ctx.metrics().await?;
+        ctx.origin_query(&format!("insert into null_not values {row}"), &[])
+            .await?;
+        ctx.cdc_apply_settle().await?;
+        let after = ctx.metrics().await?;
+        let delta = metrics_delta(&before, &after);
+        assert_eq!(
+            delta.cache_cdc_local_eval_hits,
+            u64::from(matches),
+            "local matches for {row}"
+        );
+        assert_eq!(delta.cache_cdc_pg_eval_hits, 0, "{row}");
+    }
+    assert_proxy_rows_match_origin(&mut ctx, sql).await
 }

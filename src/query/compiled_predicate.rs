@@ -13,76 +13,117 @@ use crate::query::cast::{
     CastTarget, cast_target_compare, cast_target_is_coercion_supported, cast_target_rejects_text,
     comparison_canonicalize,
 };
+use crate::query::evaluate::bool_wire_text_parse;
 use crate::query::resolve::ResolvedQuery;
 use crate::query::typed_compare::{ColumnCompare, TypedLiteral, ValueKind};
 
-/// What a compiled predicate says of one row. `NoMatch` alone drops a row
-/// from a cached result, so it is said only where the predicate is not true
-/// of the row at origin, and `Match` only where it is not false; negation
-/// keeps both. `Undecided` claims nothing: the row, the literal or the
-/// shape is one the evaluator does not read.
+/// The SQL values a compiled predicate may have for one row: any of true,
+/// false and NULL. A leaf that reads the row has exactly one, and one that
+/// cannot read it has all three. A row is dropped from a cached result when
+/// true is not among them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    Match,
-    NoMatch,
-    Undecided,
-}
+pub struct Verdict(u8);
 
 impl Verdict {
+    const TRUE_BIT: u8 = 0b001;
+    const FALSE_BIT: u8 = 0b010;
+    const NULL_BIT: u8 = 0b100;
+
+    pub const TRUE: Self = Self(Self::TRUE_BIT);
+    pub const FALSE: Self = Self(Self::FALSE_BIT);
+    pub const NULL: Self = Self(Self::NULL_BIT);
+    /// The row, the literal or the shape is one the evaluator does not read.
+    pub const UNDECIDED: Self = Self(Self::TRUE_BIT | Self::FALSE_BIT | Self::NULL_BIT);
+
     fn of(holds: bool) -> Self {
-        if holds { Self::Match } else { Self::NoMatch }
+        if holds { Self::TRUE } else { Self::FALSE }
     }
 
-    /// Whether the row may be in the result. An undecided row is admitted:
-    /// the cache database re-runs the predicate when it serves.
+    /// The values that are possible. None at all, which no connective
+    /// yields from operands that each have one, claims nothing.
+    fn of_possible(may_be_true: bool, may_be_false: bool, may_be_null: bool) -> Self {
+        let bits = (u8::from(may_be_true) * Self::TRUE_BIT)
+            | (u8::from(may_be_false) * Self::FALSE_BIT)
+            | (u8::from(may_be_null) * Self::NULL_BIT);
+        if bits == 0 {
+            Self::UNDECIDED
+        } else {
+            Self(bits)
+        }
+    }
+
+    /// Whether the row may be in the result. A row that may match is
+    /// admitted: the cache database re-runs the predicate when it serves.
     pub fn admits(self) -> bool {
-        self != Self::NoMatch
+        self.may_be_true()
+    }
+
+    fn may_be_true(self) -> bool {
+        self.0 & Self::TRUE_BIT != 0
+    }
+
+    fn may_be_false(self) -> bool {
+        self.0 & Self::FALSE_BIT != 0
+    }
+
+    fn may_be_null(self) -> bool {
+        self.0 & Self::NULL_BIT != 0
     }
 
     fn and(self, other: impl FnOnce() -> Self) -> Self {
-        match self {
-            Self::NoMatch => Self::NoMatch,
-            Self::Match => other(),
-            Self::Undecided => match other() {
-                Self::NoMatch => Self::NoMatch,
-                Self::Match | Self::Undecided => Self::Undecided,
-            },
+        if self == Self::FALSE {
+            return Self::FALSE;
         }
+        let other = other();
+        if self == Self::TRUE {
+            return other;
+        }
+        Self::of_possible(
+            self.may_be_true() && other.may_be_true(),
+            self.may_be_false() || other.may_be_false(),
+            (self.may_be_null() && (other.may_be_true() || other.may_be_null()))
+                || (self.may_be_true() && other.may_be_null()),
+        )
     }
 
     fn or(self, other: impl FnOnce() -> Self) -> Self {
-        match self {
-            Self::Match => Self::Match,
-            Self::NoMatch => other(),
-            Self::Undecided => match other() {
-                Self::Match => Self::Match,
-                Self::NoMatch | Self::Undecided => Self::Undecided,
-            },
+        if self == Self::TRUE {
+            return Self::TRUE;
         }
+        let other = other();
+        if self == Self::FALSE {
+            return other;
+        }
+        Self::of_possible(
+            self.may_be_true() || other.may_be_true(),
+            self.may_be_false() && other.may_be_false(),
+            (self.may_be_null() && (other.may_be_false() || other.may_be_null()))
+                || (self.may_be_false() && other.may_be_null()),
+        )
     }
 
     fn not(self) -> Self {
-        match self {
-            Self::Match => Self::NoMatch,
-            Self::NoMatch => Self::Match,
-            Self::Undecided => Self::Undecided,
-        }
+        Self::of_possible(self.may_be_false(), self.may_be_true(), self.may_be_null())
     }
 }
 
 /// Pre-canonicalized form of a LocalEval WHERE clause. Built once at
 /// registration; evaluated per CDC row. A total mapping: a shape the
-/// evaluator does not read compiles to `Const(Verdict::Undecided)`.
+/// evaluator does not read compiles to `Const(Verdict::UNDECIDED)`.
 #[derive(Debug, Clone)]
 pub enum CompiledPredicate {
     And(Box<CompiledPredicate>, Box<CompiledPredicate>),
     Or(Box<CompiledPredicate>, Box<CompiledPredicate>),
     Not(Box<CompiledPredicate>),
     /// IS [NOT] NULL / IS [NOT] TRUE / IS [NOT] FALSE of the column at row
-    /// position `col`, and a bare boolean column, which is its `IS TRUE`
-    /// wherever a verdict is read.
+    /// position `col`. Never NULL.
     NullCheck {
         op: UnaryOp,
+        col: usize,
+    },
+    /// The boolean column at row position `col`, standing as a predicate:
+    /// its own value, NULL included.
+    BooleanColumn {
         col: usize,
     },
     /// `column op literal` of a column of the row's table, canonical
@@ -91,19 +132,19 @@ pub enum CompiledPredicate {
         col: usize,
         target: Option<CastTarget>,
         op: BinaryOp,
-        value: LiteralValue,
-        /// `value` parsed once for the comparison against each row's text:
-        /// as the column's type, or the cast's (`cast_target_compare`).
+        /// The literal parsed once for the comparison against each row's
+        /// text: as the column's type, or the cast's (`cast_target_compare`).
         literal: TypedLiteral,
     },
-    /// The same for every row: a boolean literal's value, or `Undecided`
-    /// for Like-family, Multi, Subquery, a column of another table, and any
-    /// other shape or cast the evaluator does not read.
+    /// The same for every row: a boolean literal's value, NULL for a
+    /// comparison with NULL, or `UNDECIDED` for Like-family, Multi,
+    /// Subquery, a column of another table, and any other shape or cast the
+    /// evaluator does not read.
     Const(Verdict),
 }
 
 impl CompiledPredicate {
-    const UNDECIDED: Self = Self::Const(Verdict::Undecided);
+    const UNDECIDED: Self = Self::Const(Verdict::UNDECIDED);
 
     /// Compile a WHERE expression of `bound` for rows of `table_name`. Total —
     /// every input maps to a node.
@@ -127,6 +168,22 @@ impl CompiledPredicate {
                     let compare = comparison_canonicalize(bound.view(), binary).and_then(
                         |(column, target, op, value)| {
                             let value = value.literal()?;
+                            match value {
+                                // NULL whatever the row holds.
+                                LiteralValue::Null | LiteralValue::NullWithCast(_) => {
+                                    return Some(Self::Const(Verdict::NULL));
+                                }
+                                // Folded to its value before admission; one
+                                // left standing has a value not known here.
+                                LiteralValue::SessionTerm(_) => return None,
+                                LiteralValue::String(_)
+                                | LiteralValue::StringWithCast(..)
+                                | LiteralValue::Integer(_)
+                                | LiteralValue::Numeric(_)
+                                | LiteralValue::Float(_)
+                                | LiteralValue::Boolean(_)
+                                | LiteralValue::Array(..) => {}
+                            }
                             let col = column_position(bound, column.id(), table_name)?;
                             let metadata = bound.column_metadata_at(column.id())?;
                             let compare = match target {
@@ -142,7 +199,6 @@ impl CompiledPredicate {
                                 target: target.cloned(),
                                 op,
                                 literal: TypedLiteral::new(compare, value),
-                                value: value.clone(),
                             })
                         },
                     );
@@ -171,19 +227,15 @@ impl CompiledPredicate {
             },
             WhereKind::Scalar(scalar) => match scalar.kind() {
                 ScalarKind::Column(column) => {
-                    boolean_column_position(bound, column.id(), table_name).map_or(
-                        Self::UNDECIDED,
-                        |col| Self::NullCheck {
-                            op: UnaryOp::IsTrue,
-                            col,
-                        },
-                    )
+                    boolean_column_position(bound, column.id(), table_name)
+                        .map_or(Self::UNDECIDED, |col| Self::BooleanColumn { col })
                 }
                 ScalarKind::Literal(literal) => match literal.value() {
                     LiteralValue::Boolean(holds) => Self::Const(Verdict::of(*holds)),
-                    LiteralValue::Null
-                    | LiteralValue::NullWithCast(_)
-                    | LiteralValue::String(_)
+                    LiteralValue::Null | LiteralValue::NullWithCast(_) => {
+                        Self::Const(Verdict::NULL)
+                    }
+                    LiteralValue::String(_)
                     | LiteralValue::StringWithCast(..)
                     | LiteralValue::Integer(_)
                     | LiteralValue::Numeric(_)
@@ -212,7 +264,7 @@ impl CompiledPredicate {
             Self::NullCheck { op, col } => {
                 // A row narrower than the table does not carry the column.
                 let Some(value) = row_data.get(*col) else {
-                    return Verdict::Undecided;
+                    return Verdict::UNDECIDED;
                 };
                 let value = value.as_deref();
                 match op {
@@ -223,36 +275,37 @@ impl CompiledPredicate {
                     UnaryOp::IsFalse => Verdict::of(matches!(value, Some("f" | "false"))),
                     UnaryOp::IsNotFalse => Verdict::of(!matches!(value, Some("f" | "false"))),
                     // `Not` compiles to `CompiledPredicate::Not`, never NullCheck.
-                    UnaryOp::Not => Verdict::Undecided,
+                    UnaryOp::Not => Verdict::UNDECIDED,
                 }
             }
+            Self::BooleanColumn { col } => match row_data.get(*col) {
+                None => Verdict::UNDECIDED,
+                Some(None) => Verdict::NULL,
+                Some(Some(bytes)) => {
+                    bool_wire_text_parse(bytes.as_str()).map_or(Verdict::UNDECIDED, Verdict::of)
+                }
+            },
             Self::Compare {
                 col,
                 target,
                 op,
-                value,
                 literal,
             } => match row_data.get(*col) {
-                None => Verdict::Undecided,
-                // A NULL row value satisfies no comparison; `col = NULL`
-                // with no cast is kept as a match, which is never false.
-                Some(None) => Verdict::of(
-                    target.is_none()
-                        && matches!(op, BinaryOp::Equal)
-                        && matches!(value, LiteralValue::Null),
-                ),
+                None => Verdict::UNDECIDED,
+                Some(None) => Verdict::NULL,
                 Some(Some(bytes)) => {
                     let row_str = bytes.as_str();
-                    // A row the cast rejects raises on origin.
+                    // A row the cast rejects raises on origin: it is in no
+                    // result, under a negation either.
                     if target
                         .as_ref()
                         .is_some_and(|target| cast_target_rejects_text(target, row_str).is_some())
                     {
-                        return Verdict::NoMatch;
+                        return Verdict::NULL;
                     }
                     literal
                         .row_compare(row_str, *op)
-                        .map_or(Verdict::Undecided, Verdict::of)
+                        .map_or(Verdict::UNDECIDED, Verdict::of)
                 }
             },
             Self::Const(verdict) => *verdict,
@@ -413,13 +466,14 @@ mod tests {
         .eval(&row(values))
     }
 
-    /// A verdict the predicate decides, as whether it matches.
+    /// A verdict the predicate decides, as whether the row is in the
+    /// result: true alone, or not true at all.
     fn decided(verdict: Verdict, predicate: &str) -> bool {
-        match verdict {
-            Verdict::Match => true,
-            Verdict::NoMatch => false,
-            Verdict::Undecided => panic!("undecided: {predicate}"),
-        }
+        assert!(
+            verdict == Verdict::TRUE || !verdict.admits(),
+            "undecided: {predicate}"
+        );
+        verdict.admits()
     }
 
     /// Whether `predicate`, which decides, matches a `test_table` row.
@@ -436,14 +490,14 @@ mod tests {
 
     #[test]
     fn test_comparison_cases() {
-        // Rows are `[id, 'john', 'true']`, or a NULL name. A NULL compares
-        // equal to NULL and nothing else.
+        // Rows are `[id, 'john', 'true']`, or a NULL name. A NULL satisfies
+        // no comparison, one with NULL included.
         #[rustfmt::skip]
         let cases = [
             ("name = 'john'",      Some("1"),   "name = 'john'",      true),
             ("name = 'jane'",      Some("1"),   "name = 'jane'",      false),
             ("id = 123",           Some("123"), "id = 123",           true),
-            ("NULL name = NULL",   None,        "name = NULL",        true),
+            ("NULL name = NULL",   None,        "name = NULL",        false),
             ("'john' = name",      Some("1"),   "'john' = name",      true),
             ("name <> 'jane'",     Some("1"),   "name <> 'jane'",     true),
             ("name <> 'john'",     Some("1"),   "name <> 'john'",     false),
@@ -501,7 +555,7 @@ mod tests {
             "id = $1",
             "active::text = 'true'",
         ] {
-            assert_eq!(verdict(predicate, JOHN), Verdict::Undecided, "{predicate}");
+            assert_eq!(verdict(predicate, JOHN), Verdict::UNDECIDED, "{predicate}");
         }
     }
 
@@ -515,22 +569,151 @@ mod tests {
         let far = [Some("1"), Some("alice"), Some("10000-01-01 00:00:00"), None];
         #[rustfmt::skip]
         let cases = [
-            ("alone",                     UNREAD.to_owned(),                          Verdict::Undecided),
-            ("negated",                   format!("NOT ({UNREAD})"),                  Verdict::Undecided),
-            ("AND a match",               format!("{UNREAD} AND id = 1"),             Verdict::Undecided),
-            ("AND a no-match",            format!("{UNREAD} AND id = 2"),             Verdict::NoMatch),
-            ("a no-match AND",            format!("id = 2 AND {UNREAD}"),             Verdict::NoMatch),
-            ("OR a match",                format!("{UNREAD} OR id = 1"),              Verdict::Match),
-            ("a match OR",                format!("id = 1 OR {UNREAD}"),              Verdict::Match),
-            ("OR a no-match",             format!("{UNREAD} OR id = 2"),              Verdict::Undecided),
-            ("negated AND a match",       format!("NOT ({UNREAD}) AND id = 1"),       Verdict::Undecided),
-            ("negated OR of a no-match",  format!("NOT ({UNREAD} OR id = 2)"),        Verdict::Undecided),
-            ("negated OR of a match",     format!("NOT ({UNREAD} OR id = 1)"),        Verdict::NoMatch),
+            ("alone",                     UNREAD.to_owned(),                          Verdict::UNDECIDED),
+            ("negated",                   format!("NOT ({UNREAD})"),                  Verdict::UNDECIDED),
+            ("AND a match",               format!("{UNREAD} AND id = 1"),             Verdict::UNDECIDED),
+            ("AND a no-match",            format!("{UNREAD} AND id = 2"),             Verdict::FALSE),
+            ("a no-match AND",            format!("id = 2 AND {UNREAD}"),             Verdict::FALSE),
+            ("OR a match",                format!("{UNREAD} OR id = 1"),              Verdict::TRUE),
+            ("a match OR",                format!("id = 1 OR {UNREAD}"),              Verdict::TRUE),
+            ("OR a no-match",             format!("{UNREAD} OR id = 2"),              Verdict::UNDECIDED),
+            ("negated AND a match",       format!("NOT ({UNREAD}) AND id = 1"),       Verdict::UNDECIDED),
+            ("negated OR of a no-match",  format!("NOT ({UNREAD} OR id = 2)"),        Verdict::UNDECIDED),
+            ("negated OR of a match",     format!("NOT ({UNREAD} OR id = 1)"),        Verdict::FALSE),
         ];
         for (label, predicate, expected) in cases {
             let verdict = ts_verdict(&predicate, &far);
             assert_eq!(verdict, expected, "{label}");
-            assert_eq!(verdict.admits(), expected != Verdict::NoMatch, "{label}");
+            assert_eq!(verdict.admits(), expected != Verdict::FALSE, "{label}");
+        }
+    }
+
+    /// SQL's AND, OR and NOT over one value each.
+    fn sql_and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+        match (left, right) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+
+    fn sql_or(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+        sql_and(left.map(|l| !l), right.map(|r| !r)).map(|both| !both)
+    }
+
+    fn verdict_of_value(value: Option<bool>) -> Verdict {
+        value.map_or(Verdict::NULL, Verdict::of)
+    }
+
+    /// The values a verdict holds.
+    fn verdict_values(verdict: Verdict) -> Vec<Option<bool>> {
+        [Some(true), Some(false), None]
+            .into_iter()
+            .filter(|value| verdict.0 & verdict_of_value(*value).0 != 0)
+            .collect()
+    }
+
+    /// The verdict holding every value `combine` gives over the operands'
+    /// values.
+    fn verdict_over(
+        left: Verdict,
+        right: Verdict,
+        combine: fn(Option<bool>, Option<bool>) -> Option<bool>,
+    ) -> Verdict {
+        let mut bits = 0;
+        for l in verdict_values(left) {
+            for r in verdict_values(right) {
+                bits |= verdict_of_value(combine(l, r)).0;
+            }
+        }
+        Verdict(bits)
+    }
+
+    /// A connective's verdict holds exactly the values SQL's truth table
+    /// gives over its operands' values, for every pair of verdicts.
+    #[test]
+    fn test_verdict_connectives_follow_sql_truth_tables() {
+        let verdicts: Vec<Verdict> = (1..=7).map(Verdict).collect();
+        for &left in &verdicts {
+            for &right in &verdicts {
+                assert_eq!(
+                    left.and(|| right),
+                    verdict_over(left, right, sql_and),
+                    "{left:?} AND {right:?}"
+                );
+                assert_eq!(
+                    left.or(|| right),
+                    verdict_over(left, right, sql_or),
+                    "{left:?} OR {right:?}"
+                );
+            }
+            let negated = verdict_over(left, Verdict::TRUE, |value, _| value.map(|v| !v));
+            assert_eq!(left.not(), negated, "NOT {left:?}");
+            assert_eq!(left.not().not(), left);
+        }
+    }
+
+    /// A left operand that settles the connective leaves the right unread,
+    /// and no value at all claims nothing.
+    #[test]
+    fn test_verdict_short_circuit_and_empty() {
+        let unread = || -> Verdict { panic!("right operand evaluated") };
+        assert_eq!(Verdict::FALSE.and(unread), Verdict::FALSE);
+        assert_eq!(Verdict::TRUE.or(unread), Verdict::TRUE);
+        assert_eq!(
+            Verdict::of_possible(false, false, false),
+            Verdict::UNDECIDED
+        );
+        for (verdict, admits) in [
+            (Verdict::TRUE, true),
+            (Verdict::FALSE, false),
+            (Verdict::NULL, false),
+            (Verdict::UNDECIDED, true),
+        ] {
+            assert_eq!(verdict.admits(), admits, "{verdict:?}");
+        }
+    }
+
+    /// A NULL row value makes a comparison or a bare boolean NULL, as does
+    /// a NULL literal for every row, and NULL stays NULL under a negation:
+    /// the row is in no result. A row the cast rejects is in none either.
+    #[test]
+    fn test_null_operand_cases() {
+        const UNREAD: &str = "name LIKE 'j%'";
+        let null_active = [Some("1"), Some("john"), None, None];
+        let false_active = [Some("1"), Some("john"), Some("f"), Some("9.5")];
+        let not_a_number = [Some("1"), Some("abc"), Some("t"), Some("9.5")];
+        let only_null = Verdict::NULL;
+        let null_or_false = Verdict::of_possible(false, true, true);
+        let null_or_true = Verdict::of_possible(true, false, true);
+        #[rustfmt::skip]
+        let cases = [
+            ("bare column",                 "active".to_owned(),                         &null_active,  only_null),
+            ("negated bare column",         "NOT active".to_owned(),                     &null_active,  only_null),
+            ("comparison",                  "price < 5".to_owned(),                      &null_active,  only_null),
+            ("negated comparison",          "NOT (price < 5)".to_owned(),                &null_active,  only_null),
+            ("doubly negated comparison",   "NOT (NOT (price < 5))".to_owned(),          &null_active,  only_null),
+            ("NULL literal, NULL row",      "price = NULL".to_owned(),                   &null_active,  only_null),
+            ("NULL literal, present row",   "price = NULL".to_owned(),                   &false_active, only_null),
+            ("negated NULL literal",        "NOT (price = NULL)".to_owned(),             &false_active, only_null),
+            ("NULL literal under <>",       "price <> NULL".to_owned(),                  &false_active, only_null),
+            ("NULL alone",                  "NULL".to_owned(),                           &false_active, only_null),
+            ("NULL AND a match",            "active AND id = 1".to_owned(),              &null_active,  only_null),
+            ("NULL AND a no-match",         "active AND id = 2".to_owned(),              &null_active,  Verdict::FALSE),
+            ("NULL OR a match",             "active OR id = 1".to_owned(),               &null_active,  Verdict::TRUE),
+            ("NULL OR a no-match",          "active OR id = 2".to_owned(),               &null_active,  only_null),
+            ("IS NULL OR negated",          "active IS NULL OR NOT active".to_owned(),   &null_active,  Verdict::TRUE),
+            ("IS NOT TRUE",                 "active IS NOT TRUE".to_owned(),             &null_active,  Verdict::TRUE),
+            ("NULL AND unread",             format!("active AND {UNREAD}"),              &null_active,  null_or_false),
+            ("negated NULL AND unread",     format!("NOT (active AND {UNREAD})"),        &null_active,  null_or_true),
+            ("NULL OR unread",              format!("active OR {UNREAD}"),               &null_active,  null_or_true),
+            ("negated NULL OR unread",      format!("NOT (active OR {UNREAD})"),         &null_active,  null_or_false),
+            ("false AND unread, negated",   format!("NOT (active AND {UNREAD})"),        &false_active, Verdict::TRUE),
+            ("cast rejects the row",        "name::int4 = 5".to_owned(),                 &not_a_number, only_null),
+            ("negated, cast rejects",       "NOT (name::int4 = 5)".to_owned(),           &not_a_number, only_null),
+        ];
+        for (label, predicate, values, expected) in cases {
+            assert_eq!(verdict(&predicate, values), expected, "{label}");
         }
     }
 
@@ -546,6 +729,7 @@ mod tests {
             ("column of NULL",            "active",                None,      false),
             ("NOT column of f",           "NOT active",            Some("f"), true),
             ("NOT column of t",           "NOT active",            Some("t"), false),
+            ("NOT column of NULL",        "NOT active",            None,      false),
             ("column AND a match",        "active AND id = 1",     Some("t"), true),
             ("column AND a no-match",     "active AND id = 2",     Some("t"), false),
             ("false column AND a match",  "active AND id = 1",     Some("f"), false),
@@ -568,11 +752,11 @@ mod tests {
         for predicate in ["price < 5", "active IS NULL", "active", "NOT active"] {
             assert_eq!(
                 verdict(predicate, &narrow),
-                Verdict::Undecided,
+                Verdict::UNDECIDED,
                 "{predicate}"
             );
         }
-        assert_eq!(verdict("id = 2 AND price < 5", &narrow), Verdict::NoMatch);
+        assert_eq!(verdict("id = 2 AND price < 5", &narrow), Verdict::FALSE);
     }
 
     /// An identity cast (`::text` on text or integer columns) reads the
@@ -710,7 +894,7 @@ mod tests {
                 "created_at::date > '2024-01-01'",
                 &at("10000-01-01 00:00:00")
             ),
-            Verdict::Undecided
+            Verdict::UNDECIDED
         );
         // The classifier keeps a timestamptz column's `::date` on PgEval; a
         // predicate compiled for one anyway decides nothing.
@@ -724,7 +908,7 @@ mod tests {
                     Some("2024-01-15 23:45:00+00")
                 ]
             ),
-            Verdict::Undecided
+            Verdict::UNDECIDED
         );
         #[rustfmt::skip]
         let classified = [
@@ -778,7 +962,7 @@ mod tests {
         for predicate in ["other_table.id = 1", "other_table.id IS NULL"] {
             assert_eq!(
                 compiled(&sql(predicate), "test_table").eval(&row(JOHN)),
-                Verdict::Undecided,
+                Verdict::UNDECIDED,
                 "{predicate}"
             );
         }
