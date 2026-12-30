@@ -123,7 +123,12 @@ pub(crate) fn row_value_forms(
         | ValueKind::Date
         | ValueKind::Timestamp
         | ValueKind::TimestampTz => {
-            wire_text_index_key(kind, text).map(|key| ColumnRange::Equal(key.into()))
+            // Text the kind's parser does not read has no key to probe by:
+            // the value is as good as unknown.
+            let Some(key) = wire_text_index_key(kind, text) else {
+                return [Some(ColumnRange::Unknown), None, None];
+            };
+            Some(ColumnRange::Equal(key.into()))
         }
         ValueKind::Bool
         | ValueKind::Text

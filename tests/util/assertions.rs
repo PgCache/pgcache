@@ -3,6 +3,7 @@ use std::io::Error;
 use tokio_postgres::SimpleQueryMessage;
 
 use super::context::TestContext;
+use super::metrics::{assert_cache_hit, assert_cache_miss};
 
 /// All data rows of a simple-query result, in order.
 #[allow(clippy::wildcard_enum_match_arm)]
@@ -119,4 +120,65 @@ pub(crate) async fn assert_proxy_rows_match_origin(
         )));
     }
     Ok(())
+}
+
+/// A table of `(id integer primary key, <columns>)`, a predicate over it,
+/// and the ids origin returns once `seed` and then `inserts` are written.
+pub(crate) struct CachedRowsCase {
+    pub(crate) table: &'static str,
+    pub(crate) columns: &'static str,
+    pub(crate) predicate: &'static str,
+    pub(crate) seed: &'static str,
+    pub(crate) seeded_ids: &'static [&'static str],
+    pub(crate) inserts: &'static str,
+    pub(crate) inserted_ids: &'static [&'static str],
+}
+
+/// A cache hit for `sql` that serves origin's rows, which are `ids`.
+async fn assert_hit_serves_origin_rows(
+    ctx: &mut TestContext,
+    sql: &str,
+    ids: &[&str],
+) -> Result<(), Error> {
+    let before = ctx.metrics().await?;
+    let (proxied, origin) = ctx.proxy_and_origin_rows(sql).await?;
+    assert_cache_hit(ctx, before).await?;
+    let expected: Vec<Vec<Option<String>>> =
+        ids.iter().map(|id| vec![Some((*id).to_owned())]).collect();
+    assert_eq!(origin, expected, "origin: {sql}");
+    assert_eq!(proxied, origin, "pgcache: {sql}");
+    Ok(())
+}
+
+/// Caches the case's query, then checks the cached rows against origin
+/// after population and after the inserts arrive over CDC.
+pub(crate) async fn cached_rows_case_run(case: &CachedRowsCase) -> Result<(), Error> {
+    let mut ctx = TestContext::setup().await?;
+    let CachedRowsCase {
+        table,
+        columns,
+        predicate,
+        seed,
+        inserts,
+        ..
+    } = case;
+    ctx.origin_query(
+        &format!("create table {table} (id integer primary key, {columns})"),
+        &[],
+    )
+    .await?;
+    ctx.origin_query(&format!("insert into {table} values {seed}"), &[])
+        .await?;
+    let sql = format!("select id from {table} where {predicate} order by id");
+
+    let before = ctx.metrics().await?;
+    ctx.simple_query(&sql).await?;
+    assert_cache_miss(&mut ctx, before).await?;
+    ctx.cache_settle().await?;
+    assert_hit_serves_origin_rows(&mut ctx, &sql, case.seeded_ids).await?;
+
+    ctx.origin_query(&format!("insert into {table} values {inserts}"), &[])
+        .await?;
+    ctx.cdc_apply_settle().await?;
+    assert_hit_serves_origin_rows(&mut ctx, &sql, case.inserted_ids).await
 }

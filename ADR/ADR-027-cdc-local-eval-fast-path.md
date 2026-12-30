@@ -37,6 +37,9 @@ Anything else (IN lists, LIKE, subqueries, functions, joins) stays PgEval. The s
 ### Typed comparison (PGC-478, amendment)
 A `column op literal` comparison is decided by parsing both sides as the column's type (`query/typed_compare.rs`): integers and decimals as numbers, `date`, `timestamp` and `timestamptz` as values, text families as bytes. `is_simple_comparison` keeps a comparison local only when the literal parses as the type, so a spelling the parser does not handle (a month name, a zone-less `timestamptz` literal without a known session zone) falls to PgEval rather than to a byte comparison. Row text is parsed under the ISO `DateStyle` the replication session is pinned to (ADR-056).
 
+### Undecided verdict (PGC-712, amendment)
+The classifier sees a query, not the rows that will arrive, so it cannot keep every undecidable comparison off LocalEval: a row's text may be one the typed comparator does not read (a year past 9999). The evaluator therefore answers match, no match or undecided, carried through `AND`, `OR` and `NOT`, and only a no-match drops the row. An undecided row is upserted as a match is, and the cache database decides it when the query is served. A shape the compiler does not model compiles to undecided as well, so a classifier that lets one through costs cached rows, never a missing one.
+
 ## Consequences
 
 ### Positive

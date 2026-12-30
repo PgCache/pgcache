@@ -13,11 +13,10 @@
 //! Two whitelists drive different fast paths:
 //! * `cast_target_is_identity_on` — the cast is a no-op on the column's
 //!   wire-text form, so the evaluator can strip it and compare directly.
-//! * `cast_target_is_coercion_supported` + `cast_target_coerce_text` — the
-//!   cast changes the value, but the codebase knows how to apply the same
-//!   coercion locally before comparing. A cast `cast_target_compare` names
-//!   (the integers, `numeric`, `bool`) is instead compared in its own type by the
-//!   typed comparator, once `cast_target_rejects_text` has let the row by.
+//! * `cast_target_is_coercion_supported` + `cast_target_compare` — the cast
+//!   changes the value, and the typed comparator reads the row's text as
+//!   the cast's type (the integers, `numeric`, `bool`, `date`), once
+//!   `cast_target_rejects_text` has let the row by.
 
 use ecow::EcoString;
 use postgres_types::Type;
@@ -26,7 +25,6 @@ use crate::catalog::TextOrder;
 use crate::query::ast::rope::{Binary, Column, Scalar, ScalarKind, Where, WhereKind};
 use crate::query::ast::{BinaryOp, LiteralValue, ParameterNumber};
 use crate::query::decimal::Decimal;
-use crate::query::evaluate::literal_compare;
 use crate::query::resolve::BoundView;
 use crate::query::typed_compare::ColumnCompare;
 
@@ -119,49 +117,21 @@ pub fn cast_target_is_coercion_supported(target: &CastTarget, base: &Type) -> bo
 /// How a supported cast's output compares when the typed comparator reads
 /// it: a row's text cast to `numeric` is a numeric input, compared as an
 /// exact decimal (PGC-179), one cast to an integer type an integer input
-/// (PGC-653), and one cast to `bool` a boolean input, ordered `false < true`
-/// (PGC-659). `None` for a cast `cast_target_coerce_text` coerces instead.
+/// (PGC-653), one cast to `bool` a boolean input, ordered `false < true`
+/// (PGC-659), and a `timestamp`'s text cast to `date` a date input, which
+/// takes the date part. `None` for a cast the evaluator does not read.
 pub(crate) fn cast_target_compare(target: &CastTarget) -> Option<ColumnCompare> {
     let ty = match target {
         CastTarget::Numeric => &Type::NUMERIC,
         CastTarget::Int4 => &Type::INT4,
         CastTarget::Int8 => &Type::INT8,
         CastTarget::Bool => &Type::BOOL,
-        CastTarget::Text | CastTarget::Date | CastTarget::Other(_) => {
+        CastTarget::Date => &Type::DATE,
+        CastTarget::Text | CastTarget::Other(_) => {
             return None;
         }
     };
     Some(ColumnCompare::new(ty, TextOrder::Bytes))
-}
-
-/// Whether a present row value satisfies `row_text::target op value` under a
-/// coercion `cast_target_coerce_text` applies. A row the coercion cannot
-/// read never matches.
-pub(crate) fn cast_coerced_matches(
-    target: &CastTarget,
-    row_text: &str,
-    op: BinaryOp,
-    value: &LiteralValue,
-) -> bool {
-    cast_target_coerce_text(target, row_text)
-        .is_some_and(|coerced| literal_compare(&coerced, op, value))
-}
-
-/// Coerce a row's wire-text value into a typed `LiteralValue` according to
-/// the cast target: a `timestamp`'s text to its date. Returns `None` for any
-/// other target, and for text that is no timestamp.
-pub fn cast_target_coerce_text(target: &CastTarget, row_text: &str) -> Option<LiteralValue> {
-    match target {
-        CastTarget::Date => {
-            timestamp_text_to_date(row_text).map(|s| LiteralValue::String(s.into()))
-        }
-        CastTarget::Text
-        | CastTarget::Int4
-        | CastTarget::Int8
-        | CastTarget::Bool
-        | CastTarget::Numeric
-        | CastTarget::Other(_) => None,
-    }
 }
 
 /// Why the cast of `text` to `target` would fail on origin, for the types
@@ -338,43 +308,6 @@ fn braces_strip(text: &str) -> Option<&str> {
 /// group of four, before the last.
 fn uuid_hyphen_follows(hex_digits: usize) -> bool {
     hex_digits != 0 && hex_digits != 32 && hex_digits.is_multiple_of(4)
-}
-
-/// Extract the `YYYY-MM-DD` prefix of a postgres `timestamp` wire-text
-/// value. Returns the date as an owned String when the input begins with a
-/// canonical 10-char date followed by either end-of-string or a separator
-/// (` ` for date+time, `T` for ISO 8601). Returns `None` for anything else.
-fn timestamp_text_to_date(s: &str) -> Option<String> {
-    let (date_bytes, rest) = s.as_bytes().split_first_chunk::<10>()?;
-    if !is_canonical_date_prefix(date_bytes) {
-        return None;
-    }
-    match rest {
-        [] | [b' ', ..] | [b'T', ..] => {
-            let date = std::str::from_utf8(date_bytes).ok()?;
-            Some(date.to_owned())
-        }
-        _ => None,
-    }
-}
-
-/// Cheap shape check for a `YYYY-MM-DD` prefix — eight ASCII digits with two
-/// hyphens at the right positions. Doesn't validate the calendar (e.g.
-/// `2024-13-99` returns true) — that's postgres's job at registration time.
-fn is_canonical_date_prefix(date_bytes: &[u8; 10]) -> bool {
-    let [y0, y1, y2, y3, dash1, m0, m1, dash2, d0, d1] = *date_bytes;
-    let digits = [y0, y1, y2, y3, m0, m1, d0, d1];
-    dash1 == b'-' && dash2 == b'-' && digits.iter().all(u8::is_ascii_digit)
-}
-
-/// Is `s` a canonical date literal — exactly `YYYY-MM-DD`, nothing else?
-/// Used by the classifier to gate `WHERE col::date = 'literal'` shapes
-/// against literals it knows how to compare lexicographically.
-pub fn is_canonical_date_literal(s: &str) -> bool {
-    let Ok(chunk) = <&[u8; 10]>::try_from(s.as_bytes()) else {
-        return false;
-    };
-    is_canonical_date_prefix(chunk)
 }
 
 /// Parse boolean text as a *user* may have written it, by the rules of
@@ -783,7 +716,7 @@ mod tests {
         ));
         let compare = cast_target_compare(&CastTarget::Numeric).expect("numeric compares typed");
         assert_eq!(compare.kind(), ValueKind::Decimal);
-        assert_eq!(cast_target_compare(&CastTarget::Date), None);
+        assert_eq!(cast_target_compare(&CastTarget::Text), None);
 
         let modified = cast_target_from_canonical("numeric(10,2)");
         assert!(!cast_target_is_coercion_supported(&modified, &Type::TEXT));
@@ -799,7 +732,6 @@ mod tests {
         for target in [CastTarget::Int4, CastTarget::Int8] {
             let compare = cast_target_compare(&target).expect("integer casts compare typed");
             assert_eq!(compare.kind(), ValueKind::Integer);
-            assert_eq!(cast_target_coerce_text(&target, "42"), None);
         }
         let compare = cast_target_compare(&CastTarget::Int4).expect("int4 compares typed");
         let holds = |row: &str, op, value: LiteralValue| typed_compare(compare, &value, row, op);
@@ -846,7 +778,6 @@ mod tests {
     fn test_boolean_cast_compares_typed() {
         let compare = cast_target_compare(&CastTarget::Bool).expect("bool compares typed");
         assert_eq!(compare.kind(), ValueKind::Bool);
-        assert_eq!(cast_target_coerce_text(&CastTarget::Bool, "true"), None);
         let holds = |row: &str, op, value: LiteralValue| typed_compare(compare, &value, row, op);
         for row in ["true", "tru", " YES ", "on", "1"] {
             assert_eq!(cast_target_rejects_text(&CastTarget::Bool, row), None);
@@ -870,31 +801,6 @@ mod tests {
             Some(false)
         );
         assert!(cast_target_rejects_text(&CastTarget::Bool, "maybe").is_some());
-    }
-
-    /// A coerced cast compares its output with the literal; a row the
-    /// coercion cannot read never matches.
-    #[test]
-    fn test_cast_coerced_matches() {
-        let matches = |row: &str, op, value: &str| {
-            cast_coerced_matches(
-                &CastTarget::Date,
-                row,
-                op,
-                &LiteralValue::String(value.into()),
-            )
-        };
-        assert!(matches(
-            "2024-01-15 23:45:00",
-            BinaryOp::Equal,
-            "2024-01-15"
-        ));
-        assert!(matches(
-            "2024-01-15 23:45:00",
-            BinaryOp::LessThan,
-            "2024-02-01"
-        ));
-        assert!(!matches("not-a-date", BinaryOp::Equal, "2024-01-15"));
     }
 
     // ---------------------------------------------------------------
@@ -975,13 +881,6 @@ mod tests {
             &CastTarget::Text,
             &Type::TEXT
         ));
-    }
-
-    #[test]
-    fn test_coerce_text_unsupported_target_returns_none() {
-        assert_eq!(cast_target_coerce_text(&CastTarget::Text, "42"), None);
-        let other = CastTarget::Other(EcoString::from("date"));
-        assert_eq!(cast_target_coerce_text(&other, "2024-01-01"), None);
     }
 
     // ---------------------------------------------------------------
@@ -1111,6 +1010,38 @@ mod tests {
         ));
     }
 
+    /// A `timestamp`'s text cast to `date` is compared as a date by the
+    /// typed comparator: the date part of the row's text, in the years
+    /// before 1 AD and at the infinities too. A row past year 9999 is not
+    /// read.
+    #[test]
+    fn test_date_cast_compares_typed() {
+        let compare = cast_target_compare(&CastTarget::Date).expect("date compares typed");
+        assert_eq!(compare.kind(), ValueKind::Date);
+        let holds = |row: &str, op, value: &str| {
+            typed_compare(compare, &LiteralValue::String(value.into()), row, op)
+        };
+        #[rustfmt::skip]
+        let cases = [
+            ("2024-01-15 23:45:00",        BinaryOp::Equal,       "2024-01-15", Some(true)),
+            ("2024-01-15T09:00:00",        BinaryOp::Equal,       "2024-01-15", Some(true)),
+            ("2024-01-15 23:45:00.123456", BinaryOp::Equal,       "2024-01-15", Some(true)),
+            ("2024-01-15",                 BinaryOp::Equal,       "2024-01-15", Some(true)),
+            ("2024-01-15 23:45:00",        BinaryOp::LessThan,    "2024-02-01", Some(true)),
+            ("2024-03-01 00:00:00",        BinaryOp::LessThan,    "2024-02-01", Some(false)),
+            ("0044-03-15 12:00:00 BC",     BinaryOp::LessThan,    "0010-01-01", Some(true)),
+            ("0044-03-15 12:00:00 BC",     BinaryOp::Equal,       "0044-03-15", Some(false)),
+            ("infinity",                   BinaryOp::GreaterThan, "2024-01-01", Some(true)),
+            ("-infinity",                  BinaryOp::LessThan,    "2024-01-01", Some(true)),
+            ("10000-01-01 00:00:00",       BinaryOp::GreaterThan, "2024-01-01", None),
+            ("2024-01-15 23:45:00",        BinaryOp::Equal,       "2024-1-15",  None),
+        ];
+        for (row, op, value, expected) in cases {
+            assert_eq!(holds(row, op, value), expected, "{row} {op:?} {value}");
+            assert_eq!(cast_target_rejects_text(&CastTarget::Date, row), None);
+        }
+    }
+
     #[test]
     fn test_coercion_unsupported_date_on_text() {
         // Parsing arbitrary date text is bigger than the wedge intends to
@@ -1119,87 +1050,5 @@ mod tests {
             &CastTarget::Date,
             &Type::TEXT
         ));
-    }
-
-    #[test]
-    fn test_coerce_text_date_from_timestamp_with_space() {
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Date, "2024-01-15 23:45:00"),
-            Some(LiteralValue::String("2024-01-15".into()))
-        );
-    }
-
-    #[test]
-    fn test_coerce_text_date_from_timestamp_with_t_separator() {
-        // ISO 8601 with `T` separator.
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Date, "2024-01-15T09:00:00"),
-            Some(LiteralValue::String("2024-01-15".into()))
-        );
-    }
-
-    #[test]
-    fn test_coerce_text_date_from_timestamp_with_fractional_seconds() {
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Date, "2024-01-15 23:45:00.123456"),
-            Some(LiteralValue::String("2024-01-15".into()))
-        );
-    }
-
-    #[test]
-    fn test_coerce_text_date_from_bare_date() {
-        // A timestamp value can also be sent as just `YYYY-MM-DD` (midnight
-        // truncation). Accept that too.
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Date, "2024-01-15"),
-            Some(LiteralValue::String("2024-01-15".into()))
-        );
-    }
-
-    #[test]
-    fn test_coerce_text_date_rejects_non_canonical_prefix() {
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Date, "2024-1-15"),
-            None
-        );
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Date, "20240115 09:00:00"),
-            None
-        );
-    }
-
-    #[test]
-    fn test_coerce_text_date_rejects_bad_separator() {
-        // 10 chars look like a date but the 11th isn't ` ` or `T`.
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Date, "2024-01-15X09:00"),
-            None
-        );
-    }
-
-    #[test]
-    fn test_coerce_text_date_rejects_garbage() {
-        assert_eq!(cast_target_coerce_text(&CastTarget::Date, ""), None);
-        assert_eq!(
-            cast_target_coerce_text(&CastTarget::Date, "not-a-date"),
-            None
-        );
-    }
-
-    #[test]
-    fn test_is_canonical_date_literal_accepts_yyyy_mm_dd() {
-        assert!(is_canonical_date_literal("2024-01-15"));
-        assert!(is_canonical_date_literal("2024-12-31"));
-        assert!(is_canonical_date_literal("0001-01-01"));
-    }
-
-    #[test]
-    fn test_is_canonical_date_literal_rejects_non_canonical() {
-        assert!(!is_canonical_date_literal("2024-1-15"));
-        assert!(!is_canonical_date_literal("2024-01-15 "));
-        assert!(!is_canonical_date_literal("2024/01/15"));
-        assert!(!is_canonical_date_literal("01/15/2024"));
-        assert!(!is_canonical_date_literal(""));
-        assert!(!is_canonical_date_literal("2024-01-15T00:00:00"));
     }
 }

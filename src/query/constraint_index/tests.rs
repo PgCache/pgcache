@@ -1216,6 +1216,23 @@ mod point {
         assert!(found.contains(&fp(6)), "uuid in braces without hyphens");
         assert!(!found.contains(&fp(7)), "a different uuid is not returned");
 
+        // A value the column's parser does not read (a year past 9999) has
+        // no key: it reaches every entry on the column, whatever its bound.
+        idx.insert(
+            fp(8),
+            &ranges(&[lt("day", value("day", "2030-01-01 00:00"))]),
+        );
+        let far = [
+            bs("1"),
+            bs("2024-01-15 10:00:00"),
+            bs("10.5"),
+            bs("10000-01-01"),
+            bs("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+        ];
+        let found = idx.candidates_point(|c| row_value_forms(&t, ProbeRow::Complete(&far), c));
+        assert!(found.contains(&fp(3)), "a lower bound");
+        assert!(found.contains(&fp(8)), "an upper bound");
+
         // The region probe keys the new query's value the same way.
         let region = idx.candidates(&ranges(&[eq("at", value("at", "2024-01-15T10:00:00"))]));
         assert!(region.contains(&fp(1)));
@@ -1346,14 +1363,12 @@ mod point {
             [Some(ColumnRange::Unknown), None, None]
         ));
 
-        // numeric-looking-but-textual: a non-numeric text yields only String.
+        // Text the column's type does not read has no key → [Unknown].
         let bad_row = [bs("abc"), bs("bob"), bs("f")];
-        let bad = row_value_forms(&t, ProbeRow::Complete(&bad_row), "id");
-        assert!(has_str_form(&bad, "abc"));
-        assert!(!bad.iter().flatten().any(|r| matches!(
-            r,
-            ColumnRange::Equal(ConstraintValue::Raw(LiteralValue::Float(_)))
-        )));
+        assert!(matches!(
+            row_value_forms(&t, ProbeRow::Complete(&bad_row), "id"),
+            [Some(ColumnRange::Unknown), None, None]
+        ));
     }
 
     #[test]

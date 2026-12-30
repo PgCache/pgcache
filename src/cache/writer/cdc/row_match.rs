@@ -4,16 +4,15 @@ use crate::cache::update_query::{ColumnChange, OrderByKey, RowChanges, UpdateQue
 use crate::catalog::{ColumnMetadata, TableMetadata};
 use crate::pg::protocol::ByteString;
 use crate::query::ast::BinaryOp;
-use crate::query::cast::{cast_coerced_matches, cast_target_compare, cast_target_rejects_text};
+use crate::query::cast::{cast_target_compare, cast_target_rejects_text};
 use crate::query::constraints::{ColumnConstraintKind, NullTest, TableConstraint};
 use crate::query::typed_compare::ColumnCompare;
 
 /// Check that every filter of an update query's reference matches
 /// `row_data`. True when there are none (a full-scan reference).
 ///
-/// A CastComparison coerces the row's wire text and compares the result
-/// (`cast_coerced_matches`), or compares it in the cast's own type; a
-/// coercion failure is a non-match (the row would have errored at origin).
+/// A CastComparison compares the row's wire text in the cast's own type; a
+/// row the cast rejects is a non-match (it would have errored at origin).
 pub(super) fn row_constraints_match(
     filters: &[TableConstraint],
     table_metadata: &TableMetadata,
@@ -108,17 +107,12 @@ fn constraint_value_matches(
                 .unwrap_or(true)
         }),
         ColumnConstraintKind::CastComparison { cast, op, value } => {
-            match cast_target_compare(cast) {
-                // The cast's output compared in its own type (`::numeric`,
-                // `::int4`); a row the cast rejects raises on origin.
-                Some(compare) => {
-                    cast_target_rejects_text(cast, row_str).is_none()
-                        && value.row_compare(compare, row_str, *op).unwrap_or(true)
-                }
-                None => value
-                    .as_raw()
-                    .is_none_or(|literal| cast_coerced_matches(cast, row_str, *op, literal)),
-            }
+            // The cast's output compared in its own type (`::numeric`,
+            // `::int4`, `::date`); a row the cast rejects raises on origin.
+            cast_target_compare(cast).is_none_or(|compare| {
+                cast_target_rejects_text(cast, row_str).is_none()
+                    && value.row_compare(compare, row_str, *op).unwrap_or(true)
+            })
         }
         ColumnConstraintKind::NullTest(test) => *test == NullTest::IsNotNull,
     }
@@ -238,7 +232,7 @@ pub(super) fn update_query_matches_locally(
     // `compiled_where` is built from this query's WHERE at registration (PGC-339).
     match &update_query.compiled_where {
         None => true,
-        Some(predicate) => predicate.eval(row_data),
+        Some(predicate) => predicate.eval(row_data).admits(),
     }
 }
 

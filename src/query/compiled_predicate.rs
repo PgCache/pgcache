@@ -1,63 +1,110 @@
 //! Compiled WHERE predicate for the LocalEval CDC membership hot path (PGC-339).
 //!
-//! `where_expr_evaluate` walks the resolved WHERE AST per CDC row per candidate
-//! query, re-destructuring each fixed comparison via `canonicalize_comparison`
-//! and dereferencing the boxed AST + column metadata every time. For a registered
-//! query that work is constant — only the row value changes. `CompiledPredicate`
-//! hoists it to registration: the column position, in-table flag, cast target,
-//! operator, and literal are resolved once into a flat node, leaving only the
-//! row-value lookup + compare per row. The comparison semantics are unchanged —
-//! leaves reuse `typed_compare` / `cast_target_coerce_text` /
-//! `literal_compare`, so a compiled predicate evaluates identically to
-//! `where_expr_evaluate` for the expression it was compiled from.
+//! What a registered query's WHERE needs from a CDC row is constant but for
+//! the row's values, so `CompiledPredicate` resolves it once at
+//! registration: the column position, cast target, operator and parsed
+//! literal sit in a flat node, leaving the row-value lookup and compare per
+//! row. Leaves compare through `typed_compare`.
 
 use crate::pg::protocol::ByteString;
 use crate::query::ast::rope::{ScalarKind, Where, WhereKind};
-use crate::query::ast::{BinaryOp, LiteralValue, UnaryOp};
+use crate::query::ast::{BinaryOp, LiteralValue, NodeId, UnaryOp};
 use crate::query::cast::{
-    CastTarget, cast_coerced_matches, cast_target_compare, cast_target_rejects_text,
+    CastTarget, cast_target_compare, cast_target_is_coercion_supported, cast_target_rejects_text,
     comparison_canonicalize,
 };
 use crate::query::resolve::ResolvedQuery;
-use crate::query::typed_compare::{ColumnCompare, TypedLiteral};
+use crate::query::typed_compare::{ColumnCompare, TypedLiteral, ValueKind};
 
-/// Pre-canonicalized form of a LocalEval WHERE clause. Built once at registration
-/// from a `ResolvedWhereExpr`; evaluated per CDC row. A total mapping of every
-/// shape `where_expr_evaluate` accepts — unsupported shapes compile to
-/// `ConstFalse`, mirroring its `_ => false` / Like arms.
+/// What a compiled predicate says of one row. `NoMatch` alone drops a row
+/// from a cached result, so it is said only where the predicate is not true
+/// of the row at origin, and `Match` only where it is not false; negation
+/// keeps both. `Undecided` claims nothing: the row, the literal or the
+/// shape is one the evaluator does not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Match,
+    NoMatch,
+    Undecided,
+}
+
+impl Verdict {
+    fn of(holds: bool) -> Self {
+        if holds { Self::Match } else { Self::NoMatch }
+    }
+
+    /// Whether the row may be in the result. An undecided row is admitted:
+    /// the cache database re-runs the predicate when it serves.
+    pub fn admits(self) -> bool {
+        self != Self::NoMatch
+    }
+
+    fn and(self, other: impl FnOnce() -> Self) -> Self {
+        match self {
+            Self::NoMatch => Self::NoMatch,
+            Self::Match => other(),
+            Self::Undecided => match other() {
+                Self::NoMatch => Self::NoMatch,
+                Self::Match | Self::Undecided => Self::Undecided,
+            },
+        }
+    }
+
+    fn or(self, other: impl FnOnce() -> Self) -> Self {
+        match self {
+            Self::Match => Self::Match,
+            Self::NoMatch => other(),
+            Self::Undecided => match other() {
+                Self::Match => Self::Match,
+                Self::NoMatch | Self::Undecided => Self::Undecided,
+            },
+        }
+    }
+
+    fn not(self) -> Self {
+        match self {
+            Self::Match => Self::NoMatch,
+            Self::NoMatch => Self::Match,
+            Self::Undecided => Self::Undecided,
+        }
+    }
+}
+
+/// Pre-canonicalized form of a LocalEval WHERE clause. Built once at
+/// registration; evaluated per CDC row. A total mapping: a shape the
+/// evaluator does not read compiles to `Const(Verdict::Undecided)`.
 #[derive(Debug, Clone)]
 pub enum CompiledPredicate {
     And(Box<CompiledPredicate>, Box<CompiledPredicate>),
     Or(Box<CompiledPredicate>, Box<CompiledPredicate>),
     Not(Box<CompiledPredicate>),
-    /// IS [NOT] NULL / IS [NOT] TRUE / IS [NOT] FALSE. `col` is the row position
-    /// of the inner column when it is an in-table `Scalar(Column)`; `None`
-    /// otherwise — the inner value is then unconditionally absent, matching
-    /// `unary_expr_evaluate`'s `Some(Scalar(Column))`-only value lookup.
+    /// IS [NOT] NULL / IS [NOT] TRUE / IS [NOT] FALSE of the column at row
+    /// position `col`, and a bare boolean column, which is its `IS TRUE`
+    /// wherever a verdict is read.
     NullCheck {
         op: UnaryOp,
-        col: Option<usize>,
+        col: usize,
     },
-    /// `column op literal`, canonical (column-on-LHS) form. `in_table` is the
-    /// `col.table == table_name` test resolved at build time.
+    /// `column op literal` of a column of the row's table, canonical
+    /// (column-on-LHS) form.
     Compare {
         col: usize,
-        in_table: bool,
         target: Option<CastTarget>,
         op: BinaryOp,
         value: LiteralValue,
-        /// `value` parsed once for the uncast comparison against each row's
-        /// text: as the column's type, or the cast's where the typed
-        /// comparator reads its output (`cast_target_compare`).
+        /// `value` parsed once for the comparison against each row's text:
+        /// as the column's type, or the cast's (`cast_target_compare`).
         literal: TypedLiteral,
     },
-    /// Any shape `where_expr_evaluate` decides `false` for without inspecting the
-    /// row: Like-family, Multi, Subquery, a bare Scalar leaf, or a comparison
-    /// that does not canonicalize to `column op literal`.
-    ConstFalse,
+    /// The same for every row: a boolean literal's value, or `Undecided`
+    /// for Like-family, Multi, Subquery, a column of another table, and any
+    /// other shape or cast the evaluator does not read.
+    Const(Verdict),
 }
 
 impl CompiledPredicate {
+    const UNDECIDED: Self = Self::Const(Verdict::Undecided);
+
     /// Compile a WHERE expression of `bound` for rows of `table_name`. Total —
     /// every input maps to a node.
     pub fn compile(bound: &ResolvedQuery, expr: Where<'_>, table_name: &str) -> Self {
@@ -79,27 +126,27 @@ impl CompiledPredicate {
                 | BinaryOp::GreaterThanOrEqual => {
                     let compare = comparison_canonicalize(bound.view(), binary).and_then(
                         |(column, target, op, value)| {
-                            // No row matches a value that is not there yet.
                             let value = value.literal()?;
-                            let binding = bound.column_binding_at(column.id())?;
-                            let table = bound.column_table_at(column.id())?;
+                            let col = column_position(bound, column.id(), table_name)?;
                             let metadata = bound.column_metadata_at(column.id())?;
+                            let compare = match target {
+                                Some(target) => {
+                                    cast_target_is_coercion_supported(target, &metadata.data_type)
+                                        .then(|| cast_target_compare(target))
+                                        .flatten()?
+                                }
+                                None => ColumnCompare::of_column(metadata),
+                            };
                             Some(Self::Compare {
-                                col: binding.position.index(),
-                                in_table: table.name.as_str() == table_name,
+                                col,
                                 target: target.cloned(),
                                 op,
-                                literal: TypedLiteral::new(
-                                    target
-                                        .and_then(cast_target_compare)
-                                        .unwrap_or_else(|| ColumnCompare::of_column(metadata)),
-                                    value,
-                                ),
+                                literal: TypedLiteral::new(compare, value),
                                 value: value.clone(),
                             })
                         },
                     );
-                    compare.unwrap_or(Self::ConstFalse)
+                    compare.unwrap_or(Self::UNDECIDED)
                 }
                 BinaryOp::Like
                 | BinaryOp::ILike
@@ -110,7 +157,7 @@ impl CompiledPredicate {
                 | BinaryOp::NotRegexMatch
                 | BinaryOp::NotRegexIMatch
                 | BinaryOp::IsDistinctFrom
-                | BinaryOp::IsNotDistinctFrom => Self::ConstFalse,
+                | BinaryOp::IsNotDistinctFrom => Self::UNDECIDED,
             },
             WhereKind::Unary(unary) => match unary.op() {
                 UnaryOp::Not => Self::Not(Box::new(Self::compile(bound, unary.expr(), table_name))),
@@ -119,91 +166,132 @@ impl CompiledPredicate {
                 | UnaryOp::IsTrue
                 | UnaryOp::IsNotTrue
                 | UnaryOp::IsFalse
-                | UnaryOp::IsNotFalse) => Self::NullCheck {
-                    op,
-                    col: column_position(bound, unary.expr(), table_name),
-                },
+                | UnaryOp::IsNotFalse) => operand_column_position(bound, unary.expr(), table_name)
+                    .map_or(Self::UNDECIDED, |col| Self::NullCheck { op, col }),
             },
-            WhereKind::Scalar(_) | WhereKind::Multi(_) | WhereKind::Subquery(_) => Self::ConstFalse,
+            WhereKind::Scalar(scalar) => match scalar.kind() {
+                ScalarKind::Column(column) => {
+                    boolean_column_position(bound, column.id(), table_name).map_or(
+                        Self::UNDECIDED,
+                        |col| Self::NullCheck {
+                            op: UnaryOp::IsTrue,
+                            col,
+                        },
+                    )
+                }
+                ScalarKind::Literal(literal) => match literal.value() {
+                    LiteralValue::Boolean(holds) => Self::Const(Verdict::of(*holds)),
+                    LiteralValue::Null
+                    | LiteralValue::NullWithCast(_)
+                    | LiteralValue::String(_)
+                    | LiteralValue::StringWithCast(..)
+                    | LiteralValue::Integer(_)
+                    | LiteralValue::Numeric(_)
+                    | LiteralValue::Float(_)
+                    | LiteralValue::SessionTerm(_)
+                    | LiteralValue::Array(..) => Self::UNDECIDED,
+                },
+                ScalarKind::Placeholder(_)
+                | ScalarKind::Function(_)
+                | ScalarKind::TypeCast(_)
+                | ScalarKind::Case(_)
+                | ScalarKind::Operator(_)
+                | ScalarKind::Subquery(_)
+                | ScalarKind::Array(_) => Self::UNDECIDED,
+            },
+            WhereKind::Multi(_) | WhereKind::Subquery(_) => Self::UNDECIDED,
         }
     }
 
-    /// Evaluate against a single row. Identical result to
-    /// `where_expr_evaluate(expr, row_data, table_name)` for the `expr` this was
-    /// compiled from.
-    pub fn eval(&self, row_data: &[Option<ByteString>]) -> bool {
+    /// What the predicate says of a single row.
+    pub fn eval(&self, row_data: &[Option<ByteString>]) -> Verdict {
         match self {
-            Self::And(l, r) => l.eval(row_data) && r.eval(row_data),
-            Self::Or(l, r) => l.eval(row_data) || r.eval(row_data),
-            Self::Not(inner) => !inner.eval(row_data),
+            Self::And(l, r) => l.eval(row_data).and(|| r.eval(row_data)),
+            Self::Or(l, r) => l.eval(row_data).or(|| r.eval(row_data)),
+            Self::Not(inner) => inner.eval(row_data).not(),
             Self::NullCheck { op, col } => {
-                let value = col.and_then(|pos| row_data.get(pos).and_then(|v| v.as_deref()));
+                // A row narrower than the table does not carry the column.
+                let Some(value) = row_data.get(*col) else {
+                    return Verdict::Undecided;
+                };
+                let value = value.as_deref();
                 match op {
-                    UnaryOp::IsNull => value.is_none(),
-                    UnaryOp::IsNotNull => value.is_some(),
-                    UnaryOp::IsTrue => matches!(value, Some("t" | "true")),
-                    UnaryOp::IsNotTrue => !matches!(value, Some("t" | "true")),
-                    UnaryOp::IsFalse => matches!(value, Some("f" | "false")),
-                    UnaryOp::IsNotFalse => !matches!(value, Some("f" | "false")),
+                    UnaryOp::IsNull => Verdict::of(value.is_none()),
+                    UnaryOp::IsNotNull => Verdict::of(value.is_some()),
+                    UnaryOp::IsTrue => Verdict::of(matches!(value, Some("t" | "true"))),
+                    UnaryOp::IsNotTrue => Verdict::of(!matches!(value, Some("t" | "true"))),
+                    UnaryOp::IsFalse => Verdict::of(matches!(value, Some("f" | "false"))),
+                    UnaryOp::IsNotFalse => Verdict::of(!matches!(value, Some("f" | "false"))),
                     // `Not` compiles to `CompiledPredicate::Not`, never NullCheck.
-                    UnaryOp::Not => false,
+                    UnaryOp::Not => Verdict::Undecided,
                 }
             }
             Self::Compare {
                 col,
-                in_table,
                 target,
                 op,
                 value,
                 literal,
-            } => {
-                if !in_table {
-                    return false; // column belongs to another table (NotInTable)
-                }
-                match row_data.get(*col) {
-                    None => false, // position past row end (NotInTable)
-                    Some(None) => {
-                        // row value is NULL: only `col = NULL` with no cast matches,
-                        // mirroring `expr_comparison_evaluate`'s Null arm.
-                        target.is_none()
-                            && matches!(op, BinaryOp::Equal)
-                            && matches!(value, LiteralValue::Null)
+            } => match row_data.get(*col) {
+                None => Verdict::Undecided,
+                // A NULL row value satisfies no comparison; `col = NULL`
+                // with no cast is kept as a match, which is never false.
+                Some(None) => Verdict::of(
+                    target.is_none()
+                        && matches!(op, BinaryOp::Equal)
+                        && matches!(value, LiteralValue::Null),
+                ),
+                Some(Some(bytes)) => {
+                    let row_str = bytes.as_str();
+                    // A row the cast rejects raises on origin.
+                    if target
+                        .as_ref()
+                        .is_some_and(|target| cast_target_rejects_text(target, row_str).is_some())
+                    {
+                        return Verdict::NoMatch;
                     }
-                    Some(Some(bytes)) => {
-                        let row_str = bytes.as_str();
-                        match target {
-                            Some(target) if cast_target_compare(target).is_none() => {
-                                cast_coerced_matches(target, row_str, *op, value)
-                            }
-                            // A row the cast rejects raises on origin.
-                            Some(target) if cast_target_rejects_text(target, row_str).is_some() => {
-                                false
-                            }
-                            Some(_) | None => literal.row_compare(row_str, *op).unwrap_or(false),
-                        }
-                    }
+                    literal
+                        .row_compare(row_str, *op)
+                        .map_or(Verdict::Undecided, Verdict::of)
                 }
-            }
-            Self::ConstFalse => false,
+            },
+            Self::Const(verdict) => *verdict,
         }
     }
 }
 
-/// Row position of `expr` when it is an in-table bare column reference, matching
-/// the value `unary_expr_evaluate` reads for IS NULL/TRUE/FALSE checks: `None`
-/// for any non-column inner, or a column belonging to another table.
-fn column_position(bound: &ResolvedQuery, expr: Where<'_>, table_name: &str) -> Option<usize> {
+/// Row position of the column at `id` when it belongs to `table_name`.
+fn column_position(bound: &ResolvedQuery, id: NodeId, table_name: &str) -> Option<usize> {
+    let table = bound.column_table_at(id)?;
+    if table.name.as_str() != table_name {
+        return None;
+    }
+    Some(bound.column_binding_at(id)?.position.index())
+}
+
+/// Row position of `expr` when it is a bare column of `table_name`: the
+/// operand an IS NULL/TRUE/FALSE check reads.
+fn operand_column_position(
+    bound: &ResolvedQuery,
+    expr: Where<'_>,
+    table_name: &str,
+) -> Option<usize> {
     let WhereKind::Scalar(scalar) = expr.kind() else {
         return None;
     };
     let ScalarKind::Column(column) = scalar.kind() else {
         return None;
     };
-    let table = bound.column_table_at(column.id())?;
-    if table.name.as_str() != table_name {
-        return None;
-    }
-    Some(bound.column_binding_at(column.id())?.position.index())
+    column_position(bound, column.id(), table_name)
+}
+
+/// Row position of the column at `id` when it is a boolean of `table_name`:
+/// one that stands as a predicate by itself.
+fn boolean_column_position(bound: &ResolvedQuery, id: NodeId, table_name: &str) -> Option<usize> {
+    let metadata = bound.column_metadata_at(id)?;
+    (ValueKind::of_type(&metadata.data_type) == ValueKind::Bool)
+        .then(|| column_position(bound, id, table_name))
+        .flatten()
 }
 
 #[cfg(test)]
@@ -306,8 +394,8 @@ mod tests {
         values.iter().map(|v| v.map(ByteString::from)).collect()
     }
 
-    /// `predicate` over a `test_table` row `[id, name, active, price]`.
-    fn matches(predicate: &str, values: &[Option<&str>]) -> bool {
+    /// What `predicate` says of a `test_table` row `[id, name, active, price]`.
+    fn verdict(predicate: &str, values: &[Option<&str>]) -> Verdict {
         compiled(
             &format!("SELECT * FROM test_table WHERE {predicate}"),
             "test_table",
@@ -315,13 +403,33 @@ mod tests {
         .eval(&row(values))
     }
 
-    /// `predicate` over a `ts_table` row `[id, name, created_at, received_at]`.
-    fn ts_matches(predicate: &str, values: &[Option<&str>]) -> bool {
+    /// What `predicate` says of a `ts_table` row
+    /// `[id, name, created_at, received_at]`.
+    fn ts_verdict(predicate: &str, values: &[Option<&str>]) -> Verdict {
         compiled(
             &format!("SELECT * FROM ts_table WHERE {predicate}"),
             "ts_table",
         )
         .eval(&row(values))
+    }
+
+    /// A verdict the predicate decides, as whether it matches.
+    fn decided(verdict: Verdict, predicate: &str) -> bool {
+        match verdict {
+            Verdict::Match => true,
+            Verdict::NoMatch => false,
+            Verdict::Undecided => panic!("undecided: {predicate}"),
+        }
+    }
+
+    /// Whether `predicate`, which decides, matches a `test_table` row.
+    fn matches(predicate: &str, values: &[Option<&str>]) -> bool {
+        decided(verdict(predicate, values), predicate)
+    }
+
+    /// Whether `predicate`, which decides, matches a `ts_table` row.
+    fn ts_matches(predicate: &str, values: &[Option<&str>]) -> bool {
+        decided(ts_verdict(predicate, values), predicate)
     }
 
     const JOHN: &[Option<&str>] = &[Some("1"), Some("john"), Some("true")];
@@ -379,18 +487,97 @@ mod tests {
         }
     }
 
-    /// Shapes the compiler cannot decide never match: the CDC path then
-    /// asks the cache database.
+    /// A shape the compiler does not read is undecided for every row, so
+    /// it never drops one, under a negation either.
     #[test]
-    fn test_undecidable_shapes_never_match() {
-        for predicate in ["upper(name)", "name LIKE 'j%'", "id", "id IN (1, 2)"] {
-            assert!(!matches(predicate, JOHN), "{predicate}");
+    fn test_unread_shapes_are_undecided() {
+        for predicate in [
+            "upper(name)",
+            "name LIKE 'j%'",
+            "id",
+            "id IN (1, 2)",
+            "NOT (name LIKE 'j%')",
+            "NOT id",
+            "id = $1",
+            "active::text = 'true'",
+        ] {
+            assert_eq!(verdict(predicate, JOHN), Verdict::Undecided, "{predicate}");
         }
+    }
+
+    /// A row the comparator cannot read (a year past 9999) leaves its
+    /// comparison undecided. The connectives carry that as far as the
+    /// other operand lets it stand, and only a decided no-match drops the
+    /// row.
+    #[test]
+    fn test_undecided_comparison_through_connectives() {
+        const UNREAD: &str = "created_at > '2024-01-01'";
+        let far = [Some("1"), Some("alice"), Some("10000-01-01 00:00:00"), None];
+        #[rustfmt::skip]
+        let cases = [
+            ("alone",                     UNREAD.to_owned(),                          Verdict::Undecided),
+            ("negated",                   format!("NOT ({UNREAD})"),                  Verdict::Undecided),
+            ("AND a match",               format!("{UNREAD} AND id = 1"),             Verdict::Undecided),
+            ("AND a no-match",            format!("{UNREAD} AND id = 2"),             Verdict::NoMatch),
+            ("a no-match AND",            format!("id = 2 AND {UNREAD}"),             Verdict::NoMatch),
+            ("OR a match",                format!("{UNREAD} OR id = 1"),              Verdict::Match),
+            ("a match OR",                format!("id = 1 OR {UNREAD}"),              Verdict::Match),
+            ("OR a no-match",             format!("{UNREAD} OR id = 2"),              Verdict::Undecided),
+            ("negated AND a match",       format!("NOT ({UNREAD}) AND id = 1"),       Verdict::Undecided),
+            ("negated OR of a no-match",  format!("NOT ({UNREAD} OR id = 2)"),        Verdict::Undecided),
+            ("negated OR of a match",     format!("NOT ({UNREAD} OR id = 1)"),        Verdict::NoMatch),
+        ];
+        for (label, predicate, expected) in cases {
+            let verdict = ts_verdict(&predicate, &far);
+            assert_eq!(verdict, expected, "{label}");
+            assert_eq!(verdict.admits(), expected != Verdict::NoMatch, "{label}");
+        }
+    }
+
+    /// A bare boolean column is its own predicate, true where the column
+    /// is, and a boolean literal a constant.
+    #[test]
+    fn test_bare_boolean_operand_cases() {
+        let active = |value: Option<&'static str>| [Some("1"), Some("john"), value];
+        #[rustfmt::skip]
+        let cases = [
+            ("column of t",               "active",                Some("t"), true),
+            ("column of f",               "active",                Some("f"), false),
+            ("column of NULL",            "active",                None,      false),
+            ("NOT column of f",           "NOT active",            Some("f"), true),
+            ("NOT column of t",           "NOT active",            Some("t"), false),
+            ("column AND a match",        "active AND id = 1",     Some("t"), true),
+            ("column AND a no-match",     "active AND id = 2",     Some("t"), false),
+            ("false column AND a match",  "active AND id = 1",     Some("f"), false),
+            ("NOT column AND a match",    "NOT active AND id = 1", Some("f"), true),
+            ("column OR a no-match",      "active OR id = 2",      Some("t"), true),
+            ("true AND a match",          "true AND id = 1",       Some("t"), true),
+            ("true AND a no-match",       "true AND id = 2",       Some("t"), false),
+            ("false OR a match",          "false OR id = 1",       Some("t"), true),
+            ("false AND a match",         "false AND id = 1",      Some("t"), false),
+        ];
+        for (label, predicate, value, expected) in cases {
+            assert_eq!(matches(predicate, &active(value)), expected, "{label}");
+        }
+    }
+
+    /// A row that does not reach a column says nothing of it.
+    #[test]
+    fn test_row_without_the_column_is_undecided() {
+        let narrow = [Some("1"), Some("john")];
+        for predicate in ["price < 5", "active IS NULL", "active", "NOT active"] {
+            assert_eq!(
+                verdict(predicate, &narrow),
+                Verdict::Undecided,
+                "{predicate}"
+            );
+        }
+        assert_eq!(verdict("id = 2 AND price < 5", &narrow), Verdict::NoMatch);
     }
 
     /// An identity cast (`::text` on text or integer columns) reads the
     /// wire text as is; on a bool column it is not identity (`t` vs
-    /// `true`) and stays opaque.
+    /// `true`) and is left to the cache database.
     #[test]
     fn test_identity_text_cast_cases() {
         #[rustfmt::skip]
@@ -398,7 +585,6 @@ mod tests {
             ("text column matches",      "name::text = 'john'",   &[Some("1"), Some("john"), Some("true")][..],  true),
             ("text column differs",      "name::text = 'john'",   &[Some("1"), Some("alice"), Some("true")][..], false),
             ("int column matches",       "id::text = '42'",       &[Some("42"), Some("john"), Some("true")][..], true),
-            ("bool column is opaque",    "active::text = 'true'", &[Some("1"), Some("john"), Some("t")][..],     false),
             ("cast on the right",        "'john' = name::text",   &[Some("1"), Some("john"), Some("true")][..],  true),
         ];
         for (label, predicate, values, expected) in cases {
@@ -494,9 +680,10 @@ mod tests {
         ));
     }
 
-    /// `timestamp::date op 'YYYY-MM-DD'` compares by calendar day. A
-    /// timestamptz column, a non-canonical spelling, a non-string literal
-    /// or a cast on the literal stay on PgEval.
+    /// `timestamp::date op literal` compares by calendar day, in the years
+    /// and at the infinities a date holds. A row past year 9999 is not
+    /// read. A timestamptz column, a spelling the date parser does not
+    /// read, a non-string literal or a cast on the literal stay on PgEval.
     #[test]
     fn test_timestamp_to_date_coercion_cases() {
         let at = |created: &'static str| [Some("1"), Some("alice"), Some(created), None];
@@ -506,10 +693,39 @@ mod tests {
             ("next day",            "created_at::date = '2024-01-16'",        at("2024-01-15 23:45:00"), false),
             ("chronological",       "created_at::date > '2024-01-31'",        at("2024-03-15 09:00:00"), true),
             ("literal first",       "'2024-01-01' < created_at::date",        at("2024-03-15 09:00:00"), true),
+            ("fractional seconds",  "created_at::date = '2024-01-15'",        at("2024-01-15 23:45:00.123456"), true),
+            ("literal with a time", "created_at::date = '2024-01-15 10:00'",  at("2024-01-15 23:45:00"), true),
+            ("BC row is before",    "created_at::date < '0010-01-01'",        at("0044-03-15 12:00:00 BC"), true),
+            ("BC row is not AD",    "created_at::date = '0044-03-15'",        at("0044-03-15 12:00:00 BC"), false),
+            ("BC literal",          "created_at::date = '0044-03-15 BC'",     at("0044-03-15 12:00:00 BC"), true),
+            ("infinity is after",   "created_at::date > '2024-01-01'",        at("infinity"),            true),
+            ("-infinity is before", "created_at::date < '2024-01-01'",        at("-infinity"),           true),
+            ("-infinity not after", "created_at::date > '2024-01-01'",        at("-infinity"),           false),
         ];
         for (label, predicate, values, expected) in cases {
             assert_eq!(ts_matches(predicate, &values), expected, "{label}");
         }
+        assert_eq!(
+            ts_verdict(
+                "created_at::date > '2024-01-01'",
+                &at("10000-01-01 00:00:00")
+            ),
+            Verdict::Undecided
+        );
+        // The classifier keeps a timestamptz column's `::date` on PgEval; a
+        // predicate compiled for one anyway decides nothing.
+        assert_eq!(
+            ts_verdict(
+                "received_at::date = '2024-01-15'",
+                &[
+                    Some("1"),
+                    Some("alice"),
+                    None,
+                    Some("2024-01-15 23:45:00+00")
+                ]
+            ),
+            Verdict::Undecided
+        );
         #[rustfmt::skip]
         let classified = [
             ("timestamp to date",       "SELECT * FROM ts_table WHERE created_at::date = '2024-01-15'",  true),
@@ -554,14 +770,18 @@ mod tests {
         assert!(matches("price > 50.0", &priced));
     }
 
-    /// A column of another table never matches a comparison, and reads as
-    /// NULL for IS NULL, so a one-table row cannot satisfy a join row test.
+    /// A row of one table says nothing of another table's column.
     #[test]
-    fn test_cross_table_column_cases() {
+    fn test_cross_table_column_is_undecided() {
         let sql =
             |predicate: &str| format!("SELECT * FROM test_table, other_table WHERE {predicate}");
-        assert!(!compiled(&sql("other_table.id = 1"), "test_table").eval(&row(JOHN)));
-        assert!(compiled(&sql("other_table.id IS NULL"), "test_table").eval(&row(JOHN)));
+        for predicate in ["other_table.id = 1", "other_table.id IS NULL"] {
+            assert_eq!(
+                compiled(&sql(predicate), "test_table").eval(&row(JOHN)),
+                Verdict::Undecided,
+                "{predicate}"
+            );
+        }
     }
 
     /// What the compiled predicate decides, as the registration classifier
