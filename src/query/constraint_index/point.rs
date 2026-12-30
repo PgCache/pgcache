@@ -79,8 +79,8 @@ impl<'a> ProbeRow<'a> {
 
 /// Coerce a CDC row's value for `column` into the point-probe forms: every
 /// keyable interpretation of the wire text, as `Equal` ranges. A present
-/// value always yields its lexical `String` form, plus a `Float` form when it
-/// parses numerically and a `Boolean` form when it is `t`/`f`. Probing all
+/// value its column's kind reads yields its lexical `String` form, plus a
+/// typed or `Float` form and a `Boolean` form when it is `t`/`f`. Probing all
 /// forms (unioned) is what keeps the probe correct regardless of how the
 /// matching entry's literal was typed — a numeric column can hold a
 /// `String`-keyed entry via an identity `::text` cast (`val::text = '42'`
@@ -90,8 +90,9 @@ impl<'a> ProbeRow<'a> {
 /// A known SQL NULL yields `[Null]`: no comparison holds on it, so it
 /// reaches only the entries no comparison placed (`IS NULL`, a cast, an
 /// unkeyable literal). A column the image does not know, or the table does
-/// not have, yields `[Unknown]` — a wildcard that matches every entry
-/// constraining the column (conservative, never under-returns). The forms
+/// not have, or a value its kind's parser does not read, yields `[Unknown]`
+/// — a wildcard that matches every entry constraining the column
+/// (conservative, never under-returns). The forms
 /// mirror the row-text comparator's row interpretation, so the precise check
 /// downstream agrees.
 pub(crate) fn row_value_forms(
@@ -123,8 +124,6 @@ pub(crate) fn row_value_forms(
         | ValueKind::Date
         | ValueKind::Timestamp
         | ValueKind::TimestampTz => {
-            // Text the kind's parser does not read has no key to probe by:
-            // the value is as good as unknown.
             let Some(key) = wire_text_index_key(kind, text) else {
                 return [Some(ColumnRange::Unknown), None, None];
             };

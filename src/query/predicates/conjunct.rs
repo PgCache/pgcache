@@ -157,7 +157,7 @@ fn comparison_constraint_form(
     }
 }
 
-/// `column op value`, `column::cast op value` under a supported coercion,
+/// `column op value`, `column::cast op value` under a supported cast,
 /// or `column = column`.
 fn comparison_form(bound: BoundView<'_>, binary: Binary<'_>) -> ConjunctForm {
     if let Some((column, target, op, value)) = comparison_canonicalize(bound, binary) {

@@ -474,8 +474,8 @@ mod tests {
         assert!(!constraint_matches(id_equals(2), &row(Some("alice"), None)));
     }
 
-    // PGC-182: CastComparison constraints must coerce the row's wire-text via
-    // the cast target before comparing.
+    // PGC-182: a CastComparison constraint compares the row's wire text as
+    // the cast's type.
 
     #[test]
     fn test_cast_comparison_int4_matches_when_coerced_value_equal() {

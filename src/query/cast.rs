@@ -1,7 +1,7 @@
 #![allow(clippy::wildcard_enum_match_arm)]
 
-//! TypeCast target representation, identity-cast classification, and
-//! text-to-typed coercion.
+//! TypeCast target representation, identity-cast classification, and the
+//! value-changing casts the typed comparator reads.
 //!
 //! `CastTarget` is the typed form of the canonical string produced by
 //! `query::ast::convert::type_name_render`. Storing it as an enum lets the
@@ -96,8 +96,9 @@ pub fn cast_target_is_identity_on(target: &CastTarget, base: &Type) -> bool {
     }
 }
 
-/// Is `column::target` a cast the local evaluator applies for a column whose
-/// base type is `base`? Used by the classifier to decide LocalEval vs PgEval
+/// Is `column::target` a value-changing cast the local evaluator reads for a
+/// column whose base type is `base`, by comparing the row's text as the
+/// cast's type? Used by the classifier to decide LocalEval vs PgEval
 /// — non-identity casts that aren't whitelisted here must keep falling
 /// through to PgEval.
 ///
@@ -805,7 +806,7 @@ mod tests {
 
     // ---------------------------------------------------------------
     // PGC-178: int4 / int8 cast targets — canonical mapping, deparse,
-    // self-identity, and text-coercion.
+    // self-identity, and the supported-cast gate.
     // ---------------------------------------------------------------
 
     #[test]
@@ -844,8 +845,8 @@ mod tests {
 
     #[test]
     fn test_identity_int4_on_text_column_rejected() {
-        // text → int4 is a coercion, not identity; handled by the coercion
-        // path, not by stripping.
+        // text → int4 changes the value: it is compared as an integer, not
+        // stripped.
         assert!(!cast_target_is_identity_on(&CastTarget::Int4, &Type::TEXT));
     }
 
@@ -875,8 +876,8 @@ mod tests {
 
     #[test]
     fn test_coercion_unsupported_text_target() {
-        // ::text is handled by identity-strip, not by coercion. The coercion
-        // API explicitly rejects it so the classifier doesn't double-route.
+        // ::text is stripped as an identity cast. The supported-cast gate
+        // rejects it so the classifier doesn't route it twice.
         assert!(!cast_target_is_coercion_supported(
             &CastTarget::Text,
             &Type::TEXT
@@ -885,7 +886,7 @@ mod tests {
 
     // ---------------------------------------------------------------
     // PGC-181: ::bool cast target — canonical mapping, deparse,
-    // self-identity, coercion-supported gate, and text-to-bool coercion.
+    // self-identity, the supported-cast gate, and text compared as a boolean.
     // ---------------------------------------------------------------
 
     #[test]
@@ -906,8 +907,8 @@ mod tests {
 
     #[test]
     fn test_identity_bool_on_text_column_rejected() {
-        // text→bool is a coercion, not identity (text "t" → bool true, but
-        // text "true" → bool true also — different bytes, same logical value).
+        // text→bool is not identity (text "t" → bool true, but text "true"
+        // → bool true also — different bytes, same logical value).
         assert!(!cast_target_is_identity_on(&CastTarget::Bool, &Type::TEXT));
     }
 
@@ -963,10 +964,10 @@ mod tests {
 
     // ---------------------------------------------------------------
     // PGC-180: ::date cast target — canonical mapping, deparse,
-    // self-identity, coercion from `timestamp`, and literal validation.
+    // self-identity, and the cast from `timestamp`.
     //
-    // `timestamptz::date` is intentionally not in the coercion table — it
-    // depends on session TZ (tracked in PGC-187).
+    // `timestamptz::date` is intentionally not supported — it depends on
+    // session TZ (tracked in PGC-187).
     // ---------------------------------------------------------------
 
     #[test]
@@ -1045,7 +1046,7 @@ mod tests {
     #[test]
     fn test_coercion_unsupported_date_on_text() {
         // Parsing arbitrary date text is bigger than the wedge intends to
-        // handle; ::date coercion is rooted at `timestamp` only for now.
+        // handle; `::date` is read from `timestamp` columns only for now.
         assert!(!cast_target_is_coercion_supported(
             &CastTarget::Date,
             &Type::TEXT
