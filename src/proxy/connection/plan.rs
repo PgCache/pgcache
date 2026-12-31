@@ -22,8 +22,9 @@
 //! 6. every Execute is a cacheable read in clean shape, at a Sync: one cache
 //!    slot each, a miss sending it and the rest to origin; one with a row
 //!    limit inside a block keeps what its portal's later frames read. A Bind
-//!    of a cacheable read that no frame runs, at a Flush or at a Sync inside
-//!    a block, is one slot that stores the portal's result (ADR-076). A
+//!    of a cacheable read that no frame runs, at a Flush once origin owes
+//!    the client no reply or at a Sync inside a block, is one slot that
+//!    stores the portal's result (ADR-076). A
 //!    slot that stored the first rows of a longer result sends its Bind to
 //!    origin and holds its Execute as a unit of its own (ADR-077);
 //! 7. only statements are parsed, described or closed, at a Flush: the unit
@@ -191,8 +192,12 @@ impl ConnectionState {
     /// Plan a unit the client's Flush ends: the cache may store the result
     /// of a Bind no frame of it runs, which a Flush of the proxy's own does
     /// not allow, since the rest of its unit waits on origin's replies alone.
+    /// Not while origin owes the client a reply: outside a block its
+    /// ReadyForQuery, for a request sent ahead of the Bind, drops every
+    /// portal the session holds.
     fn unit_client_flush(&mut self, flush: Bytes) {
         if self.exchanges.at_rest()
+            && !self.exchanges.client_replies_pending()
             && let Some(mut buffer) = self.extended.buffer_take()
         {
             if let Some(entry) = self.bind_store_entry(&mut buffer) {

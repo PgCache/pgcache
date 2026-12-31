@@ -36,6 +36,14 @@ pub(crate) const CLIENT_SHAPES: &[(&str, &str)] = &[
         "P:_:R1:t B:_:I0 DP H | E S | P:_:R1:t B:_:I0 DP H | E S",
     ),
     (
+        "simple query pipelined ahead of a Bind and its Flush",
+        "Q:1 + P:_:R1:t B:_:I0 DP H | E S",
+    ),
+    (
+        "statement prepared at a Flush between a Bind and its Execute",
+        "P:_:R1:t B:_:I0 DP H | P:s2:R2:t DS:s2 H | E S | CS:s2 S",
+    ),
+    (
         "pgx, unnamed statement described then executed",
         "P:_:R1 DS:_ S | B:_:I0:bt E S | B:_:I1:bt E S",
     ),

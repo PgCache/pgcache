@@ -15,7 +15,7 @@ use crate::pg::protocol::backend::{
     authentication_type,
 };
 use crate::proxy::egress::SlotId;
-use crate::proxy::exchange::{Destination, FramesEnd, OriginMessage, ProbeKind, Reply};
+use crate::proxy::exchange::{Audience, Destination, FramesEnd, OriginMessage, ProbeKind, Reply};
 use crate::proxy::session_settings::SessionSettings;
 
 /// An empty simple Query.
@@ -365,7 +365,7 @@ impl ConnectionState {
                 // the transaction stands, and may be the one a probe waits on.
                 let ready = msg.message_type == PgBackendMessageType::ReadyForQuery;
                 if ready {
-                    self.ready_for_query_handle(&msg.data);
+                    self.ready_for_query_handle(&msg.data, Audience::Proxy);
                 }
                 ready
             }
@@ -401,7 +401,9 @@ impl ConnectionState {
                     sasl_plus_mechanism_strip(&mut msg.data);
                 }
             }
-            PgBackendMessageType::ReadyForQuery => self.ready_for_query_handle(&msg.data),
+            PgBackendMessageType::ReadyForQuery => {
+                self.ready_for_query_handle(&msg.data, Audience::Client);
+            }
             _ => {}
         }
         trace!(

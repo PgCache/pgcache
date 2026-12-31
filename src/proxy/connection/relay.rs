@@ -33,6 +33,7 @@ use crate::proxy::CacheabilityStore;
 use crate::proxy::ParseError;
 use crate::proxy::cacheability_memo::CacheabilityCache;
 use crate::proxy::client_stream::{ClientSocket, ClientStream};
+use crate::proxy::exchange::Audience;
 use crate::proxy::query::{Action, ForwardReason, handle_query};
 use crate::proxy::session_settings::SessionSettings;
 use crate::proxy::{ConnectionError, ConnectionResult, ProxyMode, ProxyStatus};
@@ -615,15 +616,21 @@ impl ConnectionState {
 
     /// Track a `ReadyForQuery`: transaction status (byte 5: 'I' idle, 'T' in
     /// a block, 'E' failed block) and everything that hangs off a block ending.
-    pub(super) fn ready_for_query_handle(&mut self, data: &BytesMut) {
+    /// `asked` says whose request it answers.
+    pub(super) fn ready_for_query_handle(&mut self, data: &BytesMut, asked: Audience) {
         let previous_status = self.transaction_status;
         self.transaction_status = TransactionStatus::from_ready_for_query(data);
 
         self.telemetry.origin_complete();
 
         // A Sync outside a block, or the end of a block, drops every portal.
+        // A Sync of the proxy's own ends origin's transaction and not the
+        // client's group: a portal only the proxy holds lives on.
         if !self.in_transaction() {
-            self.session.portals_clear();
+            match asked {
+                Audience::Client => self.session.portals_clear(),
+                Audience::Proxy => self.session.portals_origin_clear(),
+            }
             self.block_snapshot.clear();
         }
 

@@ -697,6 +697,21 @@ impl Session {
         }
     }
 
+    /// A Sync of the proxy's own ended origin's transaction outside a block
+    /// while the client's group goes on: the portals origin held are gone,
+    /// and those only the proxy holds are not.
+    pub(super) fn portals_origin_clear(&mut self) {
+        let gone: SmallVec<[EcoString; 2]> = self
+            .portals
+            .iter()
+            .filter(|(_, portal)| !portal.local_only)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in gone {
+            self.portal_close(&name);
+        }
+    }
+
     // --- Simple queries ----------------------------------------------------
 
     /// The client's simple Query was answered, by origin (`origin`) or from
@@ -915,6 +930,23 @@ mod tests {
         session.statement_close("s1", true);
         session.portals_clear();
         assert!(session.statement(id).is_none());
+    }
+
+    #[test]
+    fn test_origin_clear_keeps_a_portal_only_the_proxy_holds() {
+        let mut session = Session::new();
+        let id = prepared(&mut session, "s1", "select 1");
+        session.portal_bind("p1".into(), portal(id));
+        session.portal_bind("p2".into(), portal(id));
+        session.portal_served_locally("p2");
+
+        session.portals_origin_clear();
+        assert!(session.portal("p1").is_none());
+        assert!(session.portal("p2").is_some_and(Portal::proxy_answered));
+
+        // The client's group ending takes the rest.
+        session.portals_clear();
+        assert!(session.portal("p2").is_none());
     }
 
     #[test]
